@@ -707,6 +707,9 @@ func (p *productionProvisioningPort) ensureIdentity(ctx context.Context, spec Pr
 		return err
 	}
 	full := p.engine.full
+	if spec.Runtime == domain.RuntimeTargetFleetWorker && full.signetEnrollment == nil {
+		return fmt.Errorf("fleet-worker requires configured Signet enrollment")
+	}
 	var bunkerURI string
 	if state.Soul.NostrPubkey == "" {
 		pubkey, npub, bunker, err := full.reactor.signer.ProvisionAgent(ctx, spec.AgentID, state.Soul.AllowedKinds)
@@ -716,7 +719,7 @@ func (p *productionProvisioningPort) ensureIdentity(ctx context.Context, spec Pr
 		state.Soul.NostrPubkey, state.Soul.NostrNpub = pubkey, npub
 		state.IdentityCreated = true
 		bunkerURI = bunker
-		if full.signetEnrollment != nil && spec.Runtime == domain.RuntimeTargetOpenClaw {
+		if full.signetEnrollment != nil && (spec.Runtime == domain.RuntimeTargetOpenClaw || spec.Runtime == domain.RuntimeTargetFleetWorker) {
 			if err := full.signetEnrollment.StageHandoff(ctx, spec.AgentID, bunker); err != nil {
 				return fmt.Errorf("protect OpenClaw one-time bunker handoff: %w", err)
 			}
@@ -729,6 +732,12 @@ func (p *productionProvisioningPort) ensureIdentity(ctx context.Context, spec Pr
 	}
 	if err := p.assignMemberships(ctx, &state.Soul); err != nil {
 		return err
+	}
+	if spec.Runtime == domain.RuntimeTargetFleetWorker {
+		if state.Release == nil || state.Release.ImageRepo == "" || state.Release.ImageDigest == "" {
+			return fmt.Errorf("fleet-worker requires a verified runtime image")
+		}
+		p.resolved.RuntimeImage = state.Release.ImageRepo + "@" + state.Release.ImageDigest
 	}
 	state.Soul.BunkerURI = bunkerURI
 	result, err := full.executeRuntimeProvision(ctx, &state.Soul, p.resolved, p.run)

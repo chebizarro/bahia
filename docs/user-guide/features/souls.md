@@ -63,3 +63,10 @@ Runtime reconciliation is available to platform administrators through dry-run-f
 - [Services](services.md)
 - [Settings](settings.md)
 - [Nostr Integration](../nostr-integration.md)
+
+### Fleet-worker role agents
+
+For an opt-in fleet-worker deployment, use a governed Soul draft with the role
+skill as `soul_md` and explicit Thete tool grants. The bridge installs the
+skill and a default-deny policy. See [Fleet-worker role agents](../../soul-factory.md#fleet-worker-role-agents)
+for template seeding and the required Signet and image setup.

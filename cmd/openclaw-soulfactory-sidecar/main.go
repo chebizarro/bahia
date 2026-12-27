@@ -48,6 +48,7 @@ func (s cliSigner) Sign(_ context.Context, event *nostr.Event) error {
 
 func main() {
 	var args repeatedFlag
+	runtime := flag.String("runtime", "openclaw", "runtime target: openclaw or fleet-worker")
 	relays := flag.String("relays", strutil.Env("SOULFACTORY_RELAYS", ""), "comma-separated OpenClaw runtime/control relays for capability, request, and result events; not ngit repository publication relays")
 	privateKeyFile := flag.String("private-key-file", strutil.Env("OPENCLAW_SOULFACTORY_PRIVATE_KEY_FILE", ""), "file containing the OpenClaw sidecar Nostr private key")
 	trustedControllers := flag.String("trusted-controller-pubkeys", strutil.Env("SOULFACTORY_CONTROLLER_PUBKEYS", ""), "comma-separated one-time seed used only when persisted controller policy is absent")
@@ -63,6 +64,17 @@ func main() {
 	healthAddr := flag.String("health-addr", strutil.Env("OPENCLAW_SOULFACTORY_HEALTH_ADDR", "127.0.0.1:8081"), "HTTP address for /health and /ready")
 	flag.Var(&args, "arg", "argument to append to the OpenClaw control command; repeatable")
 	flag.Parse()
+	if *runtime == "fleet-worker" {
+		if *methods == "" {
+			*methods = soulfactory.RuntimeMethodProvision
+		}
+		if *identifier == "openclaw-soulfactory-sidecar" {
+			*identifier = "fleet-worker-soulfactory-sidecar"
+		}
+		if *storePath == defaultStorePath() {
+			*storePath = filepath.Join(filepath.Dir(*storePath), "fleet-worker-soulfactory-sidecar-idempotency.json")
+		}
+	}
 
 	if len(args) == 0 {
 		args = strutil.SplitCSV(strutil.Env("OPENCLAW_SOULFACTORY_ARGS", ""))
@@ -93,7 +105,7 @@ func main() {
 		os.Exit(1)
 	}
 	if strings.TrimSpace(*controllerPolicyPath) == "" {
-		*controllerPolicyPath = filepath.Join(filepath.Dir(*storePath), "openclaw-soulfactory-controller-policy.json")
+		*controllerPolicyPath = filepath.Join(filepath.Dir(*storePath), *runtime+"-soulfactory-controller-policy.json")
 	}
 	controllerPolicy, seeded, err := soulfactory.NewFileOpenClawControllerPolicy(
 		*controllerPolicyPath, strutil.SplitCSV(*trustedControllers))
@@ -122,6 +134,7 @@ func main() {
 	sidecar, err := soulfactory.NewOpenClawSidecar(soulfactory.OpenClawSidecarConfig{
 		RuntimePubkey:    runtimePubkey,
 		Signer:           cliSigner{privateKey: normalizedKey},
+		Runtime:          domain.RuntimeTarget(*runtime),
 		ControllerPolicy: controllerPolicy,
 		Identifier:       *identifier,
 		Relays:           relayList,

@@ -327,6 +327,7 @@ bahia souls revoke <agent-id> --reason "…" [--force]
 bahia souls regenerate <agent-id> --brief "…"
 bahia souls templates list [--tier …]
 bahia souls templates get <identifier>
+bahia souls templates seed-fleet-roles <skills-checkout>
 ```
 
 `souls` speaks the SoulFactory event contract directly (`5950` requests, `6950`/`7950` progress and results, `1950` actions, `31950`/`31951` templates and Souls) and needs `soul_factory.enabled` on the daemon. `--reply-timeout` (`BAHIA_SOUL_FACTORY_REPLY_TIMEOUT`, default 15m) bounds the wait for a terminal result.

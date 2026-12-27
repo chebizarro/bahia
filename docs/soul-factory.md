@@ -195,3 +195,33 @@ Troubleshooting starts with relay `OK`, operator authorization, a fresh trusted
 `30317`, correlated `6950`/`7950` and `38384`/`38386`, then `/ready`. Signet
 failure degrades readiness without taking down liveness; the reconnect loop
 recovers without a daemon restart.
+
+## Fleet-worker role agents
+
+Opt in by adding `fleet-worker` to `soul_factory.agent_runtimes` and pinning
+its bridge key in `soul_factory.runtime_pubkeys` using the existing mapping.
+Use governed provisioning with a verified fleet-worker runtime release and a
+draft targeting `fleet-worker`. Enable the existing managed Signet enrollment
+(`soul_factory.openclaw_signet_enabled`) and share its client key directory with
+the bridge host. The draft must explicitly allow the board event kinds the
+agent needs, including NIP-42 AUTH if required by the board relay. The board
+owner must separately enroll the managed pubkey in the appropriate role list.
+
+Seed the five role templates explicitly with
+`bahia souls templates seed-fleet-roles /path/to/cascadia-agent-skills`.
+This signs and publishes ordinary kind-31950 templates using the operator's CLI
+identity and configured relays. Each Markdown template points to a skill in
+the supplied checkout; the publisher uses that skill as template content.
+Put the selected skill in the draft's `soul_md` and its tool grants in
+`permissions.tool_grants`; the draft is authoritative. The draft can set
+`runtime.board_role`, `runtime.model` and `runtime.provider`. A fleet-role
+template supplies role/model defaults when those draft fields are absent.
+
+Use one grant with `mcp_server: thete` and the exact tool names as `scopes`.
+No grants means no policy-controlled tools, and unknown grants fail. Git
+commit/push are limited to `task/*`, the configured author and exact remote;
+`test_run` needs an operator-owned runner. The four non-worker roles may
+receive only `read_file`. Thete's built-in `finish_turn` is not a policy tool.
+Interactive approval policies are rejected. See the
+[sidecar runbook](soul-factory-sidecar-runbook.md#fleet-worker-bridge) for the
+image contract and protected files.

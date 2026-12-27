@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"strings"
 	"time"
@@ -453,7 +454,30 @@ func templatesCommand() *cobra.Command {
 		},
 	}
 
-	cmd.AddCommand(listCmd, getCmd)
+	seedCmd := &cobra.Command{
+		Use:   "seed-fleet-roles <skills-checkout>",
+		Short: "Publish fleet-worker role templates using a local skill checkout",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, err := buildCLISoulFactoryClient(cmd)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+			publisher, ok := client.(interface {
+				PublishFleetRoleTemplates(context.Context, fs.FS) ([]string, error)
+			})
+			if !ok {
+				return fmt.Errorf("SoulFactory client does not support fleet role template publication")
+			}
+			refs, err := publisher.PublishFleetRoleTemplates(cmd.Context(), os.DirFS(args[0]))
+			for _, ref := range refs {
+				fmt.Fprintln(cmd.OutOrStdout(), ref)
+			}
+			return err
+		},
+	}
+	cmd.AddCommand(listCmd, getCmd, seedCmd)
 	return cmd
 }
 

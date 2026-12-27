@@ -90,7 +90,7 @@ func (r GovernedProvisioningRequest) validate() error {
 		return errors.New("governed provisioning request requires request, run, agent, and spec identity")
 	}
 	switch r.Runtime {
-	case domain.RuntimeTargetOpenClaw, domain.RuntimeTargetMetiq:
+	case domain.RuntimeTargetOpenClaw, domain.RuntimeTargetMetiq, domain.RuntimeTargetFleetWorker:
 		return nil
 	default:
 		return fmt.Errorf("governed provisioning requires a supported runtime target, got %q", r.Runtime)

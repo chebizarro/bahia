@@ -2385,6 +2385,15 @@ func RunCLI(ctx context.Context, stdin io.Reader, stdout io.Writer, getenv func(
 		writeOutcome(stdout, failed(ErrorExecutionFailed, message, false, nil))
 		return 0
 	}
+	if invocation.Envelope.Target.Runtime == domain.RuntimeTargetFleetWorker {
+		backend, err := fleetWorkerFromEnv(getenv)
+		if err != nil {
+			writeOutcome(stdout, rejected(ErrorMissingRequired, err.Error(), false, nil))
+			return 0
+		}
+		writeOutcome(stdout, backend.execute(ctx, invocation))
+		return 0
+	}
 	executor, err := FromEnv(getenv)
 	if err != nil {
 		writeOutcome(stdout, rejected(ErrorMissingRequired, err.Error(), false, nil))

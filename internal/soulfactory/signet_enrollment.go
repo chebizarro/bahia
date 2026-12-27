@@ -90,6 +90,7 @@ type OpenClawSignetIdentityContract struct {
 }
 
 type OpenClawSignetEnrollmentRequest struct {
+	Runtime           domain.RuntimeTarget
 	AgentID           string
 	ControllerPubkey  string
 	RuntimePubkey     string
@@ -196,6 +197,19 @@ func (m *OpenClawSignetEnrollmentManager) StageHandoff(_ context.Context, agentI
 }
 
 func (m *OpenClawSignetEnrollmentManager) Enroll(ctx context.Context, req OpenClawSignetEnrollmentRequest) (*OpenClawSignetIdentityContract, error) {
+	if req.Runtime == domain.RuntimeTargetFleetWorker {
+		if len(req.AllowedKinds) == 0 {
+			return nil, fmt.Errorf("fleet-worker Signet enrollment requires explicit allowed_kinds")
+		}
+		scoped := *m
+		scoped.profile = SignetEnrollmentProfile{ContractSchema: m.profile.ContractSchema, Methods: []string{"connect", "get_public_key", "ping", "sign_event"}}
+		scoped.config.Verifier = NIP46SigningConnectivityVerifier{}
+		return scoped.enroll(ctx, req)
+	}
+	return m.enroll(ctx, req)
+}
+
+func (m *OpenClawSignetEnrollmentManager) enroll(ctx context.Context, req OpenClawSignetEnrollmentRequest) (*OpenClawSignetIdentityContract, error) {
 	if err := validateEnrollmentRequest(req); err != nil {
 		return nil, err
 	}

@@ -39,6 +39,7 @@ var (
 )
 
 type RuntimeSpec struct {
+	Owner              string
 	DeploymentID       string
 	ContainerName      string
 	AgentID            string
@@ -235,7 +236,7 @@ func verifyRuntimeOwnership(spec RuntimeSpec, labels map[string]string) error {
 
 func runtimeLabels(spec RuntimeSpec) map[string]string {
 	return map[string]string{
-		runtimeOwnerLabel:          runtimeOwnerValue,
+		runtimeOwnerLabel:          firstNonEmpty(spec.Owner, runtimeOwnerValue),
 		runtimeAgentLabel:          spec.AgentID,
 		runtimeSoulLabel:           spec.SoulID,
 		runtimeSpecLabel:           spec.SpecHash,

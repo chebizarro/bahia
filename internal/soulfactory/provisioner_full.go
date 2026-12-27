@@ -147,6 +147,9 @@ func (p *FullProvisioner) ProvisionFull(ctx context.Context, req *domain.Provisi
 		ID),
 	)
 	run.AgentID = resolved.AgentID
+	if resolved.Runtime.Target == domain.RuntimeTargetFleetWorker {
+		return nil, fmt.Errorf("fleet-worker requires governed provisioning")
+	}
 	run.DraftRef = resolved.DraftRef
 	run.DraftEventID = resolved.DraftEventID
 	run.SpecHash = resolved.SpecHash
@@ -816,8 +819,11 @@ func (p *FullProvisioner) executeRuntimeProvision(ctx context.Context, soul *dom
 	if adapter == nil {
 		return nil, fmt.Errorf("no runtime adapter configured for %s", resolved.Runtime.Target)
 	}
+	if resolved.Runtime.Target == domain.RuntimeTargetFleetWorker && p.signetEnrollment == nil {
+		return nil, fmt.Errorf("fleet-worker requires configured Signet enrollment")
+	}
 	var capability *RuntimeCapability
-	if p.signetEnrollment != nil && resolved.Runtime.Target == domain.RuntimeTargetOpenClaw {
+	if p.signetEnrollment != nil && (resolved.Runtime.Target == domain.RuntimeTargetOpenClaw || resolved.Runtime.Target == domain.RuntimeTargetFleetWorker) {
 		capabilities, err := adapter.DiscoverCapabilities(ctx, resolved.RelayPolicy)
 		if err != nil {
 			return nil, fmt.Errorf("discover OpenClaw runtime for Signet enrollment: %w", err)
@@ -828,6 +834,7 @@ func (p *FullProvisioner) executeRuntimeProvision(ctx context.Context, soul *dom
 		}
 		resolved.Runtime.RuntimePubkey = capability.Pubkey
 		contract, err := p.signetEnrollment.Enroll(ctx, OpenClawSignetEnrollmentRequest{
+			Runtime: resolved.Runtime.Target,
 			AgentID: resolved.AgentID, ControllerPubkey: p.reactor.config.SoulFactoryPubkey,
 			RuntimePubkey: capability.Pubkey, ManagedPubkey: soul.NostrPubkey,
 			ProvisionerPubkey: p.signetProvisionerPubkey, BunkerURI: soul.BunkerURI,

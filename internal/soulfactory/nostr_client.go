@@ -528,6 +528,14 @@ func ParseTemplateEvent(event *nostr.Event) *domain.SoulTemplate {
 			template.Tier = domain.SoulTier(tag[1])
 		case "t":
 			template.Tags = append(template.Tags, tag[1])
+		case "runtime":
+			if tag[1] == string(domain.RuntimeTargetFleetWorker) {
+				template.Runtime.Target = domain.RuntimeTargetFleetWorker
+			}
+		case "board-role":
+			template.Runtime.BoardRole = tag[1]
+		case "model":
+			template.Runtime.Model = tag[1]
 		case "default-kind":
 			if kind, err := strconv.Atoi(tag[1]); err == nil {
 				template.DefaultKinds = append(template.DefaultKinds, kind)
@@ -539,6 +547,9 @@ func ParseTemplateEvent(event *nostr.Event) *domain.SoulTemplate {
 			}
 			template.DefaultTools = append(template.DefaultTools, grant)
 		}
+	}
+	if template.Runtime.Target == "" {
+		template.Runtime = domain.SoulRuntimeSpec{}
 	}
 	if template.Tier == "" {
 		template.Tier = domain.SoulTierStandard

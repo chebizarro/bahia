@@ -235,3 +235,13 @@ No step may infer terminal completion from timeout, missing events, or relay/sub
 The `5950` request is the Bahia-facing provisioning intent for this SoulFactory flow. Browser and Go clients MUST keep its wire shape aligned: tags carry `draft`, `draft-event`, `spec-hash`, runtime/capability tags, `method=soulfactory.provision`, and `request-kind=5950`; content carries `schema=soulfactory-provisioning/v1`, `method=soulfactory.provision`, draft refs, `spec_hash`, `brief`, and `requested_at`. Durable completion still comes from subscribed `6950`/`7950`/`31951` events and validated `38386` runtime results.
 
 REST provisioning and lifecycle endpoints are intentionally not part of this control plane. HTTP may serve docs or MCP tooling, but it must not become the source of truth for SoulFactory provisioning, lifecycle, progress, or terminal completion.
+
+## Fleet-worker
+
+A fleet-worker bridge uses the same controller trust, replay store, capability
+announcement and signed provision result as OpenClaw, with runtime
+`fleet-worker`. It advertises only `soulfactory.provision`; suspend, resume,
+revoke, and all other runtime methods are unsupported. Do not use those methods
+to clean up a fleet worker: its deployment and Signet authorization require
+operator cleanup. See the [sidecar runbook](soul-factory-sidecar-runbook.md#fleet-worker-bridge)
+for the pinned image, key-file and health-check requirements.

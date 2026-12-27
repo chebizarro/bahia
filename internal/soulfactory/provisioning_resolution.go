@@ -37,6 +37,7 @@ type resolvedProvisioningSpec struct {
 	Workspace      domain.SoulWorkspaceSpec
 	Assets         domain.SoulAssetRefs
 	SignetIdentity *OpenClawSignetIdentityContract `json:"-"`
+	RuntimeImage   string                          `json:"-"`
 	FleetConfig    *FleetConfigSnapshot
 }
 
@@ -103,6 +104,7 @@ func (s *resolvedProvisioningSpec) applyTemplateDefaults() {
 	}
 	s.Permissions.AllowedKinds = append([]int{}, s.Template.DefaultKinds...)
 	s.Permissions.ToolGrants = append([]domain.ToolGrant{}, s.Template.DefaultTools...)
+	s.Runtime = s.Template.Runtime
 }
 
 func (s *resolvedProvisioningSpec) applyDraftSnapshot() {
@@ -125,6 +127,10 @@ func (s *resolvedProvisioningSpec) applyDraftSnapshot() {
 	s.Voice = content.Voice
 	s.Memory = content.Memory
 	s.Runtime = content.Runtime
+	if s.Template != nil && s.Runtime.Target == domain.RuntimeTargetFleetWorker && s.Template.Runtime.Target == s.Runtime.Target {
+		s.Runtime.BoardRole = firstNonEmpty(s.Runtime.BoardRole, s.Template.Runtime.BoardRole)
+		s.Runtime.Model = firstNonEmpty(s.Runtime.Model, s.Template.Runtime.Model)
+	}
 	s.RelayPolicy = content.RelayPolicy
 	s.Workspace = content.Workspace
 	s.Assets = content.Assets
@@ -256,7 +262,13 @@ func (s *resolvedProvisioningSpec) provisionRuntimeParams(soul *domain.AgentSoul
 	content.Identity.Name = s.Name
 	content.Identity.Purpose = s.Brief
 	content.Identity.Tier = s.Tier
+	if s.Draft != nil {
+		content.SoulMD = s.Draft.Content.SoulMD
+	}
 	params := BuildProvisionRuntimeParamsFromDraft(content)
+	if s.Runtime.Target == domain.RuntimeTargetFleetWorker {
+		params["runtime"].(map[string]interface{})["image"] = s.RuntimeImage
+	}
 	checkpoint := *soul
 	// Runtime-control events are relay-visible durable workflow state. Preserve
 	// everything needed to project a late successful runtime result, but never

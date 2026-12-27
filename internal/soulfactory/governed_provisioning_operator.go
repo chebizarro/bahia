@@ -52,8 +52,8 @@ func (p *ProductionGovernedProvisioner) prepareRequest(ctx context.Context, req 
 		if err != nil {
 			return nil, err
 		}
-		if resolved.Runtime.Target != domain.RuntimeTargetOpenClaw && resolved.Runtime.Target != domain.RuntimeTargetMetiq {
-			return nil, fmt.Errorf("governed provisioning requires openclaw or metiq runtime, got %q", resolved.Runtime.Target)
+		if resolved.Runtime.Target != domain.RuntimeTargetOpenClaw && resolved.Runtime.Target != domain.RuntimeTargetMetiq && resolved.Runtime.Target != domain.RuntimeTargetFleetWorker {
+			return nil, fmt.Errorf("governed provisioning requires openclaw, metiq or fleet-worker runtime, got %q", resolved.Runtime.Target)
 		}
 		if _, err := uuid.Parse(strings.TrimSpace(resolved.Runtime.RuntimeReleaseID)); err != nil {
 			return nil, fmt.Errorf("governed provisioning requires a valid verified runtime_release_id: %w", err)

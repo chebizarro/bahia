@@ -661,7 +661,7 @@ func (c RuntimeCapability) Supports(runtime domain.RuntimeTarget, method, contro
 
 func BuildProvisionRuntimeParamsFromDraft(draft domain.SoulDraftContent) map[string]interface{} {
 	draft = draft.MigrateToLatest()
-	return map[string]interface{}{
+	params := map[string]interface{}{
 		"schema": draft.SchemaVersion(),
 		"identity": map[string]interface{}{
 			"name":    draft.Identity.Name,
@@ -688,6 +688,12 @@ func BuildProvisionRuntimeParamsFromDraft(draft domain.SoulDraftContent) map[str
 		"workspace":    draft.Workspace,
 		"assets":       draft.Assets,
 	}
+	if draft.Runtime.Target == domain.RuntimeTargetFleetWorker {
+		params["soul_md"] = draft.SoulMD
+		runtime := params["runtime"].(map[string]interface{})
+		runtime["board_role"], runtime["model"], runtime["provider"] = draft.Runtime.BoardRole, draft.Runtime.Model, draft.Runtime.Provider
+	}
+	return params
 }
 
 // collectRuntimeAdapterEvents returns the valid stored events matching filters.

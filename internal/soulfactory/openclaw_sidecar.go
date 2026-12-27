@@ -136,6 +136,7 @@ func (d OpenClawCommandDriver) Execute(ctx context.Context, invocation OpenClawC
 }
 
 type OpenClawSidecarConfig struct {
+	Runtime                  domain.RuntimeTarget
 	RuntimePubkey            string
 	Signer                   soulClientSigner
 	TrustedControllerPubkeys []string
@@ -152,6 +153,9 @@ type OpenClawSidecarConfig struct {
 }
 
 type OpenClawSidecar struct {
+	runtime             domain.RuntimeTarget
+	serviceID           string
+	controllerListDTag  string
 	runtimePubkey       string
 	signer              soulClientSigner
 	controllerPolicy    OpenClawControllerPolicy
@@ -186,6 +190,17 @@ type OpenClawSidecarReadiness struct {
 }
 
 func NewOpenClawSidecar(config OpenClawSidecarConfig) (*OpenClawSidecar, error) {
+	if config.Runtime == "" {
+		config.Runtime = domain.RuntimeTargetOpenClaw
+	}
+	if config.Runtime != domain.RuntimeTargetOpenClaw && config.Runtime != domain.RuntimeTargetFleetWorker {
+		return nil, fmt.Errorf("unsupported sidecar runtime %q", config.Runtime)
+	}
+	serviceID, controllerListDTag := OpenClawControllerServiceID, OpenClawControllerListDTag
+	if config.Runtime == domain.RuntimeTargetFleetWorker {
+		serviceID = "fleet-worker-soulfactory-sidecar"
+		controllerListDTag = "service:" + serviceID + ":controllers"
+	}
 	if strings.TrimSpace(config.RuntimePubkey) == "" {
 		return nil, fmt.Errorf("OpenClaw runtime pubkey is required")
 	}
@@ -214,10 +229,13 @@ func NewOpenClawSidecar(config OpenClawSidecarConfig) (*OpenClawSidecar, error) 
 	if len(methods) == 0 {
 		return nil, fmt.Errorf("OpenClaw sidecar driver must support at least one SoulFactory method")
 	}
+	if config.Runtime == domain.RuntimeTargetFleetWorker && (len(methods) != 1 || methods[0] != RuntimeMethodProvision) {
+		return nil, fmt.Errorf("fleet-worker sidecar supports provision only")
+	}
 	sort.Strings(methods)
 	identifier := strings.TrimSpace(config.Identifier)
 	if identifier == "" {
-		identifier = "openclaw-soulfactory-sidecar"
+		identifier = serviceID
 	}
 	store := config.IdempotencyStore
 	if store == nil {
@@ -236,6 +254,7 @@ func NewOpenClawSidecar(config OpenClawSidecarConfig) (*OpenClawSidecar, error) 
 		transport = relayClient
 	}
 	return &OpenClawSidecar{
+		runtime: config.Runtime, serviceID: serviceID, controllerListDTag: controllerListDTag,
 		runtimePubkey:    strings.TrimSpace(config.RuntimePubkey),
 		signer:           config.Signer,
 		controllerPolicy: controllerPolicy,
@@ -292,11 +311,11 @@ func (s *OpenClawSidecar) HandleControllerTrustList(ctx context.Context, event *
 		return fmt.Errorf("controller trust-list author is not currently trusted")
 	}
 	dTag, err := requiredSingleTag(event.Tags, "d")
-	if err != nil || dTag != OpenClawControllerListDTag {
+	if err != nil || dTag != s.controllerListDTag {
 		return fmt.Errorf("invalid controller trust-list d tag")
 	}
 	serviceID, err := requiredSingleTag(event.Tags, "service")
-	if err != nil || serviceID != OpenClawControllerServiceID {
+	if err != nil || serviceID != s.serviceID {
 		return fmt.Errorf("invalid controller trust-list service tag")
 	}
 	scope, err := requiredSingleTag(event.Tags, "scope")
@@ -454,7 +473,7 @@ func (s *OpenClawSidecar) Run(ctx context.Context) error {
 		{
 			Kinds: []nostr.Kind{OpenClawControllerListKind},
 			Tags: nostr.TagMap{
-				"d": []string{OpenClawControllerListDTag},
+				"d": []string{s.controllerListDTag},
 			},
 		},
 		{
@@ -618,7 +637,7 @@ func (s *OpenClawSidecar) BuildCapabilityEvent(ctx context.Context) (*nostr.Even
 	controllers := s.controllerPolicy.Controllers()
 	content, err := json.Marshal(map[string]interface{}{
 		"schema":             domain.SoulFactoryRuntimeCapabilitySchema,
-		"runtime":            string(domain.RuntimeTargetOpenClaw),
+		"runtime":            string(s.runtime),
 		"methods":            s.methods,
 		"control_schema":     domain.SoulFactoryRuntimeControlSchema,
 		"controller_pubkeys": controllers,
@@ -633,7 +652,7 @@ func (s *OpenClawSidecar) BuildCapabilityEvent(ctx context.Context) (*nostr.Even
 	}
 	tags := nostr.Tags{
 		{tagParameterizedD, s.identifier},
-		{tagRuntime, string(domain.RuntimeTargetOpenClaw)},
+		{tagRuntime, string(s.runtime)},
 		{tagSchema, domain.SoulFactoryRuntimeCapabilitySchema},
 		{"control-schema", domain.SoulFactoryRuntimeControlSchema},
 	}
@@ -797,8 +816,8 @@ func (s *OpenClawSidecar) ValidateControlEvent(event *nostr.Event) (*OpenClawVal
 	if envelope.Schema != domain.SoulFactoryRuntimeControlSchema || tagValue(event.Tags, tagSchema) != domain.SoulFactoryRuntimeControlSchema {
 		return request, controlError("unsupported_schema_version", "unsupported SoulFactory runtime control schema", false)
 	}
-	if envelope.Target.Runtime != domain.RuntimeTargetOpenClaw {
-		return request, controlError("misaddressed_request", "request target runtime is not openclaw", false)
+	if envelope.Target.Runtime != s.runtime {
+		return request, controlError("misaddressed_request", "request target runtime is not "+string(s.runtime), false)
 	}
 	if tagValue(event.Tags, tagPubkey) != s.runtimePubkey || envelope.Target.RuntimePubkey != s.runtimePubkey {
 		return request, controlError("misaddressed_request", "request is not addressed to this OpenClaw runtime pubkey", false)
@@ -1139,11 +1158,15 @@ func normalizeOpenClawOutcome(invocation OpenClawControlInvocation, outcome *Ope
 		if _, ok := outcome.Result["agent_id"]; !ok {
 			outcome.Result["agent_id"] = invocation.AgentID
 		}
+		runtime := invocation.Envelope.Target.Runtime
+		if runtime == "" {
+			runtime = domain.RuntimeTargetOpenClaw
+		}
 		if _, ok := outcome.Result["runtime"]; !ok {
-			outcome.Result["runtime"] = string(domain.RuntimeTargetOpenClaw)
+			outcome.Result["runtime"] = string(runtime)
 		}
 		if _, ok := outcome.Result["runtime_binding"]; !ok {
-			outcome.Result["runtime_binding"] = "openclaw://agents/" + invocation.AgentID
+			outcome.Result["runtime_binding"] = string(runtime) + "://agents/" + invocation.AgentID
 		}
 		if _, ok := outcome.Result["state"]; !ok {
 			outcome.Result["state"] = "running"

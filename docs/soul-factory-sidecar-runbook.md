@@ -107,3 +107,52 @@ The Bahia reactor separately backfills queued `5950` and `1950` events (up to 10
 To stop new OpenClaw runtime bindings, stop the sidecar. Existing Signet-held identities remain under Signet custody. Use a signed SoulFactory revoke action for agent-specific teardown.
 
 Do not delete the idempotency store during a routine rollback; doing so removes restart replay protection.
+
+## Fleet-worker bridge
+
+Run the existing `openclaw-soulfactory-sidecar` binary with
+`-runtime fleet-worker -command /absolute/path/to/openclaw-soulfactory-control`.
+Use a separate sidecar key, health address, controller policy and idempotency
+store. The signed controller list for this instance uses
+`service:fleet-worker-soulfactory-sidecar:controllers`. Set
+`FLEET_WORKER_SOULFACTORY_CONFIG` in the sidecar environment to the absolute path
+to the control backend's JSON file. Its keys are:
+
+- `root` (private absolute deployment directory), `image` (OCI digest reference,
+  exactly the selected verified release), `source_commit`, `user` (container UID
+  and GID), `cpus`, `memory`, and `pids_limit`.
+- `board_role`: `role`, `board_relay_url`, `board_owner_pubkey`,
+  `grant_author_pubkey`, `thete_binary` (absolute container path), and `model`.
+  Optional: `service`, `provider_base_url`. For workers also set
+  `forge_url_template`, `git_author_name`, `git_author_email` and optionally
+  `git_remote` (defaults to `origin`). Board and forge authority come from
+  this operator config, not from model input.
+- `remotes`: map the configured remote name to its exact approved fetch/push
+  URL. `test_command`: optional argv with an absolute operator-owned runner.
+  The runner must isolate repository code from the Signet key and other
+  credentials; Thete and its tool allowlist are not an OS sandbox.
+
+The backend writes `fleet-worker.json`, `SKILL.md`, `thete-policy.json` and
+`compose.yaml` into an agent/run directory. Compose mounts the first three and
+Bahia's client key read-only, and mounts a writable named Signet session volume.
+The image must supply Thete, deployment authentication, a read-only
+`/var/empty` for non-worker roles, and session-volume permissions for the
+configured user. The mounted key must be readable by that user. Keep credentials
+out of the image and bridge JSON; manage provider and forge credentials as
+deployment secrets.
+
+**Upstream dependency:** the image must provide `/usr/local/bin/fleet-worker`
+with `--signet-client-key-file`. The current upstream CLI does not implement
+it. Bahia's key file is 64 hex characters plus a newline; the file session
+store instead reads `<sha256(canonical secret-free bunker URI)>.session`
+containing version byte 0 plus bare hex, or version byte 1 plus nonce and
+secretbox ciphertext. Add upstream support to read the mounted hex key and
+connect under that exact already-authorized identity, verify the managed
+pubkey, and resume/persist it through the durable store without generating a
+replacement on failure. Bahia does not convert or copy the key. The image also
+needs a real Docker health check for the running board role: it should pass only
+after Signet connects as the expected pubkey and both board subscriptions reach
+EOSE, and fail when they are lost. The current board-only worker publishes no
+startup capability of its own. The bridge requires Docker to report healthy
+after Compose's readiness wait; it does not treat a running PID or its own
+30317 announcement as agent readiness.

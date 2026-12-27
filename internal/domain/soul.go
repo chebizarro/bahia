@@ -122,8 +122,9 @@ const (
 type RuntimeTarget string
 
 const (
-	RuntimeTargetOpenClaw RuntimeTarget = "openclaw"
-	RuntimeTargetMetiq    RuntimeTarget = "metiq"
+	RuntimeTargetOpenClaw    RuntimeTarget = "openclaw"
+	RuntimeTargetMetiq       RuntimeTarget = "metiq"
+	RuntimeTargetFleetWorker RuntimeTarget = "fleet-worker"
 )
 
 // ToolGrant represents access to an MCP server with specific scopes.
@@ -144,6 +145,7 @@ type SoulIdentitySpec struct {
 
 // SoulRuntimeSpec captures runtime targeting and observed binding metadata.
 type SoulRuntimeSpec struct {
+	BoardRole     string        `json:"board_role,omitempty"`
 	Target        RuntimeTarget `json:"target,omitempty"`
 	RuntimePubkey string        `json:"runtime_pubkey,omitempty"`
 	CapabilityRef string        `json:"capability_ref,omitempty"`
@@ -265,19 +267,20 @@ type SoulMemorySearchSpec struct {
 
 // SoulTemplate represents a prepared prompt template for generating agent souls.
 type SoulTemplate struct {
-	ID           uuid.UUID   `json:"id"`
-	EventID      string      `json:"event_id"`
-	Identifier   string      `json:"identifier"` // d-tag
-	Name         string      `json:"name"`
-	Description  string      `json:"description"`
-	Tier         SoulTier    `json:"tier"`
-	BasePrompt   string      `json:"base_prompt"`
-	DefaultKinds []int       `json:"default_kinds"`
-	DefaultTools []ToolGrant `json:"default_tools"`
-	Tags         []string    `json:"tags"`
-	Author       string      `json:"author"` // pubkey
-	CreatedAt    time.Time   `json:"created_at"`
-	UpdatedAt    time.Time   `json:"updated_at"`
+	ID           uuid.UUID       `json:"id"`
+	EventID      string          `json:"event_id"`
+	Identifier   string          `json:"identifier"` // d-tag
+	Name         string          `json:"name"`
+	Description  string          `json:"description"`
+	Tier         SoulTier        `json:"tier"`
+	BasePrompt   string          `json:"base_prompt"`
+	DefaultKinds []int           `json:"default_kinds"`
+	DefaultTools []ToolGrant     `json:"default_tools"`
+	Runtime      SoulRuntimeSpec `json:"runtime,omitempty,omitzero"`
+	Tags         []string        `json:"tags"`
+	Author       string          `json:"author"` // pubkey
+	CreatedAt    time.Time       `json:"created_at"`
+	UpdatedAt    time.Time       `json:"updated_at"`
 }
 
 // AgentSoul represents a fully provisioned agent identity.
