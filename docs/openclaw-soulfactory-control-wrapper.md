@@ -12,10 +12,24 @@ The packaged wrapper currently supports exactly these runtime-control methods:
 soulfactory.provision
 soulfactory.update
 soulfactory.persona.update
+soulfactory.config.reload
+soulfactory.memory.reindex
+soulfactory.redeploy
 soulfactory.revoke
 ```
 
-Any other method, including `soulfactory.suspend`, `soulfactory.resume`, and `soulfactory.redeploy`, is rejected with a structured `unsupported_method` outcome by the wrapper unless a different command implementation is explicitly configured. The sidecar command driver also defaults to the same conservative method set, so unsupported methods are not advertised by default. `soulfactory.update` applies optimistic spec-hash checks and accepts either `update_mode=replace` with `resolved_spec`, or `update_mode=merge` with a patch over the persisted canonical prior spec.
+Any other method, including `soulfactory.suspend` and `soulfactory.resume`, is rejected with a structured `unsupported_method` outcome by the wrapper unless a different command implementation is explicitly configured. The sidecar command driver also defaults to the same conservative method set, so unsupported methods are not advertised by default. `soulfactory.update` applies optimistic spec-hash checks and accepts either `update_mode=replace` with `resolved_spec`, or `update_mode=merge` with a patch over the persisted canonical prior spec.
+
+To roll out a plugin version, publish a signed fleet config that pins it in
+`defaults.required_plugins` (for example, `nostr=npm:openclaw-nostr@2026.12.27`),
+then reload `fleet_config` on the agent. The wrapper installs unsatisfied
+requirements, restarts the gateway, and verifies the loaded versions. A satisfied
+requirement causes no restart. An unpinned entry only requires the plugin to be loaded.
+
+To restart a gateway without changing plugin requirements, call
+`soulfactory.redeploy` with a reason and `strategy: restart`. The wrapper checks
+gateway health and verifies required plugins after the restart. OpenClaw does
+not support the rebuild or migrate strategies.
 
 The wrapper supports dedicated execution and a compatibility-only dry-run mode:
 

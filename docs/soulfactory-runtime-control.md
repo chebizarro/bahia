@@ -100,7 +100,7 @@ Required params: `reason`; optional `expected_state` may be used for optimistic 
 
 Recreates or refreshes runtime deployment/session bindings for the same soul.
 
-Required params: `reason`, `strategy` (`restart`, `rebuild`, or `migrate`), and optional `target_environment`.
+Required params: `reason`, `strategy` (`restart`, `rebuild`, or `migrate`), and optional `target_environment`. The packaged OpenClaw wrapper supports only `restart` in the existing environment.
 
 ### `soulfactory.revoke`
 
@@ -203,14 +203,14 @@ Runtime capabilities SHOULD include JSON content with:
 {
   "schema": "soulfactory-runtime-capability/v1",
   "runtime": "openclaw",
-  "methods": ["soulfactory.provision", "soulfactory.update", "soulfactory.persona.update", "soulfactory.revoke"],
+  "methods": ["soulfactory.provision", "soulfactory.update", "soulfactory.persona.update", "soulfactory.config.reload", "soulfactory.memory.reindex", "soulfactory.redeploy", "soulfactory.revoke"],
   "control_schema": "soulfactory-runtime-control/v1",
   "controller_pubkeys": ["<trusted-controller-pubkey>"],
   "relay_hints": { "read": [], "write": [], "control": [] }
 }
 ```
 
-The example is the packaged `OpenClawCommandDriver` default. A different driver may advertise only methods it actually implements; the in-process OpenClaw driver also has avatar, voice, memory, persona configure/preview, and config-reload extensions. Do not advertise suspend/resume/redeploy through the packaged command wrapper because it rejects them.
+The example is the packaged `OpenClawCommandDriver` default. A different driver may advertise only methods it actually implements; the in-process OpenClaw driver also has avatar, voice, memory, persona configure/preview, and config-reload extensions. Do not advertise suspend or resume through the packaged command wrapper because it rejects them.
 
 Bahia MUST capability-gate runtime target choices on live, trusted, compatible `30317` announcements. Static allowlists may remain as an additional safety gate until both bridges are deployed.
 
