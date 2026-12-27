@@ -2795,21 +2795,22 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 
 	// MCP (Model Context Protocol) server for AI agent integration.
 
-	// Fleet hygiene (Swabbie, fp-jan): periodic dry-run scans + Tier-1
-	// convergence via the per-host maintenance driver.
-	var hygieneObservationSource *reconcile.ContextVMHygieneObservationSource
+	// Fleet hygiene sends encrypted scan and pressure requests. Keep the
+	// response receiver separate from the reconciler so observations cannot
+	// drive worker mutations.
+	var hygieneResponseReceiver *reconcile.ContextVMHygieneObservationSource
 	if cfg.Hygiene.Enabled {
-		if serviceKeyer == nil || controlPlanePool == nil || len(controlPlaneRelays) == 0 {
-			logger.Warn("hygiene reconciler enabled but control-plane Nostr publishing is not configured; skipping")
+		if serviceKeyer == nil || len(contextVMRequestRelays) == 0 {
+			logger.Warn("hygiene reconciler enabled but ContextVM relays or signer are not configured; skipping")
 		} else if hygienePolicy, err := loadHygienePolicy(cfg.Hygiene.PolicyPath); err != nil {
 			return nil, fmt.Errorf("load hygiene policy: %w", err)
 		} else {
-			hygieneObservationSource, err = reconcile.NewContextVMHygieneObservationSource(servicePubkey, logger)
+			hygieneResponseReceiver, err = reconcile.NewContextVMHygieneObservationSource(servicePubkey, logger)
 			if err != nil {
 				return nil, fmt.Errorf("hygiene observation source: %w", err)
 			}
-			maintenancePublisher := controlplane.NewMaintenanceCommandPublisher(controlPlanePool, serviceKeyer, hygieneObservationSource)
-			hygieneReconciler, err := reconcile.NewHygieneReconciler(hygienePolicy, cfg.Hygiene.Workers, maintenancePublisher, hygieneObservationSource, telemetryProvider.GetMetrics(), cfg.Hygiene.Interval, publisher, logger)
+			maintenancePublisher := controlplane.NewMaintenanceCommandPublisher(contextVMRequestPool, serviceKeyer, hygieneResponseReceiver)
+			hygieneReconciler, err := reconcile.NewHygieneReconciler(hygienePolicy, cfg.Hygiene.Workers, maintenancePublisher, nil, telemetryProvider.GetMetrics(), cfg.Hygiene.Interval, publisher, logger)
 			if err != nil {
 				return nil, fmt.Errorf("hygiene reconciler: %w", err)
 			}
@@ -3114,8 +3115,8 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 		}
 		encryptedRequestTransport = controlplane.NewEncryptedRequestTransport(contextVMRequestPool, responder, cfg.Nostr.AuthorizedPubkeys, logger, transportOptions...)
 		fleetOperatorGate := controlplane.NewFleetOperatorGate(cfg.Nostr.AuthorizedPubkeys)
-		if hygieneObservationSource != nil {
-			encryptedRequestTransport.RegisterContextVMResponseHandler(hygieneObservationSource.HandleContextVMResponse)
+		if hygieneResponseReceiver != nil {
+			encryptedRequestTransport.RegisterContextVMResponseHandler(hygieneResponseReceiver.AcknowledgeMaintenanceResponse)
 		}
 		// wire gift-wrap intent ingress to the existing 1059
 		// subscription. When an unwrapped inner event is kind 30900 with

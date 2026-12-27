@@ -223,6 +223,9 @@ func TestHygieneObservationRejectsForgedAndMismatchedResponses(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reconcile: %v", err)
 			}
+			if len(h.source.pending) != 2 {
+				t.Fatal("rejected response retired an authentic pending request")
+			}
 			if len(result.Actions) != 0 || containsMethod(h.relay.methods, controlplane.MaintenanceWorkerRPCMethodQuarantine) {
 				t.Fatalf("rejected response triggered an action: methods=%v actions=%+v", h.relay.methods, result.Actions)
 			}

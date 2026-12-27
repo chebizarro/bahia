@@ -41,7 +41,7 @@ type MaintenanceCommandPublisher struct {
 }
 
 // MaintenanceRequestCorrelation is the exact pre-publication identity of a
-// scan or pressure request. RequestEventID names the canonical NIP-59 rumor,
+// maintenance request. RequestEventID names the canonical NIP-59 rumor,
 // not the random outer gift wrap.
 type MaintenanceRequestCorrelation struct {
 	Method         string
@@ -148,7 +148,7 @@ func (p *MaintenanceCommandPublisher) publish(ctx context.Context, method, comma
 	// path payloads, including when a caller supplies a predictable idempotency key.
 	tags := nostr.Tags{{"command", command}, {"worker", workerPubKey}, {"p", workerPubKey}, {"privacy-nonce", uuid.NewString()}}
 	var beforePublish func(*nostr.Event, string) (func(), error)
-	if p.observer != nil && (method == MaintenanceWorkerRPCMethodScan || method == MaintenanceWorkerRPCMethodPressure) {
+	if p.observer != nil {
 		beforePublish = func(event *nostr.Event, finalizedDTag string) (func(), error) {
 			return p.observer.RegisterMaintenanceRequest(MaintenanceRequestCorrelation{
 				Method:         method,

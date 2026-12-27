@@ -81,8 +81,13 @@ func (s *ContextVMHygieneObservationSource) RegisterMaintenanceRequest(c control
 		return nil, fmt.Errorf("hygiene observation source is not configured")
 	}
 	c.Method = strings.TrimSpace(c.Method)
-	if c.Method != controlplane.MaintenanceWorkerRPCMethodScan && c.Method != controlplane.MaintenanceWorkerRPCMethodPressure {
-		return nil, fmt.Errorf("unsupported hygiene observation method %q", c.Method)
+	switch c.Method {
+	case controlplane.MaintenanceWorkerRPCMethodScan, controlplane.MaintenanceWorkerRPCMethodPressure,
+		controlplane.MaintenanceWorkerRPCMethodReport, controlplane.MaintenanceWorkerRPCMethodQuarantine,
+		controlplane.MaintenanceWorkerRPCMethodRestore, controlplane.MaintenanceWorkerRPCMethodRelocate,
+		controlplane.MaintenanceWorkerRPCMethodPurge, controlplane.MaintenanceWorkerRPCMethodGC:
+	default:
+		return nil, fmt.Errorf("unsupported maintenance method %q", c.Method)
 	}
 	c.WorkerPubKey = strings.ToLower(strings.TrimSpace(c.WorkerPubKey))
 	c.RequestPubKey = strings.ToLower(strings.TrimSpace(c.RequestPubKey))
@@ -135,6 +140,16 @@ func (s *ContextVMHygieneObservationSource) RegisterMaintenanceRequest(c control
 // from the worker and request Bahia registered. Rejections are intentionally
 // silent on the wire and never log response payloads or host paths.
 func (s *ContextVMHygieneObservationSource) HandleContextVMResponse(_ context.Context, response controlplane.ContextVMResponseEnvelope) {
+	s.handleMaintenanceResponse(response, true)
+}
+
+// AcknowledgeMaintenanceResponse checks request binding and retires the
+// correlation without materializing an observation.
+func (s *ContextVMHygieneObservationSource) AcknowledgeMaintenanceResponse(_ context.Context, response controlplane.ContextVMResponseEnvelope) {
+	s.handleMaintenanceResponse(response, false)
+}
+
+func (s *ContextVMHygieneObservationSource) handleMaintenanceResponse(response controlplane.ContextVMResponseEnvelope, observe bool) {
 	if s == nil || response.Event == nil || response.EnvelopeFormat != cascontextvm.EnvelopeFormatNIP59 {
 		return
 	}
@@ -164,9 +179,17 @@ func (s *ContextVMHygieneObservationSource) HandleContextVMResponse(_ context.Co
 		return
 	}
 
-	// A response from the expected worker is terminal even when its JSON-RPC or
-	// canonical result payload is invalid. Accepting a corrected second result
-	// for one request would weaken replay/idempotency semantics.
+	if response.JSONRPC != cascontextvm.JSONRPCVersion || response.MethodPresent || !response.IDPresent {
+		s.logRejected(pending, "invalid JSON-RPC envelope")
+		return
+	}
+	var responseID string
+	if err := json.Unmarshal(response.ID, &responseID); err != nil || responseID != pending.correlation.DTag {
+		s.logRejected(pending, "JSON-RPC id mismatch")
+		return
+	}
+	// Only a fully bound response is terminal. A later result for the same
+	// request cannot replace it, even if this result's payload is invalid.
 	s.mu.Lock()
 	current, stillPending := s.pending[requestID]
 	if !stillPending || current.sequence != pending.sequence {
@@ -176,13 +199,7 @@ func (s *ContextVMHygieneObservationSource) HandleContextVMResponse(_ context.Co
 	delete(s.pending, requestID)
 	s.mu.Unlock()
 
-	if response.JSONRPC != cascontextvm.JSONRPCVersion || response.MethodPresent || !response.IDPresent {
-		s.logRejected(pending, "invalid JSON-RPC envelope")
-		return
-	}
-	var responseID string
-	if err := json.Unmarshal(response.ID, &responseID); err != nil || responseID != pending.correlation.DTag {
-		s.logRejected(pending, "JSON-RPC id mismatch")
+	if !observe {
 		return
 	}
 	if response.ErrorPresent || !response.ResultPresent || string(response.Result) == "null" {

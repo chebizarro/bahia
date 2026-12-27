@@ -11,7 +11,6 @@ import (
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip19"
-	cascadia "git.sharegap.net/cascadia/cascadia-go"
 	"github.com/google/uuid"
 	loomAdapter "github.com/openagentsinc/bahia/internal/adapters/loom"
 	"github.com/openagentsinc/bahia/internal/controlplane"
@@ -582,14 +581,12 @@ func (i *Initiator) prepareWorkflowRunRequest(ctx context.Context, req controlpl
 	if triggeredBy == "" {
 		triggeredBy = issuerHex
 	}
-	payload := cascadia.HiveCiWorkflowV1Payload{
-		Workflow:    i.cfg.WorkflowPath,
-		Commit:      sha,
-		Branch:      branch,
-		TriggeredBy: triggeredBy,
+	// Kind 5401 is tag-only, not the Loom workflow content payload.
+	if i.cfg.WorkflowPath == "" {
+		return nil, "", fmt.Errorf("validate Hive-CI workflow run payload: hive.ci.workflow.v1.workflow is required")
 	}
-	if err := payload.Validate(); err != nil {
-		return nil, "", fmt.Errorf("validate Hive-CI workflow run payload: %w", err)
+	if sha == "" {
+		return nil, "", fmt.Errorf("validate Hive-CI workflow run payload: hive.ci.workflow.v1.commit is required")
 	}
 	if !containsPubkey(i.cfg.TrustedCIPubkeys, issuerHex) {
 		i.logger.Warn("self-issued Hive-CI workflow run will be ignored by Bahia's local subscriber",
@@ -600,11 +597,11 @@ func (i *Initiator) prepareWorkflowRunRequest(ctx context.Context, req controlpl
 	}
 	tags := nostr.Tags{
 		{"a", strings.TrimSpace(i.cfg.RepoAnnouncementAddr)},
-		{"commit", payload.Commit},
-		{"branch", payload.Branch},
+		{"commit", sha},
+		{"branch", branch},
 		{"trigger", "push"},
-		{"triggered-by", payload.TriggeredBy},
-		{"workflow", payload.Workflow},
+		{"triggered-by", triggeredBy},
+		{"workflow", i.cfg.WorkflowPath},
 		{"publisher", publisherHex},
 		{"t", "hive-ci"},
 		{"repo", i.cfg.MirrorOwner + "/" + name},
