@@ -81,7 +81,7 @@ func TestMaintenanceExchangeDoesNotPublishPaths(t *testing.T) {
 	})
 	publisher := controlplane.NewMaintenanceCommandPublisher(relay, service, source)
 	// Put the path in the RPC ID too: status/audit must not echo caller IDs.
-	receipt, err := publisher.PublishScan(ctx, controlplane.MaintenanceCommand{WorkerPubKey: hostKey.Hex(), Paths: []string{path}, IdempotencyKey: path})
+	_, err = publisher.PublishScan(ctx, controlplane.MaintenanceCommand{WorkerPubKey: hostKey.Hex(), Paths: []string{path}, IdempotencyKey: path})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,9 +109,8 @@ func TestMaintenanceExchangeDoesNotPublishPaths(t *testing.T) {
 	if counts[cascadia.NIP59_GIFT_WRAP] != 2 || counts[cascadia.CAS_AUDIT] != 1 || counts[worker.CASStatus30315] != 1 || len(relay.events) != 4 {
 		t.Fatalf("unexpected wire event counts or response loop: %v, total=%d", counts, len(relay.events))
 	}
-	observation, err := source.Latest(ctx, receipt.WorkerPubKey)
-	if err != nil || observation != nil || len(source.pending) != 0 {
-		t.Fatal("response did not retire the correlation without creating an observation")
+	if len(source.pending) != 0 {
+		t.Fatal("response did not retire the correlation")
 	}
 	if err := result.Validate(); err != nil || len(result.Candidates) != 1 || result.Candidates[0].Path != path {
 		t.Fatal("authenticated response did not deliver the canonical scan candidate")

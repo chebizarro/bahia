@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
-	cascadia "git.sharegap.net/cascadia/cascadia-go"
 	cascontextvm "git.sharegap.net/cascadia/cascadia-go/contextvm"
 	"github.com/openagentsinc/bahia/internal/controlplane"
 	"go.uber.org/zap"
@@ -27,27 +26,13 @@ type hygienePendingRequest struct {
 	expires     time.Time
 }
 
-type hygieneWorkerObservation struct {
-	scanCandidates      []HygieneCandidate
-	scanTotalCandidates int
-	scanTruncated       bool
-	scanObservedAt      time.Time
-	scanSequence        uint64
-	pressure            []HygieneMountPressure
-	pressureObservedAt  time.Time
-	pressureSequence    uint64
-}
-
 // ContextVMHygieneObservationSource correlates authenticated NIP-59 worker
-// responses with exact scan/pressure rumors emitted by Bahia. State is
-// intentionally process-local: after restart, responses to requests this
-// process did not register are rejected and the next reconcile pass refreshes
-// the cache.
+// responses with requests issued by this process. It retires request
+// correlations without retaining payloads or exposing them to the reconciler.
 type ContextVMHygieneObservationSource struct {
 	mu            sync.Mutex
 	servicePubKey string
 	pending       map[string]hygienePendingRequest
-	workers       map[string]hygieneWorkerObservation
 	nextSequence  uint64
 	pendingLimit  int
 	pendingTTL    time.Duration
@@ -66,7 +51,6 @@ func NewContextVMHygieneObservationSource(servicePubKey string, logger *zap.Logg
 	return &ContextVMHygieneObservationSource{
 		servicePubKey: servicePubKey,
 		pending:       make(map[string]hygienePendingRequest),
-		workers:       make(map[string]hygieneWorkerObservation),
 		pendingLimit:  defaultHygienePendingLimit,
 		pendingTTL:    defaultHygienePendingTTL,
 		now:           time.Now,
@@ -136,20 +120,9 @@ func (s *ContextVMHygieneObservationSource) RegisterMaintenanceRequest(c control
 	}, nil
 }
 
-// HandleContextVMResponse consumes only standards-conformant NIP-59 responses
-// from the worker and request Bahia registered. Rejections are intentionally
-// silent on the wire and never log response payloads or host paths.
-func (s *ContextVMHygieneObservationSource) HandleContextVMResponse(_ context.Context, response controlplane.ContextVMResponseEnvelope) {
-	s.handleMaintenanceResponse(response, true)
-}
-
 // AcknowledgeMaintenanceResponse checks request binding and retires the
 // correlation without materializing an observation.
 func (s *ContextVMHygieneObservationSource) AcknowledgeMaintenanceResponse(_ context.Context, response controlplane.ContextVMResponseEnvelope) {
-	s.handleMaintenanceResponse(response, false)
-}
-
-func (s *ContextVMHygieneObservationSource) handleMaintenanceResponse(response controlplane.ContextVMResponseEnvelope, observe bool) {
 	if s == nil || response.Event == nil || response.EnvelopeFormat != cascontextvm.EnvelopeFormatNIP59 {
 		return
 	}
@@ -199,131 +172,6 @@ func (s *ContextVMHygieneObservationSource) handleMaintenanceResponse(response c
 	delete(s.pending, requestID)
 	s.mu.Unlock()
 
-	if !observe {
-		return
-	}
-	if response.ErrorPresent || !response.ResultPresent || string(response.Result) == "null" {
-		s.logRejected(pending, "worker returned an error or empty result")
-		return
-	}
-	receivedAt := response.ReceivedAt.UTC()
-	if receivedAt.IsZero() {
-		receivedAt = now
-	}
-
-	switch pending.correlation.Method {
-	case controlplane.MaintenanceWorkerRPCMethodScan:
-		s.consumeScan(pending, response.Result, receivedAt)
-	case controlplane.MaintenanceWorkerRPCMethodPressure:
-		s.consumePressure(pending, response.Result, receivedAt)
-	}
-}
-
-func (s *ContextVMHygieneObservationSource) consumeScan(pending hygienePendingRequest, raw json.RawMessage, receivedAt time.Time) {
-	var payload cascadia.CascadiaMaintenanceScanResultV1Payload
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		s.logRejected(pending, "scan result is not valid JSON")
-		return
-	}
-	if err := payload.Validate(); err != nil {
-		s.logRejected(pending, "scan result failed canonical validation")
-		return
-	}
-	if payload.TotalCandidates < len(payload.Candidates) || (!payload.Truncated && payload.TotalCandidates != len(payload.Candidates)) || (payload.Truncated && payload.TotalCandidates <= len(payload.Candidates)) {
-		s.logRejected(pending, "scan result candidate totals are inconsistent")
-		return
-	}
-	observedAt, err := effectiveObservationTime(payload.ScannedAt, receivedAt)
-	if err != nil {
-		s.logRejected(pending, "scan result timestamp is invalid")
-		return
-	}
-	candidates := make([]HygieneCandidate, 0, len(payload.Candidates))
-	if !payload.Truncated {
-		for _, candidate := range payload.Candidates {
-			candidates = append(candidates, HygieneCandidate{
-				ID: candidate.Id, Path: candidate.Path, Class: candidate.Class,
-				Reason: candidate.Reason, Canonical: candidate.Canonical, Blocked: candidate.Blocked,
-			})
-		}
-	}
-
-	s.mu.Lock()
-	state := s.workers[pending.correlation.WorkerPubKey]
-	if pending.sequence > state.scanSequence {
-		state.scanCandidates = candidates
-		state.scanTotalCandidates = payload.TotalCandidates
-		state.scanTruncated = payload.Truncated
-		state.scanObservedAt = observedAt
-		state.scanSequence = pending.sequence
-		s.workers[pending.correlation.WorkerPubKey] = state
-	}
-	s.mu.Unlock()
-}
-
-func (s *ContextVMHygieneObservationSource) consumePressure(pending hygienePendingRequest, raw json.RawMessage, receivedAt time.Time) {
-	var payload cascadia.CascadiaMaintenancePressureResultV1Payload
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		s.logRejected(pending, "pressure result is not valid JSON")
-		return
-	}
-	if err := payload.Validate(); err != nil {
-		s.logRejected(pending, "pressure result failed canonical validation")
-		return
-	}
-	observedAt, err := effectiveObservationTime(payload.SampledAt, receivedAt)
-	if err != nil {
-		s.logRejected(pending, "pressure result timestamp is invalid")
-		return
-	}
-	pressure := make([]HygieneMountPressure, 0, len(payload.Mounts))
-	for _, mount := range payload.Mounts {
-		if mount.FreeBytes > mount.TotalBytes || mount.FreeInodes > mount.TotalInodes {
-			s.logRejected(pending, "pressure result free capacity exceeds total capacity")
-			return
-		}
-		pressure = append(pressure, HygieneMountPressure{
-			Path: mount.Path, UsedPct: mount.UsedPct,
-			TotalInodes: uint64(mount.TotalInodes), FreeInodes: uint64(mount.FreeInodes),
-		})
-	}
-
-	s.mu.Lock()
-	state := s.workers[pending.correlation.WorkerPubKey]
-	if pending.sequence > state.pressureSequence {
-		state.pressure = pressure
-		state.pressureObservedAt = observedAt
-		state.pressureSequence = pending.sequence
-		s.workers[pending.correlation.WorkerPubKey] = state
-	}
-	s.mu.Unlock()
-}
-
-func (s *ContextVMHygieneObservationSource) Latest(_ context.Context, workerPubKey string) (*HygieneObservation, error) {
-	if s == nil {
-		return nil, nil
-	}
-	workerPubKey = strings.ToLower(strings.TrimSpace(workerPubKey))
-	s.mu.Lock()
-	state, ok := s.workers[workerPubKey]
-	s.mu.Unlock()
-	if !ok {
-		return nil, nil
-	}
-	observedAt := state.scanObservedAt
-	if state.pressureObservedAt.After(observedAt) {
-		observedAt = state.pressureObservedAt
-	}
-	return &HygieneObservation{
-		WorkerPubKey:       workerPubKey,
-		Candidates:         append([]HygieneCandidate(nil), state.scanCandidates...),
-		Pressure:           append([]HygieneMountPressure(nil), state.pressure...),
-		ObservedAt:         observedAt,
-		ScanObservedAt:     state.scanObservedAt,
-		PressureObservedAt: state.pressureObservedAt,
-		ScanTruncated:      state.scanTruncated,
-		TotalCandidates:    state.scanTotalCandidates,
-	}, nil
 }
 
 func (s *ContextVMHygieneObservationSource) pruneExpiredLocked(now time.Time) {
@@ -340,18 +188,6 @@ func (s *ContextVMHygieneObservationSource) logRejected(pending hygienePendingRe
 		zap.String("method", pending.correlation.Method),
 		zap.String("reason", reason),
 	)
-}
-
-func effectiveObservationTime(value string, receivedAt time.Time) (time.Time, error) {
-	producerAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(value))
-	if err != nil {
-		return time.Time{}, err
-	}
-	producerAt = producerAt.UTC()
-	if receivedAt.Before(producerAt) {
-		return receivedAt.UTC(), nil
-	}
-	return producerAt, nil
 }
 
 func soleTagValue(tags nostr.Tags, name string) (string, bool) {

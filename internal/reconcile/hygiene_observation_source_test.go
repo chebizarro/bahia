@@ -91,8 +91,6 @@ type hygieneIntegrationHarness struct {
 	relay      *hygieneProjectionRelay
 	source     *ContextVMHygieneObservationSource
 	reconciler *HygieneReconciler
-	workerKey  string
-	now        time.Time
 }
 
 func newHygieneIntegrationHarness(t *testing.T, mutateRelay func(*hygieneProjectionRelay)) *hygieneIntegrationHarness {
@@ -140,56 +138,14 @@ func newHygieneIntegrationHarness(t *testing.T, mutateRelay func(*hygieneProject
 		t.Fatal(err)
 	}
 	source.now = func() time.Time { return now }
-	transport.RegisterContextVMResponseHandler(source.HandleContextVMResponse)
+	transport.RegisterContextVMResponseHandler(source.AcknowledgeMaintenanceResponse)
 	publisher := controlplane.NewMaintenanceCommandPublisher(relay, serviceSigner, source)
-	reconciler, err := NewHygieneReconciler(testHygienePolicy(nil), []string{workerPubKey.Hex()}, publisher, source, nil, time.Minute, &events.NoopPublisher{}, zap.NewNop())
+	reconciler, err := NewHygieneReconciler(testHygienePolicy(nil), []string{workerPubKey.Hex()}, publisher, nil, nil, time.Minute, &events.NoopPublisher{}, zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
 	}
 	reconciler.now = func() time.Time { return now }
-	return &hygieneIntegrationHarness{relay: relay, source: source, reconciler: reconciler, workerKey: workerPubKey.Hex(), now: now}
-}
-
-func TestHygieneObservationProjectionTriggersCandidateQuarantine(t *testing.T) {
-	h := newHygieneIntegrationHarness(t, func(relay *hygieneProjectionRelay) {
-		relay.scanResult = cascadia.CascadiaMaintenanceScanResultV1Payload{
-			Candidates: []cascadia.CascadiaMaintenanceScanResultV1Candidate{{
-				Id: "cruft-1", Path: "/srv/fleet/worktrees/cruft", Class: domain.HygieneClassCruft, Reason: "matches policy",
-			}},
-			ScannedAt:       relay.scanResult.ScannedAt,
-			TotalCandidates: 1,
-		}
-	})
-
-	result, err := h.reconciler.ReconcileOnce(context.Background())
-	if err != nil {
-		t.Fatalf("reconcile: %v", err)
-	}
-	if !containsMethod(h.relay.methods, controlplane.MaintenanceWorkerRPCMethodQuarantine) || len(result.Actions) != 1 || result.Actions[0].Method != controlplane.MaintenanceWorkerRPCMethodQuarantine {
-		t.Fatalf("canonical scan did not trigger quarantine: methods=%v actions=%+v", h.relay.methods, result.Actions)
-	}
-	if got := result.Actions[0].Paths; len(got) != 1 || got[0] != "/srv/fleet/worktrees/cruft" {
-		t.Fatalf("quarantine paths = %v", got)
-	}
-}
-
-func TestHygieneObservationProjectionTriggersPressureGC(t *testing.T) {
-	h := newHygieneIntegrationHarness(t, func(relay *hygieneProjectionRelay) {
-		relay.pressureResult = cascadia.CascadiaMaintenancePressureResultV1Payload{
-			Mounts: []cascadia.CascadiaMaintenancePressureResultV1Mount{{
-				Path: "/", TotalBytes: 1000, FreeBytes: 50, UsedPct: 95, TotalInodes: 100, FreeInodes: 50,
-			}},
-			SampledAt: relay.pressureResult.SampledAt,
-		}
-	})
-
-	result, err := h.reconciler.ReconcileOnce(context.Background())
-	if err != nil {
-		t.Fatalf("reconcile: %v", err)
-	}
-	if !containsMethod(h.relay.methods, controlplane.MaintenanceWorkerRPCMethodGC) || len(result.PressureAlerts) != 1 {
-		t.Fatalf("canonical pressure did not trigger gc: methods=%v alerts=%v", h.relay.methods, result.PressureAlerts)
-	}
+	return &hygieneIntegrationHarness{relay: relay, source: source, reconciler: reconciler}
 }
 
 func TestHygieneObservationRejectsForgedAndMismatchedResponses(t *testing.T) {
@@ -230,106 +186,6 @@ func TestHygieneObservationRejectsForgedAndMismatchedResponses(t *testing.T) {
 				t.Fatalf("rejected response triggered an action: methods=%v actions=%+v", h.relay.methods, result.Actions)
 			}
 		})
-	}
-}
-
-func TestHygieneObservationTruncatedScanSuppressesQuarantineButAllowsGC(t *testing.T) {
-	h := newHygieneIntegrationHarness(t, func(relay *hygieneProjectionRelay) {
-		relay.scanResult = cascadia.CascadiaMaintenanceScanResultV1Payload{
-			Candidates: []cascadia.CascadiaMaintenanceScanResultV1Candidate{{Id: "cruft-1", Path: "/srv/cruft", Class: domain.HygieneClassCruft}},
-			ScannedAt:  relay.scanResult.ScannedAt, TotalCandidates: 2, Truncated: true,
-		}
-		relay.pressureResult = cascadia.CascadiaMaintenancePressureResultV1Payload{
-			Mounts:    []cascadia.CascadiaMaintenancePressureResultV1Mount{{Path: "/", TotalBytes: 100, FreeBytes: 1, UsedPct: 99, TotalInodes: 100, FreeInodes: 50}},
-			SampledAt: relay.pressureResult.SampledAt,
-		}
-	})
-
-	result, err := h.reconciler.ReconcileOnce(context.Background())
-	if err != nil {
-		t.Fatalf("reconcile: %v", err)
-	}
-	if containsMethod(h.relay.methods, controlplane.MaintenanceWorkerRPCMethodQuarantine) {
-		t.Fatalf("truncated candidate list triggered quarantine: %v", h.relay.methods)
-	}
-	if !containsMethod(h.relay.methods, controlplane.MaintenanceWorkerRPCMethodGC) || len(result.PressureAlerts) != 1 {
-		t.Fatalf("independent pressure result did not trigger gc: methods=%v alerts=%v", h.relay.methods, result.PressureAlerts)
-	}
-	observation, err := h.source.Latest(context.Background(), h.workerKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if observation == nil || !observation.ScanTruncated || observation.TotalCandidates != 2 || len(observation.Candidates) != 0 {
-		t.Fatalf("truncated observation was not fail-closed: %+v", observation)
-	}
-}
-
-func TestHygieneObservationSourceDoesNotRegressOnOutOfOrderResponses(t *testing.T) {
-	serviceSecret, err := nostr.SecretKeyFromHex(hygieneTestServiceKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	workerSecret, err := nostr.SecretKeyFromHex(hygieneTestWorkerKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	servicePubKey := serviceSecret.Public().Hex()
-	workerPubKey := workerSecret.Public()
-	now := time.Now().UTC().Truncate(time.Second)
-	source, err := NewContextVMHygieneObservationSource(servicePubKey, zap.NewNop())
-	if err != nil {
-		t.Fatal(err)
-	}
-	source.now = func() time.Time { return now }
-
-	register := func(requestID, dTag string) {
-		t.Helper()
-		if _, err := source.RegisterMaintenanceRequest(controlplane.MaintenanceRequestCorrelation{
-			Method: controlplane.MaintenanceWorkerRPCMethodScan, WorkerPubKey: workerPubKey.Hex(),
-			RequestEventID: requestID, RequestPubKey: servicePubKey, DTag: dTag,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	deliver := func(requestID, dTag, path string) {
-		t.Helper()
-		result, err := json.Marshal(cascadia.CascadiaMaintenanceScanResultV1Payload{
-			Candidates: []cascadia.CascadiaMaintenanceScanResultV1Candidate{{Id: path, Path: path, Class: domain.HygieneClassCruft}},
-			ScannedAt:  now.Format(time.RFC3339Nano), TotalCandidates: 1,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		source.HandleContextVMResponse(context.Background(), controlplane.ContextVMResponseEnvelope{
-			Event:          &nostr.Event{Kind: controlplane.KindContextVMMessage, PubKey: workerPubKey, Tags: nostr.Tags{{"p", servicePubKey}, {"e", requestID}}},
-			EnvelopeFormat: cascontextvm.EnvelopeFormatNIP59,
-			ReceivedAt:     now,
-			JSONRPC:        "2.0", ID: json.RawMessage(`"` + dTag + `"`), IDPresent: true,
-			Result: result, ResultPresent: true,
-		})
-	}
-
-	oldRequestID := strings.Repeat("a", 64)
-	newRequestID := strings.Repeat("b", 64)
-	register(oldRequestID, "old")
-	register(newRequestID, "new")
-	deliver(newRequestID, "new", "/srv/new")
-	deliver(oldRequestID, "old", "/srv/old")
-
-	observation, err := source.Latest(context.Background(), workerPubKey.Hex())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if observation == nil || len(observation.Candidates) != 1 || observation.Candidates[0].Path != "/srv/new" {
-		t.Fatalf("older response regressed latest scan: %+v", observation)
-	}
-	observation.Candidates[0].Path = "/mutated"
-	again, err := source.Latest(context.Background(), workerPubKey.Hex())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if again.Candidates[0].Path != "/srv/new" {
-		t.Fatalf("Latest returned source-owned candidate slice: %+v", again)
 	}
 }
 

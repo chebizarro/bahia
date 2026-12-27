@@ -435,6 +435,14 @@ func TestRelaySettingsHydratorEventOnlyOnSecondaryRelay(t *testing.T) {
 	secondary := censusRelay(t, *event)
 	pool := nostradapter.NewRelayPool([]string{primary, secondary}, zap.NewNop())
 	defer pool.Close()
+	var subscribed *nostradapter.MergedSubscription
+	original := relaySettingsSubscribeAllWithEOSE
+	relaySettingsSubscribeAllWithEOSE = func(pool *nostradapter.RelayPool, ctx context.Context, filters []nostr.Filter) (*nostradapter.MergedSubscription, error) {
+		merged, err := original(pool, ctx, filters)
+		subscribed = merged
+		return merged, err
+	}
+	defer func() { relaySettingsSubscribeAllWithEOSE = original }()
 	store := &memoryRelayPolicyProjectionStore{}
 	caughtUp := make(chan struct{}, 1)
 	h := NewRelaySettingsHydrator(RelaySettingsHydratorConfig{
@@ -448,8 +456,11 @@ func TestRelaySettingsHydratorEventOnlyOnSecondaryRelay(t *testing.T) {
 		OnCaughtUp: func(context.Context) { caughtUp <- struct{}{} },
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
 	done := make(chan error, 1)
+	defer func() {
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+	}()
 	go func() { done <- h.subscribe(ctx) }()
 	select {
 	case <-caughtUp:
@@ -463,9 +474,18 @@ func TestRelaySettingsHydratorEventOnlyOnSecondaryRelay(t *testing.T) {
 	require.Equal(t, secondary, projection.SourceRelay)
 	require.NotNil(t, projection.RelayConfirmedAt)
 	require.True(t, h.IsLive())
-	require.Equal(t, 2, h.relayEOSECount(), "both relays must independently complete catch-up")
-	cancel()
-	require.ErrorIs(t, <-done, context.Canceled)
+	// Aggregate EOSE accounts for each relay before its separate diagnostic
+	// notification is consumed by the hydrator.
+	require.NotNil(t, subscribed)
+	outcomes := subscribed.StoredOutcomes()
+	require.Len(t, outcomes, 2)
+	observed := make(map[string]nostradapter.RelayStoredStatus)
+	for _, outcome := range outcomes {
+		observed[outcome.RelayURL] = outcome.Status
+	}
+	require.Equal(t, map[string]nostradapter.RelayStoredStatus{
+		primary: nostradapter.RelayStoredEOSE, secondary: nostradapter.RelayStoredEOSE,
+	}, observed)
 }
 
 func TestRelaySettingsHydratorDrainsEventAfterEOSEFromSecondaryRelay(t *testing.T) {

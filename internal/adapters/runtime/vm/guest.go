@@ -10,6 +10,9 @@ import (
 )
 
 const (
+	// The probe uses only v2 frames. Newer guests accept this dialect too;
+	// offering the library's latest version breaks older deployed agents.
+	guestProbeProtocolVersion = 2
 	// guestProbeTimeout bounds the whole guest-agent probe (dial,
 	// handshake, ping, metrics) so a wedged guest cannot stall Observe.
 	guestProbeTimeout = 5 * time.Second
@@ -58,7 +61,7 @@ func probeGuestAgent(ctx context.Context, hv Hypervisor, name, imageID string, p
 
 	codec := protocol.NewCodecWithMaxFrameBytes(conn, maxGuestFrameBytes)
 	if err := codec.Send(protocol.Hello{
-		ProtocolVersion: protocol.CurrentVersion,
+		ProtocolVersion: guestProbeProtocolVersion,
 		ImageID:         imageID,
 		JobID:           "bahia-observe",
 	}); err != nil {
@@ -72,7 +75,7 @@ func probeGuestAgent(ctx context.Context, hv Hypervisor, name, imageID string, p
 	if !ok {
 		return nil, guestFrameError("hello_ack", frame)
 	}
-	if err := protocol.ValidateHelloAck(ack, protocol.CurrentVersion, imageID); err != nil {
+	if err := protocol.ValidateHelloAck(ack, guestProbeProtocolVersion, imageID); err != nil {
 		return nil, err
 	}
 

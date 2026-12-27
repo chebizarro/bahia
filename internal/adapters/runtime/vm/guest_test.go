@@ -54,6 +54,10 @@ func fakeGuestAgent(t *testing.T, conn net.Conn, imageID string, metrics *protoc
 		_ = codec.Send(protocol.ErrorFrame{Message: "expected hello"})
 		return
 	}
+	if hello.ProtocolVersion > 2 {
+		_ = codec.Send(protocol.ErrorFrame{Message: "guest supports at most protocol v2"})
+		return
+	}
 	version, err := protocol.NegotiateHello(hello, imageID)
 	if err != nil {
 		_ = codec.Send(protocol.ErrorFrame{Message: err.Error()})
