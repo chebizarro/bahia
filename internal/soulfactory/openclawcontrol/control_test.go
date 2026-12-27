@@ -3,6 +3,7 @@ package openclawcontrol
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -24,14 +25,16 @@ type recordingRunner struct {
 }
 
 type commandCall struct {
-	name string
-	args []string
+	name    string
+	args    []string
+	bounded bool
 }
 
-func (r *recordingRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+func (r *recordingRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.calls = append(r.calls, commandCall{name: name, args: append([]string{}, args...)})
+	_, bounded := ctx.Deadline()
+	r.calls = append(r.calls, commandCall{name: name, args: append([]string{}, args...), bounded: bounded})
 	if r.err != nil && (r.errAt == 0 || r.errAt == len(r.calls)) {
 		return nil, r.err
 	}
@@ -39,7 +42,7 @@ func (r *recordingRunner) Run(_ context.Context, name string, args ...string) ([
 		return r.outputs[len(r.calls)-1], nil
 	}
 	if containsArgSequence(args, "plugins", "list", "--json") {
-		return []byte(`{"plugins":[{"id":"nostr","status":"loaded","enabled":true}]}`), nil
+		return []byte(`{"plugins":[{"id":"nostr","status":"loaded","enabled":true,"version":"1.0.0"}]}`), nil
 	}
 	return []byte(`{"ok":true}`), nil
 }
@@ -51,8 +54,8 @@ type recordingOrchestrator struct {
 	err        error
 }
 
-func (o *recordingOrchestrator) Inspect(context.Context, RuntimeSpec) (RuntimeInspection, error) {
-	return RuntimeInspection{}, o.err
+func (o *recordingOrchestrator) Inspect(_ context.Context, spec RuntimeSpec) (RuntimeInspection, error) {
+	return RuntimeInspection{Exists: true, Labels: runtimeLabels(spec)}, nil
 }
 
 func (o *recordingOrchestrator) Reconcile(_ context.Context, spec RuntimeSpec) (RuntimeLineage, error) {
@@ -707,7 +710,7 @@ func TestProvisionBootstrapsPluginBeforeGatewayAndVerifiesBeforeAgentMutation(t 
 	runner := &recordingRunner{outputs: [][]byte{
 		[]byte(`{"plugins":[]}`),
 		[]byte(`{"installed":true}`),
-		[]byte(`{"plugins":[{"id":"nostr","status":"loaded","enabled":true}]}`),
+		[]byte(`{"plugins":[{"id":"nostr","status":"loaded","enabled":true,"version":"1.0.0"}]}`),
 	}}
 	orchestrator := &recordingOrchestrator{}
 	executor, err := New(Config{
@@ -730,7 +733,7 @@ func TestProvisionBootstrapsPluginBeforeGatewayAndVerifiesBeforeAgentMutation(t 
 
 func TestProvisionContinuesWhenRequiredRuntimePluginIsLoaded(t *testing.T) {
 	runner := &recordingRunner{outputs: [][]byte{
-		[]byte(`{"plugins":[{"id":"nostr","status":"loaded","enabled":true}]}`),
+		[]byte(`{"plugins":[{"id":"nostr","status":"loaded","enabled":true,"version":"1.0.0"}]}`),
 	}}
 	orchestrator := &recordingOrchestrator{}
 	executor, err := New(Config{
@@ -1090,4 +1093,161 @@ func countAgentMutationCalls(calls []commandCall) int {
 		}
 	}
 	return count
+}
+
+func TestFleetConfigReloadPluginRollout(t *testing.T) {
+	const old = `{"plugins":[{"id":"nostr","status":"loaded","version":"1.0.0"}]}`
+	const current = `{"plugins":[{"id":"nostr","status":"loaded","version":"2026.12.27"}]}`
+	const unknown = `{"plugins":[{"id":"nostr","status":"loaded"}]}`
+	for _, tc := range []struct {
+		name, pin, before, after, errorText string
+		expireAt                            int
+	}{
+		{name: "already pinned", pin: "@2026.12.27", before: current},
+		{name: "upgrade", pin: "@2026.12.27", before: old, after: current},
+		{name: "unpinned", before: unknown},
+		{name: "wrong version", pin: "@2026.12.27", before: old, after: old, errorText: "observed \"1.0.0\""},
+		{name: "version not reported", pin: "@2026.12.27", before: unknown, after: unknown, errorText: "not reported"},
+		{name: "install expiry", pin: "@2026.12.27", before: old, expireAt: 2, errorText: "deadline exceeded"},
+		{name: "restart expiry", pin: "@2026.12.27", before: old, expireAt: 3, errorText: "deadline exceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			executor, runner, orchestrator := provisionForGatewayLifecycle(t)
+			original := readStateForTest(t, executor.config.Root, "agent-gateway")
+			runner.outputs = [][]byte{[]byte(tc.before), nil, nil, []byte(tc.after)}
+			if tc.expireAt != 0 {
+				runner.err, runner.errAt = context.DeadlineExceeded, tc.expireAt
+			}
+			snapshot := soulfactory.FleetConfigSnapshot{
+				EventID: "fleet-revision", Author: "operator",
+				Document: soulfactory.FleetConfigDocument{
+					Schema:   soulfactory.SoulFactoryFleetConfigSchema,
+					Template: map[string]interface{}{},
+					Defaults: soulfactory.FleetConfigDefaults{RequiredPlugins: []string{"nostr=npm:openclaw-nostr" + tc.pin}},
+				},
+			}
+			invocation := testInvocation(soulfactory.RuntimeMethodConfigReload, "agent-gateway", "sha256:spec", map[string]interface{}{
+				"schema":        soulfactory.SoulFactoryConfigReloadSchema,
+				"target_fields": []interface{}{"fleet_config"},
+				"patch":         map[string]interface{}{"fleet_config": snapshot},
+			})
+			outcome := executor.Execute(t.Context(), invocation)
+			if tc.errorText != "" {
+				assertGatewayFailure(t, executor, invocation, outcome, tc.errorText, tc.expireAt != 0)
+			} else {
+				assertSuccess(t, outcome, "running")
+			}
+			for _, call := range runner.calls {
+				if !call.bounded {
+					t.Fatalf("unbounded gateway command: %+v", call)
+				}
+			}
+			restarted := tc.after != ""
+			wantCalls := 1
+			if restarted {
+				wantCalls = 4
+			} else if tc.expireAt != 0 {
+				wantCalls = tc.expireAt
+			}
+			if outcome.Result["restart"] != restarted || len(runner.calls) != wantCalls || (len(orchestrator.reconciles) == 1) != restarted {
+				t.Fatalf("result=%+v calls=%+v reconciles=%d", outcome.Result, runner.calls, len(orchestrator.reconciles))
+			}
+			if wantCalls > 1 && !containsArgSequence(runner.calls[1].args, "plugins", "install", "npm:openclaw-nostr"+tc.pin, "--force") {
+				t.Fatalf("install call = %+v", runner.calls[1])
+			}
+			if restarted && (runner.calls[2].name != "docker-test" || !containsArgSequence(runner.calls[2].args, "restart", orchestrator.reconciles[0].ContainerName) ||
+				!containsArgSequence(runner.calls[3].args, "plugins", "list", "--json")) {
+				t.Fatalf("restart/verify calls = %+v", runner.calls[2:])
+			}
+			if tc.name == "upgrade" {
+				if !reflect.DeepEqual(outcome.Result["installed_plugins"], []string{"nostr"}) ||
+					!reflect.DeepEqual(outcome.Result["loaded_plugin_versions"], map[string]string{"nostr": "2026.12.27"}) {
+					t.Fatalf("upgrade result = %+v", outcome.Result)
+				}
+				if got := orchestrator.reconciles[0].ConfigRevision; got != original.ConfigRevision {
+					t.Fatalf("reconcile used wrong ownership revision: %s", got)
+				}
+				// A plain restart must verify the published pin, not reinstall or
+				// fall back to the wrapper's original required version.
+				runner.calls = nil
+				runner.outputs = [][]byte{nil, []byte(old)}
+				redeploy := testInvocation(soulfactory.RuntimeMethodRedeploy, "agent-gateway", "sha256:spec", map[string]interface{}{
+					"strategy": "restart", "reason": "verify fleet pin",
+				})
+				outcome := executor.Execute(t.Context(), redeploy)
+				assertGatewayFailure(t, executor, redeploy, outcome, "expected version \"2026.12.27\"", false)
+				if len(runner.calls) != 2 {
+					t.Fatalf("redeploy made unexpected calls: %+v", runner.calls)
+				}
+			}
+		})
+	}
+}
+
+func TestRedeployGateway(t *testing.T) {
+	for _, name := range []string{"healthy and replayed", "recovery failed", "unsupported strategy"} {
+		t.Run(name, func(t *testing.T) {
+			executor, runner, orchestrator := provisionForGatewayLifecycle(t)
+			strategy := "restart"
+			if name == "recovery failed" {
+				orchestrator.err = errors.New("health check failed")
+			}
+			if name == "unsupported strategy" {
+				strategy = "rebuild"
+			}
+			invocation := testInvocation(soulfactory.RuntimeMethodRedeploy, "agent-gateway", "sha256:spec", map[string]interface{}{
+				"strategy": strategy, "reason": "operator requested restart",
+			})
+			outcome := executor.Execute(t.Context(), invocation)
+			switch name {
+			case "recovery failed":
+				assertGatewayFailure(t, executor, invocation, outcome, "did not recover", true)
+				if len(runner.calls) != 1 || len(orchestrator.reconciles) != 1 || outcome.Result["restart"] != true {
+					t.Fatalf("failed restart result=%+v calls=%+v", outcome.Result, runner.calls)
+				}
+			case "unsupported strategy":
+				if outcome.Status != StatusRejected || len(runner.calls) != 0 {
+					t.Fatalf("unsupported strategy outcome=%+v calls=%+v", outcome, runner.calls)
+				}
+			default:
+				assertSuccess(t, outcome, "running")
+				replay := executor.Execute(t.Context(), invocation)
+				assertSuccess(t, replay, "running")
+				if len(runner.calls) != 2 || len(orchestrator.reconciles) != 1 || outcome.Result["restart"] != true || replay.Result["restart"] != true ||
+					!containsArgSequence(runner.calls[0].args, "restart", orchestrator.reconciles[0].ContainerName) ||
+					!containsArgSequence(runner.calls[1].args, "plugins", "list", "--json") {
+					t.Fatalf("restart outcome=%+v replay=%+v calls=%+v", outcome.Result, replay.Result, runner.calls)
+				}
+			}
+		})
+	}
+}
+
+func provisionForGatewayLifecycle(t *testing.T) (*Executor, *recordingRunner, *recordingOrchestrator) {
+	t.Helper()
+	runner := &recordingRunner{}
+	orchestrator := &recordingOrchestrator{}
+	executor, err := New(Config{
+		Root: t.TempDir(), OpenClawBin: "openclaw-test", DockerBin: "docker-test",
+		RuntimeMode: RuntimeModePerAgentCompose, ImageDigest: testImageDigest, SourceCommit: testSourceCommit,
+		RequiredPlugins: []string{"nostr=npm:openclaw-nostr@1.0.0"}, Runner: runner, Orchestrator: orchestrator,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSuccess(t, executor.Execute(t.Context(), testProvisionInvocation("agent-gateway", "sha256:spec")), "running")
+	runner.calls = nil
+	orchestrator.reconciles = nil
+	return executor, runner, orchestrator
+}
+
+func assertGatewayFailure(t *testing.T, executor *Executor, invocation soulfactory.OpenClawControlInvocation, outcome *soulfactory.OpenClawControlOutcome, message string, retryable bool) {
+	t.Helper()
+	if outcome.Status != StatusFailed || outcome.Error == nil || outcome.Error.Retryable != retryable || !strings.Contains(outcome.Error.Message, message) {
+		t.Fatalf("expected failure containing %q (retryable=%v): %+v error=%+v", message, retryable, outcome, outcome.Error)
+	}
+	state := readStateForTest(t, executor.config.Root, invocation.AgentID)
+	if state.State != "failed" || state.LastMethod != invocation.Method || state.LastReason != outcome.Error.Message {
+		t.Fatalf("failure not recorded in state: %+v", state)
+	}
 }

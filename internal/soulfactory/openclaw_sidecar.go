@@ -61,6 +61,7 @@ var openClawCommandDriverDefaultMethods = []string{
 	RuntimeMethodPersonaUpdate,
 	RuntimeMethodConfigReload,
 	RuntimeMethodMemoryReindex,
+	RuntimeMethodRedeploy,
 	RuntimeMethodRevoke,
 }
 

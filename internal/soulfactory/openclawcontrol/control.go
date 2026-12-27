@@ -68,10 +68,14 @@ type ExecRunner struct{}
 
 func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = 2 * time.Second
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if errors.Is(err, exec.ErrNotFound) {
 			return nil, RuntimeUnavailableError{Message: fmt.Sprintf("OpenClaw CLI %q was not found", name)}
 		}
@@ -209,6 +213,8 @@ func (e *Executor) Execute(ctx context.Context, invocation soulfactory.OpenClawC
 		return e.configReload(ctx, invocation)
 	case soulfactory.RuntimeMethodMemoryReindex:
 		return e.memoryReindex(invocation)
+	case soulfactory.RuntimeMethodRedeploy:
+		return e.redeploy(ctx, invocation)
 	case soulfactory.RuntimeMethodRevoke:
 		return e.revoke(ctx, invocation)
 	default:
@@ -406,7 +412,18 @@ func (e *Executor) configReload(ctx context.Context, invocation soulfactory.Open
 	if err := atomicWriteFile(paths.AgentsFile, []byte(renderAgents(updatedInvocation, "")), 0o600); err != nil {
 		return failed(ErrorExecutionFailed, "write reloaded AGENTS.md: "+err.Error(), true, nil)
 	}
-	if err := e.renderReloadRuntimeFiles(ctx, updatedInvocation, state, paths, req.TargetFields); err != nil {
+	report := newPluginReport()
+	reloadFleet := containsString(req.TargetFields, "fleet_config")
+	var fleetSpec RuntimeSpec
+	if reloadFleet {
+		fleetSpec, err = e.fleetReloadRuntimeSpec(updatedInvocation, state, paths)
+		if err == nil {
+			err = e.renderRuntimeFilesWithOptions(ctx, updatedInvocation, fleetSpec, paths, false)
+		}
+		if err != nil {
+			return e.persistRuntimeChangeFailure(invocation, failed(ErrorExecutionFailed, err.Error(), true, nil), state, paths, report)
+		}
+	} else if err := e.renderReloadRuntimeFiles(updatedInvocation, state, paths, req.TargetFields); err != nil {
 		return failed(ErrorExecutionFailed, err.Error(), true, nil)
 	}
 	provenance["spec_hash"] = newSpecHash
@@ -421,6 +438,18 @@ func (e *Executor) configReload(ctx context.Context, invocation soulfactory.Open
 	if err := atomicWriteJSON(paths.Provenance, provenance, 0o600); err != nil {
 		return failed(ErrorExecutionFailed, "write reload provenance: "+err.Error(), true, nil)
 	}
+	if reloadFleet && !e.config.DryRun {
+		// The rendered revision is not an ownership label on the existing deployment.
+		owned := e.runtimeSpecFromState(state, paths)
+		owned.PluginRequirements = fleetSpec.PluginRequirements
+		outcome := e.ensureRuntimePlugins(ctx, owned, &report)
+		if report.lineage.ContainerID != "" {
+			applyLineage(&state, report.lineage)
+		}
+		if outcome != nil {
+			return e.persistRuntimeChangeFailure(invocation, outcome, state, paths, report)
+		}
+	}
 	state.SpecHash = newSpecHash
 	state.State = "running"
 	state.UpdatedAt = e.config.Now().Unix()
@@ -428,12 +457,92 @@ func (e *Executor) configReload(ctx context.Context, invocation soulfactory.Open
 	state.LastReason = ""
 	result := e.resultFromState(state, state.UpdatedAt)
 	result["reloaded"] = append([]string{}, req.TargetFields...)
-	result["restart"] = false
+	if reloadFleet {
+		report.addTo(result)
+	} else {
+		result["restart"] = false
+	}
 	outcome := success(result)
 	if err := e.persistInvocationOutcome(invocation, outcome, state, paths); err != nil {
 		return failed(ErrorExecutionFailed, err.Error(), true, nil)
 	}
 	return outcome
+}
+
+func (e *Executor) redeploy(ctx context.Context, invocation soulfactory.OpenClawControlInvocation) *soulfactory.OpenClawControlOutcome {
+	paths := e.paths(invocation.AgentID)
+	state, ok, err := readJSONFile[State](paths.State)
+	if err != nil {
+		return failed(ErrorExecutionFailed, "read OpenClaw agent state: "+err.Error(), true, nil)
+	}
+	if !ok || state.State == "revoked" {
+		return rejected(ErrorMissingRequired, "redeploy requires existing non-revoked OpenClaw agent state", false, nil)
+	}
+	paths = e.pathsForState(state)
+	if replay, replayed := e.replayOutcome(invocation, paths, state); replayed {
+		return replay
+	}
+	if err := requireStringParam(invocation.Params, "reason"); err != nil {
+		return rejected(ErrorMissingRequired, err.Error(), false, nil)
+	}
+	if firstString(invocation.Params, "strategy") != "restart" || firstString(invocation.Params, "target_environment") != "" {
+		return rejected(ErrorUnsupportedMethod, "OpenClaw redeploy supports only strategy restart in the existing environment", false, nil)
+	}
+	if invocation.SpecHash != state.SpecHash {
+		return rejected(ErrorSpecHashMismatch, "redeploy spec_hash does not match local state", false, nil)
+	}
+
+	report := newPluginReport()
+	if !e.config.DryRun {
+		provenance, _, err := readJSONFile[map[string]interface{}](paths.Provenance)
+		if err != nil {
+			return failed(ErrorExecutionFailed, "read redeploy provenance: "+err.Error(), true, nil)
+		}
+		params, _ := provenance["params"].(map[string]interface{})
+		snapshot, err := fleetConfigSnapshotFromParams(params)
+		if err != nil {
+			return failed(ErrorExecutionFailed, "read redeploy fleet config: "+err.Error(), false, nil)
+		}
+		spec := e.runtimeSpecFromState(state, paths)
+		spec.PluginRequirements = e.requiredPlugins(snapshot)
+		if outcome := e.checkGatewayOwnership(ctx, spec); outcome != nil {
+			return e.persistRuntimeChangeFailure(invocation, outcome, state, paths, report)
+		}
+		if outcome := e.restartGateway(ctx, spec, &report); outcome != nil {
+			return e.persistRuntimeChangeFailure(invocation, outcome, state, paths, report)
+		}
+		applyLineage(&state, report.lineage)
+		if len(spec.PluginRequirements) != 0 {
+			inventory, outcome := e.runtimePluginInventory(ctx, spec)
+			if outcome == nil {
+				outcome = report.verify(inventory, spec.PluginRequirements)
+			}
+			if outcome != nil {
+				return e.persistRuntimeChangeFailure(invocation, outcome, state, paths, report)
+			}
+		}
+	}
+	state.State = "running"
+	state.UpdatedAt = e.config.Now().Unix()
+	state.LastMethod = invocation.Method
+	state.LastReason = ""
+	result := e.resultFromState(state, state.UpdatedAt)
+	report.addTo(result)
+	outcome := success(result)
+	if err := e.persistInvocationOutcome(invocation, outcome, state, paths); err != nil {
+		return failed(ErrorExecutionFailed, err.Error(), true, nil)
+	}
+	return outcome
+}
+
+func (e *Executor) persistRuntimeChangeFailure(invocation soulfactory.OpenClawControlInvocation, outcome *soulfactory.OpenClawControlOutcome, state State, paths localPaths, report pluginReport) *soulfactory.OpenClawControlOutcome {
+	state.State = "failed"
+	state.UpdatedAt = e.config.Now().Unix()
+	state.LastMethod = invocation.Method
+	state.LastReason = errorMessage(outcome)
+	outcome.Result = e.resultFromState(state, state.UpdatedAt)
+	report.addTo(outcome.Result)
+	return e.persistFailure(invocation, outcome, state, paths)
 }
 
 func (e *Executor) memoryReindex(invocation soulfactory.OpenClawControlInvocation) *soulfactory.OpenClawControlOutcome {
@@ -846,11 +955,11 @@ func (e *Executor) provision(ctx context.Context, invocation soulfactory.OpenCla
 		if outcome.Status != StatusSuccess || e.config.DryRun {
 			return outcome
 		}
-		lineage, reconcileErr := e.config.Orchestrator.Reconcile(ctx, spec)
+		lineage, reconcileErr := e.reconcileGateway(ctx, spec)
 		if reconcileErr != nil {
 			return failed(ErrorExecutionFailed, reconcileErr.Error(), true, nil)
 		}
-		if pluginOutcome := e.ensureRuntimePlugins(ctx, spec); pluginOutcome != nil {
+		if pluginOutcome := e.ensureRuntimePlugins(ctx, spec, nil); pluginOutcome != nil {
 			return pluginOutcome
 		}
 		applyLineage(&state, lineage)
@@ -906,28 +1015,29 @@ func (e *Executor) provision(ctx context.Context, invocation soulfactory.OpenCla
 		RuntimePubkey:    invocation.Envelope.Target.RuntimePubkey,
 	}
 	if !e.config.DryRun {
-		if outcome := e.bootstrapRuntimePlugins(ctx, spec); outcome != nil {
-			_ = e.config.Orchestrator.Delete(ctx, spec)
+		report := newPluginReport()
+		if outcome := e.bootstrapRuntimePlugins(ctx, spec, &report); outcome != nil {
+			_ = e.deleteGateway(ctx, spec)
 			state.State = "failed"
 			state.LastReason = errorMessage(outcome)
 			return e.persistFailure(invocation, outcome, state, paths)
 		}
-		lineage, reconcileErr := e.config.Orchestrator.Reconcile(ctx, spec)
+		lineage, reconcileErr := e.reconcileGateway(ctx, spec)
 		if reconcileErr != nil {
-			_ = e.config.Orchestrator.Delete(ctx, spec)
+			_ = e.deleteGateway(ctx, spec)
 			state.State = "failed"
 			state.LastReason = reconcileErr.Error()
 			return e.persistFailure(invocation, failed(ErrorExecutionFailed, reconcileErr.Error(), true, nil), state, paths)
 		}
 		applyLineage(&state, lineage)
-		if outcome := e.ensureRuntimePlugins(ctx, spec); outcome != nil {
-			_ = e.config.Orchestrator.Delete(ctx, spec)
+		if outcome := e.ensureRuntimePlugins(ctx, spec, &report); outcome != nil {
+			_ = e.deleteGateway(ctx, spec)
 			state.State = "failed"
 			state.LastReason = errorMessage(outcome)
 			return e.persistFailure(invocation, outcome, state, paths)
 		}
 		if outcome := e.runProvisionCommands(ctx, invocation, paths, spec, contract); outcome != nil {
-			_ = e.config.Orchestrator.Delete(ctx, spec)
+			_ = e.deleteGateway(ctx, spec)
 			state.State = "failed"
 			state.LastReason = errorMessage(outcome)
 			return e.persistFailure(invocation, outcome, state, paths)
@@ -941,7 +1051,7 @@ func (e *Executor) provision(ctx context.Context, invocation soulfactory.OpenCla
 	return outcome
 }
 
-func (e *Executor) bootstrapRuntimePlugins(ctx context.Context, spec RuntimeSpec) *soulfactory.OpenClawControlOutcome {
+func (e *Executor) bootstrapRuntimePlugins(ctx context.Context, spec RuntimeSpec, report *pluginReport) *soulfactory.OpenClawControlOutcome {
 	prefix := []string{
 		"compose", "--project-name", spec.DeploymentID, "--file", spec.ComposePath,
 		"run", "--rm", "--no-deps", "--name", spec.DeploymentID + "-bootstrap",
@@ -956,7 +1066,7 @@ func (e *Executor) bootstrapRuntimePlugins(ctx context.Context, spec RuntimeSpec
 		prefix = append(prefix, "--label", key+"="+labels[key])
 	}
 	prefix = append(prefix, "-e", "OPENCLAW_CONFIG_PATH=/tmp/openclaw-bootstrap.json", "gateway", "node", "dist/index.js")
-	out, err := e.config.Runner.Run(ctx, e.config.DockerBin, append(prefix, "plugins", "list", "--json")...)
+	out, err := e.runGatewayCommand(ctx, e.config.DockerBin, append(prefix, "plugins", "list", "--json")...)
 	if err != nil {
 		return failed(ErrorExecutionFailed, "inspect dedicated OpenClaw bootstrap plugins: "+err.Error(), true, nil)
 	}
@@ -966,12 +1076,13 @@ func (e *Executor) bootstrapRuntimePlugins(ctx context.Context, spec RuntimeSpec
 	}
 	for _, requirement := range spec.PluginRequirements {
 		id, source, _ := parsePluginRequirement(requirement)
-		if pluginLoaded(inventory, id) {
+		if _, ok := loadedPlugin(inventory, id, pinnedPluginVersion(source)); ok {
 			continue
 		}
-		if _, err := e.config.Runner.Run(ctx, e.config.DockerBin, append(prefix, "plugins", "install", source)...); err != nil {
+		if _, err := e.runGatewayCommand(ctx, e.config.DockerBin, append(prefix, pluginInstallArgs(source)...)...); err != nil {
 			return failed(ErrorExecutionFailed, "install dedicated OpenClaw bootstrap plugin: "+err.Error(), true, nil)
 		}
+		report.installed = append(report.installed, id)
 	}
 	return nil
 }
@@ -1013,14 +1124,11 @@ func (e *Executor) runtimeSpec(invocation soulfactory.OpenClawControlInvocation,
 	if err != nil {
 		return RuntimeSpec{}, err
 	}
-	pluginRequirements := append([]string{}, e.config.RequiredPlugins...)
+	pluginRequirements := e.requiredPlugins(fleetSnapshot)
 	defaultBindings := append([]string{}, e.config.DefaultBindings...)
 	model := firstString(runtimeParams, "model")
 	if fleetSnapshot != nil {
 		// Fleet defaults replace environment defaults when explicitly supplied.
-		if fleetSnapshot.Document.Defaults.RequiredPlugins != nil {
-			pluginRequirements = append([]string{}, fleetSnapshot.Document.Defaults.RequiredPlugins...)
-		}
 		if fleetSnapshot.Document.Defaults.Bindings != nil {
 			defaultBindings = append([]string{}, fleetSnapshot.Document.Defaults.Bindings...)
 		}
@@ -1276,7 +1384,7 @@ func (e *Executor) renderRuntimeFilesWithOptions(ctx context.Context, invocation
 	return nil
 }
 
-func (e *Executor) renderReloadRuntimeFiles(ctx context.Context, invocation soulfactory.OpenClawControlInvocation, state State, paths localPaths, targets []string) error {
+func (e *Executor) renderReloadRuntimeFiles(invocation soulfactory.OpenClawControlInvocation, state State, paths localPaths, targets []string) error {
 	runtimeConfig, _, err := readJSONFile[map[string]interface{}](paths.RuntimeConfig)
 	if err != nil {
 		return fmt.Errorf("read dedicated OpenClaw config: %w", err)
@@ -1287,12 +1395,6 @@ func (e *Executor) renderReloadRuntimeFiles(ctx context.Context, invocation soul
 	targeted := make(map[string]struct{}, len(targets))
 	for _, target := range targets {
 		targeted[target] = struct{}{}
-	}
-	if _, reloadFleet := targeted["fleet_config"]; reloadFleet {
-		if len(targeted) != 1 {
-			return fmt.Errorf("fleet_config reload cannot be mixed with agent-scoped targets")
-		}
-		return e.renderFleetReloadRuntimeFiles(ctx, invocation, state, paths)
 	}
 	if _, reloadRuntime := targeted["runtime"]; reloadRuntime {
 		channels, _ := runtimeConfig["channels"].(map[string]interface{})
@@ -1352,17 +1454,11 @@ func (e *Executor) renderReloadRuntimeFiles(ctx context.Context, invocation soul
 	return nil
 }
 
-func (e *Executor) renderFleetReloadRuntimeFiles(
-	ctx context.Context,
-	invocation soulfactory.OpenClawControlInvocation,
-	state State,
-	paths localPaths,
-) error {
-	spec, err := e.fleetReloadRuntimeSpec(invocation, state, paths)
-	if err != nil {
-		return err
+func (e *Executor) requiredPlugins(snapshot *soulfactory.FleetConfigSnapshot) []string {
+	if snapshot != nil && snapshot.Document.Defaults.RequiredPlugins != nil {
+		return snapshot.Document.Defaults.RequiredPlugins
 	}
-	return e.renderRuntimeFilesWithOptions(ctx, invocation, spec, paths, false)
+	return e.config.RequiredPlugins
 }
 
 func (e *Executor) fleetReloadRuntimeSpec(
@@ -1379,12 +1475,9 @@ func (e *Executor) fleetReloadRuntimeSpec(
 	}
 	runtimeParams, _ := invocation.Params["runtime"].(map[string]interface{})
 	model := firstString(runtimeParams, "model")
-	pluginRequirements := append([]string{}, e.config.RequiredPlugins...)
+	pluginRequirements := e.requiredPlugins(fleetSnapshot)
 	defaultBindings := append([]string{}, e.config.DefaultBindings...)
 	if fleetSnapshot != nil {
-		if fleetSnapshot.Document.Defaults.RequiredPlugins != nil {
-			pluginRequirements = append([]string{}, fleetSnapshot.Document.Defaults.RequiredPlugins...)
-		}
 		if fleetSnapshot.Document.Defaults.Bindings != nil {
 			defaultBindings = append([]string{}, fleetSnapshot.Document.Defaults.Bindings...)
 		}
@@ -1487,43 +1580,176 @@ func removeRuntimeData(paths localPaths) error {
 	return nil
 }
 
-// ensureRuntimePlugins installs requirements only inside the owned dedicated
-// gateway and verifies them after a controlled restart.
-func (e *Executor) ensureRuntimePlugins(ctx context.Context, spec RuntimeSpec) *soulfactory.OpenClawControlOutcome {
-	if len(spec.PluginRequirements) == 0 {
-		return nil
+const gatewayStepTimeout = 3 * time.Minute // Longer than Compose's 120-second health wait.
+
+func (e *Executor) runGatewayCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, gatewayStepTimeout)
+	defer cancel()
+	return e.config.Runner.Run(ctx, name, args...)
+}
+
+func (e *Executor) reconcileGateway(ctx context.Context, spec RuntimeSpec) (RuntimeLineage, error) {
+	ctx, cancel := context.WithTimeout(ctx, gatewayStepTimeout)
+	defer cancel()
+	return e.config.Orchestrator.Reconcile(ctx, spec)
+}
+
+func (e *Executor) deleteGateway(ctx context.Context, spec RuntimeSpec) error {
+	ctx, cancel := context.WithTimeout(ctx, gatewayStepTimeout)
+	defer cancel()
+	return e.config.Orchestrator.Delete(ctx, spec)
+}
+
+type pluginReport struct {
+	restarted bool
+	installed []string
+	versions  map[string]string
+	lineage   RuntimeLineage
+}
+
+func newPluginReport() pluginReport {
+	return pluginReport{installed: []string{}, versions: map[string]string{}}
+}
+
+func (r *pluginReport) addTo(result map[string]interface{}) {
+	result["restart"] = r.restarted
+	result["installed_plugins"] = r.installed
+	result["loaded_plugin_versions"] = r.versions
+}
+
+func (e *Executor) checkGatewayOwnership(ctx context.Context, spec RuntimeSpec) *soulfactory.OpenClawControlOutcome {
+	ctx, cancel := context.WithTimeout(ctx, gatewayStepTimeout)
+	defer cancel()
+	inspection, err := e.config.Orchestrator.Inspect(ctx, spec)
+	if err != nil {
+		return failed(ErrorRuntimeUnavailable, "inspect dedicated OpenClaw gateway: "+err.Error(), true, nil)
 	}
+	if !inspection.Exists {
+		return failed(ErrorRuntimeUnavailable, "dedicated OpenClaw gateway does not exist", true, nil)
+	}
+	if err := verifyRuntimeOwnership(spec, inspection.Labels); err != nil {
+		return failed(ErrorExecutionFailed, err.Error(), false, nil)
+	}
+	return nil
+}
+
+func (e *Executor) restartGateway(ctx context.Context, spec RuntimeSpec, report *pluginReport) *soulfactory.OpenClawControlOutcome {
+	if _, err := e.runGatewayCommand(ctx, e.config.DockerBin, "restart", spec.ContainerName); err != nil {
+		return failed(ErrorExecutionFailed, "restart dedicated OpenClaw gateway: "+err.Error(), true, nil)
+	}
+	report.restarted = true
+	lineage, err := e.reconcileGateway(ctx, spec)
+	if err != nil {
+		return failed(ErrorRuntimeUnavailable, "dedicated OpenClaw gateway did not recover after restart: "+err.Error(), true, nil)
+	}
+	report.lineage = lineage
+	return nil
+}
+
+func (e *Executor) runtimePluginInventory(ctx context.Context, spec RuntimeSpec) (interface{}, *soulfactory.OpenClawControlOutcome) {
+	ctx, cancel := context.WithTimeout(ctx, gatewayStepTimeout)
+	defer cancel()
 	out, outcome := e.runOpenClawOutput(ctx, e.containerArgsFor(spec.ContainerName, "plugins", "list", "--json")...)
 	if outcome != nil {
-		return outcome
+		return nil, outcome
 	}
 	var inventory interface{}
 	if err := json.Unmarshal(out, &inventory); err != nil {
-		return failed(ErrorExecutionFailed, "parse OpenClaw plugin inventory: "+err.Error(), true, nil)
+		return nil, failed(ErrorExecutionFailed, "parse OpenClaw plugin inventory: "+err.Error(), true, nil)
 	}
-	for _, requirement := range spec.PluginRequirements {
-		id, source, _ := parsePluginRequirement(requirement)
-		if pluginLoaded(inventory, id) {
-			continue
-		}
-		if _, installOutcome := e.runOpenClawOutput(ctx, e.containerArgsFor(spec.ContainerName, "plugins", "install", source)...); installOutcome != nil {
-			return installOutcome
-		}
-		if _, err := e.config.Runner.Run(ctx, e.config.DockerBin, "restart", spec.ContainerName); err != nil {
-			return failed(ErrorExecutionFailed, "restart dedicated OpenClaw gateway after plugin installation: "+err.Error(), true, nil)
-		}
-		if _, err := e.config.Orchestrator.Reconcile(ctx, spec); err != nil {
-			return failed(ErrorRuntimeUnavailable, "dedicated OpenClaw gateway did not recover after plugin installation: "+err.Error(), true, nil)
-		}
-		out, outcome = e.runOpenClawOutput(ctx, e.containerArgsFor(spec.ContainerName, "plugins", "list", "--json")...)
-		if outcome != nil {
-			return outcome
-		}
-		if err := json.Unmarshal(out, &inventory); err != nil || !pluginLoaded(inventory, id) {
-			return failed(ErrorRuntimeUnavailable, fmt.Sprintf("required OpenClaw plugin %q was not loaded after dedicated gateway restart", id), true, nil)
+	return inventory, nil
+}
+
+func verifyRequiredPlugin(inventory interface{}, id, pin string) *soulfactory.OpenClawControlOutcome {
+	version, loaded := loadedPlugin(inventory, id, "")
+	if !loaded {
+		return failed(ErrorRuntimeUnavailable, fmt.Sprintf("required OpenClaw plugin %q was not loaded after dedicated gateway restart or startup", id), true, nil)
+	}
+	if pin != "" {
+		if _, matches := loadedPlugin(inventory, id, pin); !matches {
+			return failed(ErrorRuntimeUnavailable, fmt.Sprintf("required OpenClaw plugin %q: expected version %q after dedicated gateway restart or startup, observed %q (empty means not reported)", id, pin, version), false, nil)
 		}
 	}
 	return nil
+}
+
+// ensureRuntimePlugins installs requirements only inside the owned dedicated
+// gateway and verifies them after a controlled restart.
+func (e *Executor) ensureRuntimePlugins(ctx context.Context, spec RuntimeSpec, report *pluginReport) *soulfactory.OpenClawControlOutcome {
+	if len(spec.PluginRequirements) == 0 {
+		return nil
+	}
+	if report == nil {
+		local := newPluginReport()
+		report = &local
+	}
+	if outcome := e.checkGatewayOwnership(ctx, spec); outcome != nil {
+		return outcome
+	}
+	inventory, outcome := e.runtimePluginInventory(ctx, spec)
+	if outcome != nil {
+		return outcome
+	}
+	for _, requirement := range spec.PluginRequirements {
+		id, source, _ := parsePluginRequirement(requirement)
+		pin := pinnedPluginVersion(source)
+		if _, ok := loadedPlugin(inventory, id, pin); ok {
+			continue
+		}
+		if pin != "" && containsString(report.installed, id) {
+			return verifyRequiredPlugin(inventory, id, pin)
+		}
+		installCtx, cancel := context.WithTimeout(ctx, gatewayStepTimeout)
+		_, installOutcome := e.runOpenClawOutput(installCtx, e.containerArgsFor(spec.ContainerName, pluginInstallArgs(source)...)...)
+		cancel()
+		if installOutcome != nil {
+			return installOutcome
+		}
+		report.installed = append(report.installed, id)
+		if outcome := e.restartGateway(ctx, spec, report); outcome != nil {
+			return outcome
+		}
+		inventory, outcome = e.runtimePluginInventory(ctx, spec)
+		if outcome != nil {
+			return outcome
+		}
+		if outcome := verifyRequiredPlugin(inventory, id, pin); outcome != nil {
+			return outcome
+		}
+	}
+	return report.verify(inventory, spec.PluginRequirements)
+}
+
+func (r *pluginReport) verify(inventory interface{}, requirements []string) *soulfactory.OpenClawControlOutcome {
+	for _, requirement := range requirements {
+		id, source, _ := parsePluginRequirement(requirement)
+		pin := pinnedPluginVersion(source)
+		if outcome := verifyRequiredPlugin(inventory, id, pin); outcome != nil {
+			return outcome
+		}
+		if version, _ := loadedPlugin(inventory, id, pin); version != "" {
+			r.versions[id] = version
+		}
+	}
+	return nil
+}
+
+// Exact registry versions, not dist-tags, ranges, paths, or git references.
+var exactPluginSource = regexp.MustCompile(`^(?:npm:|clawhub:)?(?:@[a-zA-Z0-9._-]+/)?[a-zA-Z0-9._-]+@(v?[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?(?:\+[a-zA-Z0-9.-]+)?)$`)
+
+func pinnedPluginVersion(source string) string {
+	if match := exactPluginSource.FindStringSubmatch(source); match != nil {
+		return strings.TrimPrefix(match[1], "v")
+	}
+	return ""
+}
+
+func pluginInstallArgs(source string) []string {
+	args := []string{"plugins", "install", source}
+	if pinnedPluginVersion(source) != "" {
+		args = append(args, "--force")
+	}
+	return args
 }
 
 func parsePluginRequirement(requirement string) (string, string, error) {
@@ -1534,28 +1760,29 @@ func parsePluginRequirement(requirement string) (string, string, error) {
 	return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), nil
 }
 
-func pluginLoaded(value interface{}, id string) bool {
+func loadedPlugin(value interface{}, id, pin string) (string, bool) {
 	switch typed := value.(type) {
 	case []interface{}:
 		for _, item := range typed {
-			if pluginLoaded(item, id) {
-				return true
+			if version, ok := loadedPlugin(item, id, pin); ok {
+				return version, true
 			}
 		}
 	case map[string]interface{}:
 		pluginID, _ := typed["id"].(string)
 		status, _ := typed["status"].(string)
 		enabled, hasEnabled := typed["enabled"].(bool)
-		if pluginID == id && status == "loaded" && (!hasEnabled || enabled) {
-			return true
+		version, _ := typed["version"].(string)
+		if pluginID == id && status == "loaded" && (!hasEnabled || enabled) && (pin == "" || version == pin) {
+			return version, true
 		}
 		for _, item := range typed {
-			if pluginLoaded(item, id) {
-				return true
+			if version, ok := loadedPlugin(item, id, pin); ok {
+				return version, true
 			}
 		}
 	}
-	return false
+	return "", false
 }
 
 func (e *Executor) existingProvisionOutcome(invocation soulfactory.OpenClawControlInvocation, paths localPaths, state State) *soulfactory.OpenClawControlOutcome {
@@ -1933,7 +2160,7 @@ func (e *Executor) replayOutcome(invocation soulfactory.OpenClawControlInvocatio
 		return nil, false
 	}
 	lastOutcome, ok, err := readJSONFile[soulfactory.OpenClawControlOutcome](paths.LastOutcome)
-	if err == nil && ok && lastOutcome.Status != StatusSuccess {
+	if err == nil && ok && (lastOutcome.Status != StatusSuccess || invocation.Method == soulfactory.RuntimeMethodRedeploy || (invocation.Method == soulfactory.RuntimeMethodConfigReload && lastOutcome.Result["installed_plugins"] != nil)) {
 		return &lastOutcome, true
 	}
 	return success(e.resultFromState(state, state.UpdatedAt)), true
