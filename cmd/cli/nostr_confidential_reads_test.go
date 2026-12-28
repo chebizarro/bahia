@@ -17,6 +17,7 @@ import (
 	"github.com/openagentsinc/bahia/internal/domain"
 	"github.com/openagentsinc/bahia/internal/kinds"
 	"github.com/openagentsinc/bahia/pkg/client"
+	"github.com/spf13/cobra"
 )
 
 type confidentialFixture struct {
@@ -330,5 +331,38 @@ func TestCLIConfidentialCursorStaleAndNonMember(t *testing.T) {
 		if err != nil || out != "not readable with this key\n" {
 			t.Fatalf("nonmember %v: err=%v out=%q", command, err, out)
 		}
+	}
+}
+
+// The production NIP-46 signer type, not a stand-in, must be accepted by the
+// read paths. The test above substitutes a plain-key signer, which satisfies
+// nostr.Keyer on its own and so hid that *cliNIP46Signer did not.
+func TestCLIReadSignerAcceptsProductionNIP46SignerType(t *testing.T) {
+	t.Setenv("BAHIA_DATA_DIR", t.TempDir())
+	t.Setenv("BAHIA_NOSTR_NSEC", "")
+	t.Setenv("BAHIA_NOSTR_PRIVATE_KEY", "")
+	t.Setenv("BAHIA_NOSTR_BUNKER_URI", "bunker://fixture")
+	t.Setenv("BAHIA_NOSTR_BUNKER_RELAYS", "wss://fixture.invalid")
+	t.Setenv("BAHIA_NOSTR_CLIENT_PRIVATE_KEY", strings.Repeat("1", 64))
+	pubkey := nostr.GetPublicKey(nostr.Generate()).Hex()
+	prior := newCLINIP46Signer
+	newCLINIP46Signer = func(_ context.Context, _, _ string) (nostr.Signer, string, func() error, error) {
+		return &cliNIP46Signer{pubkey: pubkey}, pubkey, func() error { return nil }, nil
+	}
+	t.Cleanup(func() { newCLINIP46Signer = prior })
+
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	signer, closeSigner, err := newCLIReadSigner(cmd)
+	if err != nil {
+		t.Fatalf("read signer rejected the NIP-46 signer type: %v", err)
+	}
+	t.Cleanup(func() { _ = closeSigner() })
+	got, err := signer.GetPublicKey(context.Background())
+	if err != nil || got.Hex() != pubkey {
+		t.Fatalf("public key = %s, %v; want %s", got.Hex(), err, pubkey)
+	}
+	if _, err := signer.Nip04Decrypt(context.Background(), "x", got); err == nil {
+		t.Fatal("NIP-04 must fail loudly, not pretend to work")
 	}
 }

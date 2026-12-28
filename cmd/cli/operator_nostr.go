@@ -73,6 +73,25 @@ func (s *cliNIP46Signer) Decrypt(ctx context.Context, ciphertext string, sender 
 	return s.client.NIP44Decrypt(ctx, sender, ciphertext)
 }
 
+// errCLINIP04Unsupported is what the NIP-04 methods below return. Bahia's
+// read paths use NIP-44 only; the methods exist because nostr.Keyer, which
+// those paths take, still carries the deprecated pair.
+var errCLINIP04Unsupported = fmt.Errorf("NIP-04 is not supported by the NIP-46 operator signer; Bahia uses NIP-44 only")
+
+// Compile-time guarantee that fleet and confidential reads, which take a
+// nostr.Keyer, accept the Signet/NIP-46 signer. Without the NIP-04 pair the
+// type assertion in newCLIReadSigner failed and every read command refused a
+// bunker-held operator key.
+var _ canonicalnostr.Keyer = (*cliNIP46Signer)(nil)
+
+func (s *cliNIP46Signer) Nip04Encrypt(context.Context, string, canonicalnostr.PubKey) (string, error) {
+	return "", errCLINIP04Unsupported
+}
+
+func (s *cliNIP46Signer) Nip04Decrypt(context.Context, string, canonicalnostr.PubKey) (string, error) {
+	return "", errCLINIP04Unsupported
+}
+
 var newCLINIP46Signer = func(ctx context.Context, bunkerURI, clientKey string) (canonicalnostr.Signer, string, func() error, error) {
 	signetClient, err := signet.NewClient(signet.Config{
 		BunkerURI:       bunkerURI,
