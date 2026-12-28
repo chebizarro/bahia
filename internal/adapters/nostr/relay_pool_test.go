@@ -753,3 +753,28 @@ func TestGaveUpConsumerSurvivesAfterTopologyChange(t *testing.T) {
 	<-merged2.EndOfStoredEvents
 	require.NoError(t, merged2.GaveUp(), "new subscription should not inherit old give-up")
 }
+
+// The operator CLI's intent publisher builds its pool with no logger. The
+// pool logs on both outcomes of a connection attempt, so both must be safe.
+func TestRelayPoolNilLoggerDoesNotPanicOnConnect(t *testing.T) {
+	for name, connect := range map[string]func(context.Context, string, gonostr.RelayOptions) (*gonostr.Relay, error){
+		"connect error": func(context.Context, string, gonostr.RelayOptions) (*gonostr.Relay, error) {
+			return nil, errors.New("refused")
+		},
+		"connect success": func(ctx context.Context, url string, _ gonostr.RelayOptions) (*gonostr.Relay, error) {
+			return gonostr.NewRelay(ctx, url, gonostr.RelayOptions{}), nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := NewRelayPool([]string{"wss://relay.invalid"}, nil)
+			defer pool.Close()
+			if pool.logger == nil {
+				t.Fatal("a nil logger must be replaced")
+			}
+			pool.connectRelay = connect
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			pool.Connect(ctx)
+		})
+	}
+}

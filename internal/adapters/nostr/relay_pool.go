@@ -290,7 +290,13 @@ type RelayPoolReconfigureResult struct {
 
 // NewRelayPool creates a relay pool for the given URLs.
 // Call Connect() to establish connections and Close() when done.
+//
+// A nil logger is replaced by a no-op one: callers that have no logger (the
+// operator CLI's intent publisher) must not crash the first time the pool logs.
 func NewRelayPool(urls []string, logger *zap.Logger, opts ...RelayPoolOption) *RelayPool {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
 	normalizedURLs := normalizeRelayURLs(urls)
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &RelayPool{
