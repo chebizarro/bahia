@@ -737,3 +737,34 @@ func TestComposeRenderer_HealthcheckOverride(t *testing.T) {
 		t.Error("portable healthcheck should be overridden by Compose extension")
 	}
 }
+
+func TestComposeRenderer_RendersHardeningFields(t *testing.T) {
+	renderer := NewComposeRenderer()
+	plain, err := renderer.RenderEnvironmentPlan(context.Background(), testPlan())
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	for _, key := range []string{"read_only:", "tmpfs:", "pids_limit:"} {
+		if strings.Contains(string(plain.ComposeYAML), key) {
+			t.Fatalf("%s rendered for a service that did not ask for it:\n%s", key, plain.ComposeYAML)
+		}
+	}
+
+	plan := testPlan()
+	svc := &plan.Services[0]
+	svc.ReadOnlyRootFS = true
+	svc.Tmpfs = []string{"/tmp:rw,exec,size=2g,mode=1777"}
+	svc.ResourceLimits = &domain.RuntimeResourceLimits{CPUMillis: 2000, MemoryBytes: 8 << 30, PIDsLimit: 512}
+	result, err := renderer.RenderEnvironmentPlan(context.Background(), plan)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	out := string(result.ComposeYAML)
+	// read_only must be a YAML boolean and pids_limit a YAML integer: Compose
+	// rejects the quoted forms.
+	for _, want := range []string{"read_only: true\n", "pids_limit: 512\n", "tmpfs:\n", "- /tmp:rw,exec,size=2g,mode=1777\n", "cpus: \"2\"", "mem_limit: 8589934592b"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("rendered compose lacks %q:\n%s", want, out)
+		}
+	}
+}

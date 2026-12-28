@@ -73,6 +73,8 @@ func (b *DesiredStateBuilder) Build(input BuildInput) (*domain.DesiredServiceSpe
 		envLiterals    map[string]string
 		healthcheck    *domain.HealthcheckConfig
 		resourceLimits *domain.RuntimeResourceLimits
+		readOnlyRootFS bool
+		tmpfs          []string
 	)
 
 	managed := managedConfig(input.RuntimeConfig)
@@ -91,6 +93,8 @@ func (b *DesiredStateBuilder) Build(input BuildInput) (*domain.DesiredServiceSpe
 		ports = copySlice(managed.Ports)
 		volumes = copySlice(managed.Volumes)
 		extraHosts = copySlice(managed.ExtraHosts)
+		readOnlyRootFS = managed.ReadOnlyRootFS
+		tmpfs = copySlice(managed.Tmpfs)
 		envLiterals = copyStringMap(managed.Environment)
 		healthcheck = desiredHealthcheck(managed.Healthcheck)
 		if managed.ResourceLimits != nil {
@@ -214,6 +218,8 @@ func (b *DesiredStateBuilder) Build(input BuildInput) (*domain.DesiredServiceSpe
 		Labels:            labels,
 		Healthcheck:       healthcheck,
 		ResourceLimits:    resourceLimits,
+		ReadOnlyRootFS:    readOnlyRootFS,
+		Tmpfs:             tmpfs,
 		RestartPolicy:     restart,
 		PullPolicy:        pullPolicy,
 		NetworkMode:       networkMode,

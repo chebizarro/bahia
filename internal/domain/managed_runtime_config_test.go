@@ -101,3 +101,68 @@ func TestDesiredHashIncludesResourceLimitsAndSemanticHealthcheck(t *testing.T) {
 		t.Fatal("healthcheck path change must change desired hash")
 	}
 }
+
+func TestManagedRuntimeConfigHardeningFields(t *testing.T) {
+	config := validManagedRuntimeConfig()
+	config.ReadOnlyRootFS = true
+	config.Tmpfs = []string{"/tmp:rw,exec,size=2g,mode=1777"}
+	config.ResourceLimits = &RuntimeResourceLimits{PIDsLimit: 512}
+	config = NormalizeManagedRuntimeConfig(config)
+	if err := ValidateManagedRuntimeConfig(config); err != nil {
+		t.Fatalf("hardened config rejected: %v", err)
+	}
+	if config.ResourceLimits == nil || config.ResourceLimits.PIDsLimit != 512 {
+		t.Fatal("a pids-only limit must survive normalization")
+	}
+	for name, tmpfs := range map[string][]string{
+		"relative":  {"tmp"},
+		"root":      {"/"},
+		"traversal": {"/tmp/../etc"},
+		"shell":     {"/tmp:$(id)"},
+		"duplicate": {"/tmp", "/tmp:size=1g"},
+	} {
+		bad := NormalizeManagedRuntimeConfig(validManagedRuntimeConfig())
+		bad.Tmpfs = tmpfs
+		if err := ValidateManagedRuntimeConfig(bad); err == nil {
+			t.Fatalf("%s tmpfs %v must be rejected", name, tmpfs)
+		}
+	}
+	negative := NormalizeManagedRuntimeConfig(validManagedRuntimeConfig())
+	negative.ResourceLimits = &RuntimeResourceLimits{CPUMillis: 500, PIDsLimit: -1}
+	if err := ValidateManagedRuntimeConfig(negative); err == nil {
+		t.Fatal("negative pids_limit must be rejected")
+	}
+}
+
+// A spec that sets none of the hardening fields must hash exactly as it did
+// before they existed (the golden hash tests pin that); setting any of them
+// must change the hash so the service is rolled.
+func TestDesiredHashCoversHardeningFields(t *testing.T) {
+	base := DesiredServiceSpec{
+		SchemaVersion:     DesiredStateSchemaVersion,
+		ServiceID:         uuid.MustParse("00000000-0000-0000-0000-000000000001"),
+		EnvironmentID:     uuid.MustParse("00000000-0000-0000-0000-000000000002"),
+		DeploymentUnitKey: DefaultDeploymentUnitKey,
+		ArtifactID:        uuid.MustParse("00000000-0000-0000-0000-000000000003"),
+		StableServiceKey:  "worker",
+		ImageRef:          "registry.example/worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		ResourceLimits:    &RuntimeResourceLimits{CPUMillis: 2000},
+	}
+	first := base.ComputeDesiredHash()
+	emptyTmpfs := base
+	emptyTmpfs.Tmpfs = []string{}
+	if first != emptyTmpfs.ComputeDesiredHash() {
+		t.Fatal("an empty tmpfs list must not change the hash")
+	}
+	readOnly := base
+	readOnly.ReadOnlyRootFS = true
+	tmpfs := base
+	tmpfs.Tmpfs = []string{"/tmp:size=1g"}
+	pids := base
+	pids.ResourceLimits = &RuntimeResourceLimits{CPUMillis: 2000, PIDsLimit: 512}
+	for name, changed := range map[string]DesiredServiceSpec{"read_only_root": readOnly, "tmpfs": tmpfs, "pids_limit": pids} {
+		if first == changed.ComputeDesiredHash() {
+			t.Fatalf("%s must change the desired hash", name)
+		}
+	}
+}

@@ -615,6 +615,8 @@ type DesiredServiceSpec struct {
 	ExtraHosts     []string               `json:"extra_hosts,omitempty"`
 	Labels         map[string]string      `json:"labels,omitempty"`
 	ResourceLimits *RuntimeResourceLimits `json:"resource_limits,omitempty"`
+	ReadOnlyRootFS bool                   `json:"read_only_root,omitempty"`
+	Tmpfs          []string               `json:"tmpfs,omitempty"`
 
 	// Health
 	Healthcheck *HealthcheckConfig `json:"healthcheck,omitempty"`
@@ -873,6 +875,8 @@ type hashInput struct {
 	NetworkMode       string                  `json:"network_mode"`
 	RestartPolicy     string                  `json:"restart_policy"`
 	PullPolicy        string                  `json:"pull_policy"`
+	ReadOnlyRootFS    bool                    `json:"read_only_root,omitempty"`
+	Tmpfs             []string                `json:"tmpfs,omitempty"`
 	PublicRoute       *DesiredPublicRoutePlan `json:"public_route,omitempty"`
 }
 
@@ -937,6 +941,13 @@ func (s *DesiredServiceSpec) ComputeDesiredHash() string {
 		volumes = []string{}
 	}
 	sort.Strings(volumes)
+	// nil when empty: with omitempty, a spec that has no tmpfs mounts keeps
+	// the hash it had before the field existed.
+	var tmpfs []string
+	if len(s.Tmpfs) > 0 {
+		tmpfs = append([]string(nil), s.Tmpfs...)
+		sort.Strings(tmpfs)
+	}
 	labels := canonicalDesiredLabels(s.Labels)
 	deps := s.DependsOn
 	if deps == nil {
@@ -969,6 +980,8 @@ func (s *DesiredServiceSpec) ComputeDesiredHash() string {
 		NetworkMode:       s.NetworkMode,
 		RestartPolicy:     s.RestartPolicy,
 		PullPolicy:        s.PullPolicy,
+		ReadOnlyRootFS:    s.ReadOnlyRootFS,
+		Tmpfs:             tmpfs,
 	}
 	// Route plans were introduced in schema v4. Preserve historical v3 hashes.
 	if s.SchemaVersion != "3" {

@@ -39,11 +39,17 @@ type ManagedHTTPHealthcheck struct {
 	StartPeriod string `json:"start_period,omitempty"`
 }
 
+// managedTmpfsPattern is "/path" or "/path:opt[,opt=value...]".
+var managedTmpfsPattern = regexp.MustCompile(`^/[A-Za-z0-9._/-]*(:[A-Za-z0-9=,_-]+)?$`)
+
 // RuntimeResourceLimits is the portable resource ceiling for a managed service.
 // CPU is expressed in millicores and memory in bytes to avoid ambiguous units.
 type RuntimeResourceLimits struct {
 	CPUMillis   int64 `json:"cpu_millis,omitempty"`
 	MemoryBytes int64 `json:"memory_bytes,omitempty"`
+	// PIDsLimit caps the number of processes in the container; 0 leaves the
+	// runtime default.
+	PIDsLimit int64 `json:"pids_limit,omitempty"`
 }
 
 // ManagedRuntimeConfig is the persisted, browser-authored runtime definition
@@ -61,6 +67,12 @@ type ManagedRuntimeConfig struct {
 	ExtraHosts     []string                 `json:"extra_hosts,omitempty"`
 	ResourceLimits *RuntimeResourceLimits   `json:"resource_limits,omitempty"`
 	PullPolicy     string                   `json:"pull_policy,omitempty"`
+	// ReadOnlyRootFS mounts the container's root filesystem read-only. A
+	// service that needs scratch space names it in Tmpfs or Volumes.
+	ReadOnlyRootFS bool `json:"read_only_root,omitempty"`
+	// Tmpfs lists in-memory mounts as "/path" or "/path:options", in Docker's
+	// --tmpfs form (for example "/tmp:rw,exec,size=2g,mode=1777").
+	Tmpfs []string `json:"tmpfs,omitempty"`
 }
 
 // NormalizeManagedRuntimeConfig returns a canonical deep copy suitable for
@@ -83,6 +95,7 @@ func NormalizeManagedRuntimeConfig(input *ManagedRuntimeConfig) *ManagedRuntimeC
 	out.Ports = canonicalStringSlice(out.Ports)
 	out.Volumes = canonicalStringSlice(out.Volumes)
 	out.ExtraHosts = canonicalStringSlice(out.ExtraHosts)
+	out.Tmpfs = canonicalStringSlice(out.Tmpfs)
 	out.Command = append([]string(nil), out.Command...)
 	out.Environment = copyStringMapDomain(out.Environment)
 	out.SecretRefs = append([]ManagedSecretReference(nil), out.SecretRefs...)
@@ -107,7 +120,7 @@ func NormalizeManagedRuntimeConfig(input *ManagedRuntimeConfig) *ManagedRuntimeC
 	}
 	if out.ResourceLimits != nil {
 		limits := *out.ResourceLimits
-		if limits.CPUMillis == 0 && limits.MemoryBytes == 0 {
+		if limits.CPUMillis == 0 && limits.MemoryBytes == 0 && limits.PIDsLimit == 0 {
 			out.ResourceLimits = nil
 		} else {
 			out.ResourceLimits = &limits
@@ -211,12 +224,31 @@ func ValidateManagedRuntimeConfig(config *ManagedRuntimeConfig) error {
 		}
 	}
 	if config.ResourceLimits != nil {
-		if config.ResourceLimits.CPUMillis < 0 || config.ResourceLimits.MemoryBytes < 0 {
+		if config.ResourceLimits.CPUMillis < 0 || config.ResourceLimits.MemoryBytes < 0 || config.ResourceLimits.PIDsLimit < 0 {
 			return fmt.Errorf("resource limits must not be negative")
 		}
-		if config.ResourceLimits.CPUMillis == 0 && config.ResourceLimits.MemoryBytes == 0 {
-			return fmt.Errorf("resource_limits must set cpu_millis or memory_bytes")
+		if config.ResourceLimits.CPUMillis == 0 && config.ResourceLimits.MemoryBytes == 0 && config.ResourceLimits.PIDsLimit == 0 {
+			return fmt.Errorf("resource_limits must set cpu_millis, memory_bytes or pids_limit")
 		}
+	}
+	if len(config.Tmpfs) > 16 {
+		return fmt.Errorf("tmpfs must contain at most 16 entries")
+	}
+	seenTmpfs := make(map[string]struct{}, len(config.Tmpfs))
+	for _, mount := range config.Tmpfs {
+		if err := validateRuntimeText(mount, 256, "tmpfs mount"); err != nil {
+			return err
+		}
+		target, _, _ := strings.Cut(mount, ":")
+		// A closed alphabet: the value is written into a Compose file, where
+		// "$" would be interpolated.
+		if !managedTmpfsPattern.MatchString(mount) || target == "/" || strings.Contains(target, "..") {
+			return fmt.Errorf("tmpfs mount %q must be /path or /path:options, with an absolute container path other than /", mount)
+		}
+		if _, exists := seenTmpfs[target]; exists {
+			return fmt.Errorf("tmpfs path %q is duplicated", target)
+		}
+		seenTmpfs[target] = struct{}{}
 	}
 	return nil
 }

@@ -218,6 +218,9 @@ type composeService struct {
 	PullPolicy    string
 	CPUs          string
 	MemLimit      string
+	PIDsLimit     int64
+	ReadOnly      bool
+	Tmpfs         []string
 }
 
 type composeHealthcheck struct {
@@ -347,7 +350,10 @@ func (r *ComposeRenderer) buildComposeService(svc domain.DesiredServiceSpec) com
 		if svc.ResourceLimits.MemoryBytes > 0 {
 			cs.MemLimit = fmt.Sprintf("%db", svc.ResourceLimits.MemoryBytes)
 		}
+		cs.PIDsLimit = svc.ResourceLimits.PIDsLimit
 	}
+	cs.ReadOnly = svc.ReadOnlyRootFS
+	cs.Tmpfs = sortedCopy(svc.Tmpfs)
 
 	// Network mode.
 	cs.NetworkMode = svc.NetworkMode
@@ -628,6 +634,17 @@ func buildServiceNode(svc composeService) *yaml.Node {
 	if svc.MemLimit != "" {
 		addScalarPair(node, "mem_limit", svc.MemLimit)
 	}
+	if svc.PIDsLimit > 0 {
+		addTypedScalarPair(node, "pids_limit", "!!int", fmt.Sprintf("%d", svc.PIDsLimit))
+	}
+
+	// Filesystem hardening. Compose requires a YAML boolean for read_only.
+	if svc.ReadOnly {
+		addTypedScalarPair(node, "read_only", "!!bool", "true")
+	}
+	if len(svc.Tmpfs) > 0 {
+		addSequencePair(node, "tmpfs", svc.Tmpfs)
+	}
 
 	// restart
 	if svc.Restart != "" {
@@ -648,6 +665,14 @@ func buildServiceNode(svc composeService) *yaml.Node {
 // ---------------------------------------------------------------------------
 // YAML node helpers — guarantee key ordering
 // ---------------------------------------------------------------------------
+
+// addTypedScalarPair writes a scalar whose YAML type is not string.
+func addTypedScalarPair(parent *yaml.Node, key, tag, value string) {
+	parent.Content = append(parent.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: value},
+	)
+}
 
 func addScalarPair(parent *yaml.Node, key, value string) {
 	parent.Content = append(parent.Content,
