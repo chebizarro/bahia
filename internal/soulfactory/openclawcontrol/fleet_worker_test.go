@@ -100,6 +100,58 @@ func TestFleetWorkerProvisionComposeAndReplay(t *testing.T) {
 	}
 }
 
+// A role agent may run on a model the operator serves itself. Thete takes any
+// model ID together with an OpenAI-compatible base URL, and such a model
+// needs its context window passed to the worker.
+func TestFleetWorkerAcceptsAnOperatorServedModelWithTurnLimits(t *testing.T) {
+	b, in, _ := fleetFixture(t)
+	b.BoardRole.Model = "qwen3.8-27b"
+	if _, _, _, err := b.render(in); err == nil {
+		t.Fatal("a model outside the hosted families was accepted without a provider base URL")
+	}
+	b.BoardRole.ProviderBaseURL = "http://192.0.2.10:8082/v1"
+	b.BoardRole.TurnTimeout, b.BoardRole.MaxSteps, b.BoardRole.ContextWindowTokens = "30m", 50, 65536
+	spec, provider, files, err := b.render(in)
+	if err != nil || provider != fleetCompatibleProvider || spec.Model != "qwen3.8-27b" {
+		t.Fatalf("render = %q, %q, %v", spec.Model, provider, err)
+	}
+	var config struct {
+		BoardRole struct {
+			Model               string `json:"model"`
+			ProviderBaseURL     string `json:"provider_base_url"`
+			TurnTimeout         string `json:"turn_timeout"`
+			MaxSteps            int    `json:"max_steps"`
+			ContextWindowTokens int    `json:"context_window_tokens"`
+		} `json:"board_role"`
+	}
+	if err := json.Unmarshal(files["fleet-worker.json"], &config); err != nil {
+		t.Fatal(err)
+	}
+	if got := config.BoardRole; got.Model != "qwen3.8-27b" || got.ProviderBaseURL != b.BoardRole.ProviderBaseURL ||
+		got.TurnTimeout != "30m" || got.MaxSteps != 50 || got.ContextWindowTokens != 65536 {
+		t.Fatalf("worker config = %+v", got)
+	}
+	// The draft may not claim another provider for it.
+	in.Params["runtime"].(map[string]interface{})["provider"] = "openai"
+	if _, _, _, err := b.render(in); err == nil {
+		t.Fatal("a draft provider that contradicts the operator's endpoint was accepted")
+	}
+	delete(in.Params["runtime"].(map[string]interface{}), "provider")
+	for name, change := range map[string]func(){
+		"endpoint that is not http(s)": func() { b.BoardRole.ProviderBaseURL = "file:///etc/passwd" },
+		"endpoint with credentials":    func() { b.BoardRole.ProviderBaseURL = "https://user:pw@model.example.invalid/v1" },
+		"timeout that is not positive": func() { b.BoardRole.TurnTimeout = "-5m" },
+		"negative step limit":          func() { b.BoardRole.MaxSteps = -1 },
+	} {
+		saved := b.BoardRole
+		change()
+		if _, _, _, err := b.render(in); err == nil {
+			t.Fatalf("%s was accepted", name)
+		}
+		b.BoardRole = saved
+	}
+}
+
 type fleetUnhealthyRunner struct{ *dockerStateRunner }
 
 func (r fleetUnhealthyRunner) Run(ctx context.Context, cmd string, args ...string) ([]byte, error) {

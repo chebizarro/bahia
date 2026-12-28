@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"fiatjaf.com/nostr"
 	"github.com/openagentsinc/bahia/internal/domain"
@@ -17,6 +18,10 @@ import (
 
 const fleetConfigMount = "/etc/fleet-worker/"
 const fleetClientKey = "/run/secrets/signet-client-key"
+
+// fleetCompatibleProvider is reported for a model reached through an
+// operator-configured OpenAI-compatible base URL.
+const fleetCompatibleProvider = "openai-compatible"
 
 type fleetBoardRole struct {
 	Role            string `json:"role"`
@@ -34,6 +39,11 @@ type fleetBoardRole struct {
 	SkillFile       string `json:"skill_file"`
 	ThetePolicy     string `json:"thete_policy"`
 	WorkspaceRoot   string `json:"workspace_root"`
+	// Turn limits, passed to the worker unchanged. A model served with a small
+	// context window needs context_window_tokens, or Thete assumes a large one.
+	TurnTimeout         string `json:"turn_timeout,omitempty"`
+	MaxSteps            int    `json:"max_steps,omitempty"`
+	ContextWindowTokens int    `json:"context_window_tokens,omitempty"`
 }
 
 type fleetWorkerBackend struct {
@@ -150,8 +160,25 @@ func (b *fleetWorkerBackend) render(in soulfactory.OpenClawControlInvocation) (R
 	role.Role = firstNonEmpty(firstString(runtime, "board_role"), role.Role)
 	role.Model = firstNonEmpty(firstString(runtime, "model"), role.Model)
 	provider := fleetModelProvider(role.Model)
+	if role.ProviderBaseURL != "" {
+		// The operator named an OpenAI-compatible endpoint (a local model
+		// server, for one). Thete takes any model ID with a base URL, so the
+		// model need not belong to a hosted family.
+		if !fleetEndpoint(role.ProviderBaseURL, "http", "https") || strings.TrimSpace(role.Model) == "" {
+			return spec, "", nil, fmt.Errorf("fleet-worker provider base URL must be an http(s) URL with a model")
+		}
+		provider = fleetCompatibleProvider
+	}
 	if provider == "" || (firstString(runtime, "provider") != "" && firstString(runtime, "provider") != provider) {
 		return spec, "", nil, fmt.Errorf("fleet-worker model must match its Thete provider")
+	}
+	if role.TurnTimeout != "" {
+		if d, err := time.ParseDuration(role.TurnTimeout); err != nil || d <= 0 {
+			return spec, "", nil, fmt.Errorf("fleet-worker turn_timeout must be a positive duration")
+		}
+	}
+	if role.MaxSteps < 0 || role.ContextWindowTokens < 0 {
+		return spec, "", nil, fmt.Errorf("fleet-worker turn limits must not be negative")
 	}
 	if !slices.Contains([]string{"worker", "foreman", "ops", "reviewer", "clerk"}, role.Role) || !fleetEndpoint(role.Relay, "ws", "wss") || !filepath.IsAbs(role.TheteBinary) {
 		return spec, "", nil, fmt.Errorf("fleet-worker requires a supported role, board relay and absolute Thete binary path")

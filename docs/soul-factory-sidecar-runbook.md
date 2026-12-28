@@ -123,7 +123,13 @@ to the control backend's JSON file. Its keys are:
   and GID), `cpus`, `memory`, and `pids_limit`.
 - `board_role`: `role`, `board_relay_url`, `board_owner_pubkey`,
   `grant_author_pubkey`, `thete_binary` (absolute container path), and `model`.
-  Optional: `service`, `provider_base_url`. For workers also set
+  Optional: `service`, `provider_base_url`, and the turn limits
+  `turn_timeout` (a duration such as `30m`), `max_steps` and
+  `context_window_tokens`. Without `provider_base_url` the model must belong
+  to a hosted family (`gpt-`, `o1-`, `o3-`, `o4-`, `claude-`, `gemini-`). With
+  it, any model ID that endpoint serves is accepted and reported with provider
+  `openai-compatible`; set `context_window_tokens` to the window the endpoint
+  serves, because the worker otherwise assumes a large one. For workers also set
   `forge_url_template`, `git_author_name`, `git_author_email` and optionally
   `git_remote` (defaults to `origin`). Board and forge authority come from
   this operator config, not from model input.
@@ -141,15 +147,11 @@ configured user. The mounted key must be readable by that user. Keep credentials
 out of the image and bridge JSON; manage provider and forge credentials as
 deployment secrets.
 
-**Upstream dependency:** the image must provide `/usr/local/bin/fleet-worker`
-with `--signet-client-key-file`. The current upstream CLI does not implement
-it. Bahia's key file is 64 hex characters plus a newline; the file session
-store instead reads `<sha256(canonical secret-free bunker URI)>.session`
-containing version byte 0 plus bare hex, or version byte 1 plus nonce and
-secretbox ciphertext. Add upstream support to read the mounted hex key and
-connect under that exact already-authorized identity, verify the managed
-pubkey, and resume/persist it through the durable store without generating a
-replacement on failure. Bahia does not convert or copy the key. The image also
+**Image contract:** the image provides `/usr/local/bin/fleet-worker` with
+`--signet-client-key-file` (cascadia-go `cmd/fleet-worker`). Given that flag the
+worker connects under exactly the client key Bahia already authorized, never
+generates a replacement, and ignores `signet_session_dir`. Bahia's key file is
+64 hex characters plus a newline; Bahia does not convert or copy it. The image also
 needs a real Docker health check for the running board role: it should pass only
 after Signet connects as the expected pubkey and both board subscriptions reach
 EOSE, and fail when they are lost. The current board-only worker publishes no
