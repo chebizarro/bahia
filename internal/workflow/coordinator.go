@@ -783,18 +783,20 @@ func (c *Coordinator) applyRouteOnlyRun(ctx context.Context, run *domain.Deploym
 		}
 		restoreCancel()
 	}
-	completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	progressCtx, progressCancel := context.WithTimeout(context.WithoutCancel(ctx), directRunOutcomeTimeout)
+	defer progressCancel()
+	completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), directRunOutcomeTimeout)
 	defer cancel()
 	if routeErr != nil {
 		code, message := safeDeploymentFailure(routeErr)
-		c.finishDirectRunProgress(completeCtx, run, nil, code, message)
+		c.finishDirectRunProgress(progressCtx, run, nil, code, message)
 		exitCode := 1
 		if err := c.registry.CompleteDeploymentRun(completeCtx, run.ID, domain.RunStatusFailed, &exitCode); err != nil {
 			c.logger.Error("failed to mark route-only deployment as failed", zap.String("run_id", run.ID.String()), zap.Error(err))
 		}
 		return fmt.Errorf("route-only deploy failed: %w", routeErr)
 	}
-	c.finishDirectRunProgress(completeCtx, run, nil, "", "")
+	c.finishDirectRunProgress(progressCtx, run, nil, "", "")
 	if err := c.registry.CompleteDeploymentRun(completeCtx, run.ID, domain.RunStatusSucceeded, nil); err != nil {
 		return fmt.Errorf("completing route-only deployment run: %w", err)
 	}
@@ -874,6 +876,10 @@ func (c *Coordinator) executeDirectRuntimeDeployment(
 	return c.applyDirectRuntimeRun(ctx, run, intent, unit)
 }
 
+// directRunOutcomeTimeout bounds each bookkeeping step that follows a direct
+// runtime deployment. It is detached from the deployment's own context.
+const directRunOutcomeTimeout = 60 * time.Second
+
 func (c *Coordinator) applyDirectRuntimeRun(
 	ctx context.Context,
 	run *domain.DeploymentRun,
@@ -946,11 +952,18 @@ func (c *Coordinator) applyDirectRuntimeRun(
 		}
 	}
 
-	completeCtx, completeCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	// Recording the outcome and completing the run each get their own budget.
+	// Recording publishes the run record, which can wait on the remote signer's
+	// admission lane; when both shared one five-second context, a slow
+	// signature left none for the completion and a runtime that had deployed
+	// successfully was reported as a failed deployment.
+	progressCtx, progressCancel := context.WithTimeout(context.WithoutCancel(ctx), directRunOutcomeTimeout)
+	defer progressCancel()
+	completeCtx, completeCancel := context.WithTimeout(context.WithoutCancel(ctx), directRunOutcomeTimeout)
 	defer completeCancel()
 	if deployErr != nil {
 		code, message := safeDeploymentFailure(deployErr)
-		c.finishDirectRunProgress(completeCtx, run, obs, code, message)
+		c.finishDirectRunProgress(progressCtx, run, obs, code, message)
 		exitCode := 1
 		if completeErr := c.registry.CompleteDeploymentRun(completeCtx, run.ID, domain.RunStatusFailed, &exitCode); completeErr != nil {
 			c.logger.Error("failed to mark direct runtime deployment as failed",
@@ -961,7 +974,7 @@ func (c *Coordinator) applyDirectRuntimeRun(
 		return fmt.Errorf("direct runtime deploy failed: %w", deployErr)
 	}
 
-	c.finishDirectRunProgress(completeCtx, run, obs, "", "")
+	c.finishDirectRunProgress(progressCtx, run, obs, "", "")
 	if err := c.registry.CompleteDeploymentRun(completeCtx, run.ID, domain.RunStatusSucceeded, nil); err != nil {
 		return fmt.Errorf("completing direct runtime deployment run: %w", err)
 	}
@@ -1170,9 +1183,11 @@ func (c *Coordinator) startDirectRuntimeRecovery(run *domain.DeploymentRun) {
 			return
 		}
 		if c.directRunAlreadyConverged(c.ctx, intent) {
-			completeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			progressCtx, progressCancel := context.WithTimeout(context.Background(), directRunOutcomeTimeout)
+			defer progressCancel()
+			completeCtx, cancel := context.WithTimeout(context.Background(), directRunOutcomeTimeout)
 			defer cancel()
-			c.finishDirectRunProgress(completeCtx, &runCopy, nil, "", "")
+			c.finishDirectRunProgress(progressCtx, &runCopy, nil, "", "")
 			if err := c.registry.CompleteDeploymentRun(completeCtx, runCopy.ID, domain.RunStatusSucceeded, nil); err != nil {
 				c.logger.Error("recover direct runtime run: completion failed", zap.String("run_id", runCopy.ID.String()), zap.Error(err))
 			}
