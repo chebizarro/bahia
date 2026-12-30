@@ -25,6 +25,13 @@ appear in **Services** with `ownership_mode: adopted`. If a matching
 UUIDv5-identified adoption was already published, Bahia reads and retains its
 existing coordinates instead of rekeying it.
 
+An adopted service gets its own deployment unit, keyed by the service name, in
+its environment; the environment has no `default` unit. A deploy that names no
+unit, such as a pipeline policy's automatic deploy, goes to the unit the service
+is placed in. The first apply of an adopted Compose service renders only that
+service into its existing Compose project and leaves the project's other
+containers alone.
+
 Keep `--service-id`, `--environment-id`, and `--idempotency-key` fixed for every
 retry, including after a timeout or interrupted publish. An interrupted import
 resumes from its canonical binding. Use the scan findings to select each
