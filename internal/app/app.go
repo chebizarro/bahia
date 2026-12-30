@@ -161,13 +161,7 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 	}
 
 	// Logger.
-	var logger *zap.Logger
-	var err error
-	if cfg.Log.Format == "console" {
-		logger, err = zap.NewDevelopment()
-	} else {
-		logger, err = zap.NewProduction()
-	}
+	logger, err := newLogger(cfg.Log)
 	if err != nil {
 		return nil, fmt.Errorf("creating logger: %w", err)
 	}

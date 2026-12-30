@@ -221,7 +221,7 @@ func (p *IntentProcessor) ProcessRelayIntent(ctx context.Context, ev *nostr.Even
 			p.status.PublishRejection(ctx, intent, err.Error())
 			return err
 		}
-		p.logger.Debug("dropping malformed intent event",
+		p.logger.Warn("dropping malformed intent event",
 			zap.String("event_id", ev.ID.Hex()),
 			zap.Error(err),
 		)
@@ -242,6 +242,10 @@ func (p *IntentProcessor) ProcessRelayIntent(ctx context.Context, ev *nostr.Even
 	// Unknown plaintext authors must not induce a daemon-signed rejection.
 	if p.giftWrapIngress != nil {
 		if p.giftWrapIngress.isSensitiveDomain(intent.Domain) && !p.trustSet.IsKnownPrincipal(intent.Actor) {
+			p.logger.Warn("dropping plaintext intent for sensitive domain from unknown author",
+				zap.String("domain", intent.Domain),
+				zap.String("intent_id", intent.IntentID),
+			)
 			return nil
 		}
 		if p.giftWrapIngress.RejectPlaintextSensitiveIntent(ctx, intent) {
@@ -319,7 +323,7 @@ func (p *IntentProcessor) process(ctx context.Context, intent *Intent, inProcess
 		if inProcess {
 			return fmt.Errorf("intent domain %q is disabled", intent.Domain)
 		}
-		p.logger.Debug("intent for disabled domain, ignoring",
+		p.logger.Warn("intent for disabled domain, ignoring",
 			zap.String("domain", intent.Domain),
 			zap.String("intent_id", intent.IntentID),
 		)
@@ -382,7 +386,7 @@ func (p *IntentProcessor) process(ctx context.Context, intent *Intent, inProcess
 			intent.StatusData = record.Result
 			return p.status.PublishAcceptedChecked(ctx, intent)
 		}
-		p.logger.Debug("skipping already-processed intent",
+		p.logger.Info("skipping already-processed intent",
 			zap.String("intent_id", intent.IntentID),
 		)
 		return nil
@@ -397,7 +401,7 @@ func (p *IntentProcessor) process(ctx context.Context, intent *Intent, inProcess
 		if inProcess {
 			return fmt.Errorf("intent domain %q has no handler", intent.Domain)
 		}
-		p.logger.Debug("no handler registered for domain, ignoring",
+		p.logger.Warn("no handler registered for domain, ignoring",
 			zap.String("domain", intent.Domain),
 			zap.String("intent_id", intent.IntentID),
 		)

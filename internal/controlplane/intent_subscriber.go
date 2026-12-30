@@ -189,15 +189,19 @@ func (s *IntentSubscriber) applyEvent(ctx context.Context, ev *nostr.Event) {
 	// Events may arrive despite the filter during trust-set transitions.
 	actor := ev.PubKey.Hex()
 	if !s.trustSet.IsKnownPrincipal(actor) {
-		s.logger.Debug("dropping intent from untrusted author (post-filter)",
+		s.logger.Warn("dropping intent from untrusted author (post-filter)",
 			zap.String("pubkey", actor),
 			zap.String("event_id", ev.ID.Hex()),
 		)
 		return
 	}
 
+	s.logger.Info("intent received",
+		zap.String("event_id", ev.ID.Hex()),
+		zap.String("pubkey", actor),
+	)
 	if err := s.processor.ProcessRelayIntent(ctx, ev); err != nil {
-		s.logger.Debug("intent processing returned error",
+		s.logger.Warn("intent processing returned error",
 			zap.String("event_id", ev.ID.Hex()),
 			zap.Error(err),
 		)
