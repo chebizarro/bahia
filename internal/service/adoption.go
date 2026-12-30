@@ -1156,6 +1156,12 @@ func planService(plan *adoptionPlan, known *knownServices, requestID string, req
 // planDeploymentUnit makes the imported workload a durable, independently
 // reconcilable ownership boundary of its environment: the explicit unit keyed
 // by the service name, kept from the environment's record when it exists.
+//
+// A new unit is observe_only. In that mode a deployment of the service is
+// carried out by the direct runtime path, like any other Bahia-managed unit.
+// auto_apply would hand the service to the canonical auto-apply executor,
+// which refuses every adopted runtime configuration, so an adopted service
+// placed in an auto_apply unit could never be deployed.
 func planDeploymentUnit(plan *adoptionPlan, now time.Time) {
 	key := normalizeResourceName(plan.svc.Name)
 	for _, unit := range plan.envUnits {
@@ -1180,7 +1186,7 @@ func planDeploymentUnit(plan *adoptionPlan, now time.Time) {
 		RuntimeType:   runtimeType,
 		EndpointRef:   strings.TrimSpace(plan.target.EndpointRef),
 		ComposeDir:    composeDir,
-		ReconcileMode: domain.ReconcileModeAutoApply,
+		ReconcileMode: domain.ReconcileModeObserveOnly,
 		OwnershipMode: domain.OwnershipModeBahiaManaged,
 		CreatedAt:     domain.NormalizeRevisionTime(now),
 		UpdatedAt:     domain.NormalizeRevisionTime(now),
