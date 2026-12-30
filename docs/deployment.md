@@ -172,15 +172,15 @@ see [VM runtimes](vm-runtimes.md).
 
 ### The daemon deploying itself
 
-When the Compose service being brought up is the one the daemon itself runs
-in, the daemon does not do the up in its own process, because Compose stops
-the old container before it starts the new one. It pulls the image, then
-starts a helper container (`bahia-self-replace-<project>-<service>`) from its
-own image with its own volumes, which runs `bahia-server compose-up-service`
-and exits. If the daemon is replaced, the new daemon finds the unfinished
-deployment run at start, applies it again with nothing left to change, and
-records the outcome. A failed helper is kept, and its last log lines are in
-the deployment error.
+When a Compose project the daemon brings up includes the container the daemon
+itself runs in, the daemon does not do the up in its own process, because
+Compose stops the old container before it starts the new one. It pulls the
+images, then starts a helper container (`bahia-self-replace-<project>`) from
+its own image with its own volumes, which runs `bahia-server compose-up` and
+exits. This holds for a single-service up and for a whole-project up. If the
+daemon is replaced, the new daemon finds the unfinished deployment run at
+start, applies it again with nothing left to change, and records the outcome.
+A failed helper is kept, and its last log lines are in the deployment error.
 
 ## Built-in OCI registry
 

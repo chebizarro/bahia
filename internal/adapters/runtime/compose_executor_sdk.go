@@ -374,19 +374,35 @@ func (e *SDKComposeExecutor) Validate(ctx context.Context, staged *StagedFiles) 
 // Up converges the full project, the in-process equivalent of
 // `docker compose up -d [--remove-orphans] [--pull <policy>]`.
 func (e *SDKComposeExecutor) Up(ctx context.Context, composeDir string, pullPolicy string, removeOrphans bool) (string, string, error) {
+	return "", "", e.up(ctx, composeDir, pullPolicy, removeOrphans, true)
+}
+
+// up brings the whole project up. With viaHelper, a project that includes
+// this process's own container is brought up from a helper container.
+func (e *SDKComposeExecutor) up(ctx context.Context, composeDir, pullPolicy string, removeOrphans, viaHelper bool) error {
 	svc, err := e.service()
 	if err != nil {
-		return "", "", err
+		return err
 	}
 	// No explicit config paths: use Compose default project discovery in the
 	// working directory (docker-compose.yml plus any override files), matching
 	// the CLI executor's `docker compose up` invocation, which also omits -f.
 	project, err := e.loadProject(ctx, composeDir, nil)
 	if err != nil {
-		return "", "", fmt.Errorf("compose sdk up: load project: %w", err)
+		return fmt.Errorf("compose sdk up: load project: %w", err)
 	}
 	pullPolicy = normalizeComposePullPolicy(pullPolicy)
 	applyComposePullPolicy(project, pullPolicy)
+
+	if viaHelper {
+		helperArgs := []string{"-compose-dir", composeDir}
+		if removeOrphans {
+			helperArgs = append(helperArgs, "-remove-orphans")
+		}
+		if handled, err := e.upThroughHelper(ctx, svc, project, pullPolicy, helperArgs...); handled {
+			return err
+		}
+	}
 
 	e.logger.Info("compose desired-state apply: running up (sdk)",
 		zap.String("compose_dir", composeDir),
@@ -400,9 +416,9 @@ func (e *SDKComposeExecutor) Up(ctx context.Context, composeDir string, pullPoli
 			QuietPull:     true,
 		},
 	}); err != nil {
-		return "", "", fmt.Errorf("compose sdk up: %w", err)
+		return fmt.Errorf("compose sdk up: %w", err)
 	}
-	return "", "", nil
+	return nil
 }
 
 // ValidateWithFragment loads the merged full-project + fragment overlay, the
@@ -454,20 +470,8 @@ func (e *SDKComposeExecutor) upService(ctx context.Context, composeDir, fragment
 	applyComposePullPolicy(project, pullPolicy)
 
 	if viaHelper {
-		own, err := e.ownServiceContainer(ctx, project.Name, serviceKey)
-		if err != nil {
+		if handled, err := e.upThroughHelper(ctx, svc, project, pullPolicy, "-compose-dir", composeDir, "-fragment", fragmentFile, "-service", serviceKey); handled {
 			return err
-		}
-		if own != nil {
-			// Pull here, where the registry credentials are; the helper
-			// then finds the image present.
-			if pullPolicy == "" {
-				applyComposePullPolicy(project, "missing")
-			}
-			if err := svc.Pull(ctx, project, api.PullOptions{Quiet: true}); err != nil {
-				return fmt.Errorf("compose sdk up service: pull own service image: %w", err)
-			}
-			return e.upOwnServiceInHelper(ctx, own, composeDir, fragmentFile, serviceKey, "missing")
 		}
 	}
 

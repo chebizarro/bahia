@@ -21,9 +21,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, loggerErr)
 		os.Exit(1)
 	}
-	if len(os.Args) > 1 && os.Args[1] == runtime.ComposeUpServiceCommand {
-		if err := runtime.RunComposeUpService(context.Background(), os.Args[2:], logger); err != nil {
-			logger.Error(fmt.Sprintf("%s: %v", runtime.ComposeUpServiceCommand, err))
+	if len(os.Args) > 1 && os.Args[1] == runtime.ComposeUpCommand {
+		if err := runtime.RunComposeUp(context.Background(), os.Args[2:], logger); err != nil {
+			logger.Error(fmt.Sprintf("%s: %v", runtime.ComposeUpCommand, err))
 			os.Exit(1)
 		}
 		return

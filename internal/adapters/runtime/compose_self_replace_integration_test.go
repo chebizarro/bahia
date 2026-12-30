@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // A container that asks for its own Compose service to be brought up is
@@ -62,7 +63,7 @@ func TestComposeServiceReplacesItsOwnContainerThroughAHelper(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	helperName := "bahia-self-replace-" + project + "-daemon"
+	helperName := "bahia-self-replace-" + project
 	t.Cleanup(func() {
 		_ = exec.Command("docker", "rm", "-f", containerName, helperName).Run()
 		_ = exec.Command("docker", "network", "rm", project+"_default").Run()
@@ -70,7 +71,8 @@ func TestComposeServiceReplacesItsOwnContainerThroughAHelper(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
-	executor := NewSDKComposeExecutor(NewComposeRuntime(managed, zap.NewNop()), zap.NewNop())
+	core, logs := observer.New(zap.InfoLevel)
+	executor := NewSDKComposeExecutor(NewComposeRuntime(managed, zap.NewNop()), zap.New(core))
 	t.Cleanup(func() { _ = executor.Close() })
 	if _, _, err := executor.Up(ctx, managed, "", false); err != nil {
 		t.Fatalf("project up: %v", err)
@@ -96,6 +98,25 @@ func TestComposeServiceReplacesItsOwnContainerThroughAHelper(t *testing.T) {
 	}
 	if again := docker("inspect", "--format", "{{.Id}} {{.State.Running}} {{join .Config.Cmd \" \"}}", containerName); again != replaced {
 		t.Fatalf("an up with nothing to change gave %q, want %q", again, replaced)
+	}
+
+	// A whole-project up takes the same road: the first apply of a unit, and
+	// the fall-back after a failed service up, are whole-project ups.
+	recipe = strings.Replace(recipe, `"600"`, `"602"`, 1)
+	if err := os.WriteFile(filepath.Join(managed, composeFileName), []byte(recipe), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(fragment); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := executor.Up(ctx, managed, "", false); err != nil {
+		t.Fatalf("project up that includes the own service: %v", err)
+	}
+	if whole := docker("inspect", "--format", "{{.Id}} {{.State.Running}} {{join .Config.Cmd \" \"}}", containerName); strings.HasPrefix(whole, strings.Fields(replaced)[0]) || !strings.HasSuffix(whole, " true sleep 602") {
+		t.Fatalf("own container after the project up = %q, want a new running container with the new command", whole)
+	}
+	if logged := logs.FilterMessageSnippet("running up in a helper container").Len(); logged != 3 {
+		t.Fatalf("ups that went through the helper = %d, want all 3", logged)
 	}
 
 	// A helper that fails reports why.
