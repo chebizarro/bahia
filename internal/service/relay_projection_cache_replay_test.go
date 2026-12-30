@@ -117,3 +117,31 @@ func TestServiceApplierDoesNotRewriteARowAlreadyAtTheRecordsRevision(t *testing.
 		t.Fatalf("newer service record caused %d updates, want 1", len(repo.updates))
 	}
 }
+
+// The adoption index is rebuilt from the same records at every start.
+func TestAdoptionIndexRebuildDoesNotRewriteRowsAlreadyAtTheRecordsRevision(t *testing.T) {
+	id := uuid.New()
+	revision := time.Date(2026, 12, 30, 11, 49, 7, 215979000, time.UTC)
+	for name, stored := range map[string]time.Time{"same revision": revision, "row ahead of the record": revision.Add(2 * time.Hour)} {
+		t.Run(name, func(t *testing.T) {
+			envs := &replayEnvRepo{row: &domain.Environment{ID: id, Name: "edge", UpdatedAt: stored}}
+			if err := upsertIndexEnvironment(context.Background(), envs, domain.Environment{ID: id, Name: "edge", UpdatedAt: revision}); err != nil {
+				t.Fatal(err)
+			}
+			svcs := &replaySvcRepo{row: &domain.Service{ID: id, Name: "web", UpdatedAt: stored}}
+			if err := upsertIndexService(context.Background(), svcs, domain.Service{ID: id, Name: "web", UpdatedAt: revision}); err != nil {
+				t.Fatal(err)
+			}
+			if len(envs.updates) != 0 || len(svcs.updates) != 0 {
+				t.Fatalf("index rebuild rewrote %d environment and %d service rows", len(envs.updates), len(svcs.updates))
+			}
+		})
+	}
+	envs := &replayEnvRepo{row: &domain.Environment{ID: id, Name: "edge", UpdatedAt: revision}}
+	if err := upsertIndexEnvironment(context.Background(), envs, domain.Environment{ID: id, Name: "edge-2", UpdatedAt: revision.Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if len(envs.updates) != 1 || envs.updates[0].Name != "edge-2" {
+		t.Fatalf("a newer record was not indexed: %+v", envs.updates)
+	}
+}

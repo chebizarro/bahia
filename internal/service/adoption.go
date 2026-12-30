@@ -1430,6 +1430,13 @@ func upsertIndexEnvironment(ctx context.Context, repo repository.EnvironmentRepo
 			return nil
 		}
 	}
+	// RebuildIndex replays the record at every start. A row that already
+	// carries the record's revision is left alone: the repository stamps a
+	// write that does not advance the revision with the current time, which
+	// would put the row ahead of the record it was built from.
+	if existing != nil && projectionAlreadyApplied(env.UpdatedAt, existing.UpdatedAt) {
+		return nil
+	}
 	if err := repo.Update(ctx, &env); err != nil {
 		return fmt.Errorf("indexing environment %q: %w", env.Name, err)
 	}
@@ -1450,6 +1457,9 @@ func upsertIndexService(ctx context.Context, repo repository.ServiceRepository, 
 		} else if err == nil {
 			return nil
 		}
+	}
+	if existing != nil && projectionAlreadyApplied(svc.UpdatedAt, existing.UpdatedAt) {
+		return nil
 	}
 	if err := repo.Update(ctx, &svc); err != nil {
 		return fmt.Errorf("indexing service %q: %w", svc.Name, err)

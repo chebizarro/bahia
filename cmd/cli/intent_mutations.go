@@ -494,6 +494,9 @@ func runEnvironmentUpdateIntent(cmd *cobra.Command, req client.UpdateEnvironment
 		return nil, err
 	}
 	revision := current.UpdatedAt
+	if req.ExpectedUpdatedAt != nil {
+		revision = *req.ExpectedUpdatedAt
+	}
 	if err := publishCLIIntent(cmd, client.PublishIntentRequest{Domain: "environment", Op: "update", Coordinate: req.ID, OrgID: org, IntentID: intentID, Content: content, ExpectedUpdatedAt: &revision}); err != nil {
 		return nil, err
 	}

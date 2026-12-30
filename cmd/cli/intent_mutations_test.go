@@ -584,3 +584,47 @@ func TestCLIIntentPublisherUsesNIP46SignerWithoutLocalIdentityKey(t *testing.T) 
 		t.Fatal("NIP-46 signer was not closed")
 	}
 }
+
+// The daemon's row can be ahead of the relay record the CLI reads. An explicit
+// --expected-updated-at must then reach the daemon as given: it is the only
+// value the daemon accepts.
+func TestCLIEnvironmentUpdateSendsTheExplicitExpectedRevision(t *testing.T) {
+	registry, transport, org, _ := setupCLIIntentPipeline(t)
+	envID := uuid.NewString()
+	id := uuid.MustParse(envID)
+	unitsPath := filepath.Join(t.TempDir(), "units.json")
+	if err := os.WriteFile(unitsPath, []byte(`[{"key":"web","runtime_type":"compose","endpoint_ref":"target","compose_dir":"/srv/web","reconcile_mode":"auto_apply"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := executeIntentCommand(t, "environments", "create", "--id", envID, "--org", org, "--name", "prod", "--default-unit-key", "web", "--units-file", unitsPath); err != nil {
+		t.Fatal(err)
+	}
+	record := registry.environments[id].UpdatedAt
+	row := record.Add(2 * time.Hour)
+	registry.environments[id].UpdatedAt = row
+
+	if err := os.WriteFile(unitsPath, []byte(`[{"key":"web","runtime_type":"compose","endpoint_ref":"target","compose_dir":"/var/lib/bahia/managed/web","reconcile_mode":"observe_only"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := executeIntentCommand(t, "environments", "update", envID, "--units-file", unitsPath, "--expected-updated-at", record.Format(time.RFC3339Nano)); err == nil {
+		t.Fatal("an update expecting the record's stale revision was accepted")
+	}
+	if err := executeIntentCommand(t, "environments", "update", envID, "--units-file", unitsPath, "--expected-updated-at", row.Format(time.RFC3339Nano)); err != nil {
+		t.Fatalf("update with the daemon's own revision: %v", err)
+	}
+	units := registry.units[id]
+	if len(units) != 1 || units[0].ReconcileMode != domain.ReconcileModeObserveOnly || units[0].ComposeDir != "/var/lib/bahia/managed/web" {
+		t.Fatalf("units after update = %#v", units)
+	}
+	var content map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(transport.published[len(transport.published)-1].Content), &content); err != nil {
+		t.Fatal(err)
+	}
+	var sent string
+	if err := json.Unmarshal(content["expected_updated_at"], &sent); err != nil {
+		t.Fatal(err)
+	}
+	if sent != row.Format(time.RFC3339Nano) {
+		t.Fatalf("intent carried expected_updated_at %s, want the explicit %s", sent, row.Format(time.RFC3339Nano))
+	}
+}
