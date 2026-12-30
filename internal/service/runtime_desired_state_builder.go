@@ -112,7 +112,7 @@ func (b *DesiredStateBuilder) Build(input BuildInput) (*domain.DesiredServiceSpe
 		networkMode = adopted.NetworkMode
 		ports = copySlice(adopted.Ports)
 		volumes = copySlice(adopted.Volumes)
-		labels = copyStringMap(adopted.Labels)
+		labels = adopted.ContainerLabels()
 		envLiterals = copyStringMap(adopted.Environment)
 	}
 	if labels == nil {

@@ -182,6 +182,28 @@ type AdoptedRuntimeConfig struct {
 	Healthcheck *HealthcheckConfig `json:"healthcheck,omitempty"`
 }
 
+// imageLabelPrefix is the namespace of labels that describe an image (OCI
+// image spec annotations). A container inherits them from its image.
+const imageLabelPrefix = "org.opencontainers.image."
+
+// ContainerLabels returns the labels to set on a container recreated from
+// this configuration: the adopted labels without those that describe the
+// image the container had when it was adopted. Set on the container they
+// would override the labels of every later image, and the container would
+// claim, for instance, the revision of a build it no longer runs.
+func (a *AdoptedRuntimeConfig) ContainerLabels() map[string]string {
+	if a == nil || a.Labels == nil {
+		return nil
+	}
+	labels := make(map[string]string, len(a.Labels))
+	for key, value := range a.Labels {
+		if !strings.HasPrefix(key, imageLabelPrefix) {
+			labels[key] = value
+		}
+	}
+	return labels
+}
+
 // ComposeMetadata preserves Docker Compose origin metadata for adopted workloads.
 type ComposeMetadata struct {
 	ProjectName string   `json:"project_name,omitempty"`

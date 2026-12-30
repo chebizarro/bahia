@@ -683,7 +683,7 @@ func deployOptionsFromAdoptedConfig(svc *domain.Service) runtime.DeployOptions {
 	adopted := svc.RuntimeConfig.Adopted
 	return runtime.DeployOptions{
 		Environment: copyRuntimeStringMap(adopted.Environment),
-		Labels:      copyRuntimeStringMap(adopted.Labels),
+		Labels:      adopted.ContainerLabels(),
 		Ports:       append([]string(nil), adopted.Ports...),
 		Volumes:     append([]string(nil), adopted.Volumes...),
 		Restart:     adopted.Restart,

@@ -73,3 +73,33 @@ func mustRender(t *testing.T, spec *domain.DesiredServiceSpec) []byte {
 	}
 	return rendered.ComposeYAML
 }
+
+// Labels that describe the adopted container's image are not set on the
+// containers Bahia creates from later images: a container must not claim the
+// revision of a build it no longer runs.
+func TestAdoptedImageLabelsAreNotCarriedToLaterImages(t *testing.T) {
+	adopted := &domain.AdoptedRuntimeConfig{TargetName: "bahia", SourceRuntime: "compose", Labels: map[string]string{
+		"org.opencontainers.image.revision": "0989ccfe", "org.opencontainers.image.source": "https://example/bahia", "team": "edge"}}
+	svc := &domain.Service{ID: uuid.New(), Name: "bahia", RuntimeType: domain.RuntimeTypeDocker, ArtifactRepo: "registry.example/bahia",
+		RuntimeConfig: &domain.ServiceRuntimeConfig{Adopted: adopted}}
+	env := &domain.Environment{ID: uuid.New(), Name: "edge"}
+	artifact := &domain.Artifact{ID: uuid.New(), ServiceID: svc.ID, ImageRepo: "registry.example/bahia", ImageDigest: "sha256:" + strings.Repeat("b", 64)}
+	unit := &domain.DeploymentUnit{ID: uuid.New(), EnvironmentID: env.ID, Key: "bahia", RuntimeType: domain.RuntimeTypeCompose}
+	spec, err := NewDesiredStateBuilder().Build(BuildInput{Service: svc, Environment: env, Artifact: artifact, RuntimeConfig: svc.RuntimeConfig, DeploymentUnit: unit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Labels["team"] != "edge" {
+		t.Fatalf("the adopted container's own label was dropped: %v", spec.Labels)
+	}
+	rendered := string(mustRender(t, spec))
+	if strings.Contains(rendered, "org.opencontainers.image.") {
+		t.Fatalf("image labels of the adopted container were rendered:\n%s", rendered)
+	}
+	if got := deployOptionsFromServiceRuntimeConfig(svc).Labels; len(got) != 1 || got["team"] != "edge" {
+		t.Fatalf("direct deploy labels = %v, want only the container's own", got)
+	}
+	if len(adopted.Labels) != 3 {
+		t.Fatal("the adopted record itself was changed")
+	}
+}
