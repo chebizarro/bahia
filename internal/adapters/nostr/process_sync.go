@@ -119,13 +119,18 @@ func (p *ProcessSync) Run(ctx context.Context, filters []nostr.Filter) error {
 				cutoff = floor
 			}
 		}
+		began := time.Now()
 		removed, err := p.Store.PruneRegularEvents(cutoff)
+		took := time.Since(began)
 		if err != nil {
-			logger.Warn("prune local event store failed", zap.Error(err))
-		} else if removed > 0 {
-			logger.Info("pruned expired regular events from the local event store", zap.Int("removed", removed))
+			logger.Warn("prune local event store failed", zap.Duration("took", took), zap.Error(err))
+		} else if removed > 0 || took > time.Second {
+			logger.Info("pruned expired regular events from the local event store", zap.Int("removed", removed), zap.Duration("took", took))
 		}
 	}
+	// Catch-up, and with it readiness, starts only after this first prune:
+	// the two lines bracket it, so a slow start shows where the time went.
+	logger.Info("process sync starting", zap.Int("relays", len(urls)))
 	prune()
 	lastPrune := worker.now()
 

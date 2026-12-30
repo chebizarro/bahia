@@ -62,6 +62,7 @@ func (e *SDKComposeExecutor) confirmOrRestoreOwn(ctx context.Context, previous c
 		reason = e.verdictOnReplacement(ctx, docker, replacement, since)
 	}
 	if reason == "" {
+		e.logger.Info("compose self replace: Docker reports the new daemon container good", zap.String("service", service), zap.String("container", replacement))
 		return nil
 	}
 
