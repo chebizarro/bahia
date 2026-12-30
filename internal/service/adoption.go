@@ -692,7 +692,9 @@ type adoptionPlan struct {
 	orgID      uuid.UUID
 	target     AdoptionTarget
 	discovered runtime.DiscoveredContainer
-	classified sensitiveDataClassification
+	// newEnvironment is set when this plan creates the environment record.
+	newEnvironment bool
+	classified     sensitiveDataClassification
 
 	env            domain.Environment
 	envUnits       []domain.DeploymentUnit
@@ -989,6 +991,7 @@ func (s *AdoptionService) planEnvironment(ctx context.Context, plan *adoptionPla
 		}
 		env.CreatedAt, env.UpdatedAt = domain.NormalizeRevisionTime(now), domain.NormalizeRevisionTime(now)
 		plan.env = env
+		plan.newEnvironment = true
 		return nil
 	}
 
@@ -1194,6 +1197,12 @@ func planDeploymentUnit(plan *adoptionPlan, now time.Time) {
 	domain.NormalizeDeploymentUnitTargeting(&unit)
 	plan.unit = unit
 	plan.envUnits = append(plan.envUnits, unit)
+	// An environment with explicit units must name one of them as its
+	// default, or every later update of it is refused. One created here has
+	// only this unit.
+	if plan.newEnvironment {
+		plan.env.Targeting.DefaultUnitKey = unit.Key
+	}
 }
 
 func (s *AdoptionService) planBuild(ctx context.Context, plan *adoptionPlan, now time.Time) error {
