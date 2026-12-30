@@ -45,6 +45,9 @@ type SDKComposeExecutor struct {
 
 	// newService overrides SDK service construction in tests.
 	newService func() (api.Compose, error)
+	// ownContainerID overrides, in tests, how this process finds the
+	// container it runs in.
+	ownContainerID func() string
 }
 
 // NewSDKComposeExecutor creates a Compose executor backed by the embedded
@@ -425,24 +428,48 @@ func (e *SDKComposeExecutor) ValidateWithFragment(ctx context.Context, composeDi
 // The --no-deps selection mirrors the upstream CLI exactly:
 // project.WithSelectedServices(services, types.IgnoreDependencies).
 func (e *SDKComposeExecutor) UpService(ctx context.Context, composeDir string, fragmentFile string, serviceKey string, pullPolicy string) (string, string, error) {
+	return "", "", e.upService(ctx, composeDir, fragmentFile, serviceKey, pullPolicy, true)
+}
+
+// upService brings one service up. With viaHelper, a service whose running
+// container is this process's own is brought up from a helper container.
+func (e *SDKComposeExecutor) upService(ctx context.Context, composeDir, fragmentFile, serviceKey, pullPolicy string, viaHelper bool) error {
 	svc, err := e.service()
 	if err != nil {
-		return "", "", err
+		return err
 	}
 	mainFile := filepath.Join(composeDir, composeFileName)
 	project, err := e.loadProject(ctx, composeDir, []string{mainFile, fragmentFile})
 	if err != nil {
-		return "", "", fmt.Errorf("compose sdk up service: load project: %w", err)
+		return fmt.Errorf("compose sdk up service: load project: %w", err)
 	}
 
 	// --no-deps: select the target service without pulling in dependencies.
 	project, err = project.WithSelectedServices([]string{serviceKey}, types.IgnoreDependencies)
 	if err != nil {
-		return "", "", fmt.Errorf("compose sdk up service: select service %q: %w", serviceKey, err)
+		return fmt.Errorf("compose sdk up service: select service %q: %w", serviceKey, err)
 	}
 
 	pullPolicy = normalizeComposePullPolicy(pullPolicy)
 	applyComposePullPolicy(project, pullPolicy)
+
+	if viaHelper {
+		own, err := e.ownServiceContainer(ctx, project.Name, serviceKey)
+		if err != nil {
+			return err
+		}
+		if own != nil {
+			// Pull here, where the registry credentials are; the helper
+			// then finds the image present.
+			if pullPolicy == "" {
+				applyComposePullPolicy(project, "missing")
+			}
+			if err := svc.Pull(ctx, project, api.PullOptions{Quiet: true}); err != nil {
+				return fmt.Errorf("compose sdk up service: pull own service image: %w", err)
+			}
+			return e.upOwnServiceInHelper(ctx, own, composeDir, fragmentFile, serviceKey, "missing")
+		}
+	}
 
 	e.logger.Info("compose fragment apply: running up service (sdk)",
 		zap.String("compose_dir", composeDir),
@@ -461,9 +488,9 @@ func (e *SDKComposeExecutor) UpService(ctx context.Context, composeDir string, f
 			QuietPull:     true,
 		},
 	}); err != nil {
-		return "", "", fmt.Errorf("compose sdk up service: %w", err)
+		return fmt.Errorf("compose sdk up service: %w", err)
 	}
-	return "", "", nil
+	return nil
 }
 
 // applyComposePullPolicy sets the pull policy on every service, mirroring how

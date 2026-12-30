@@ -9,20 +9,27 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/openagentsinc/bahia/internal/adapters/runtime"
 	"github.com/openagentsinc/bahia/internal/app"
 	"github.com/openagentsinc/bahia/internal/config"
 	"go.uber.org/zap"
 )
 
 func main() {
-	configPath := flag.String("config", "", "path to config YAML file")
-	flag.Parse()
-
 	logger, loggerErr := zap.NewDevelopment()
 	if loggerErr != nil {
 		fmt.Fprintln(os.Stderr, loggerErr)
 		os.Exit(1)
 	}
+	if len(os.Args) > 1 && os.Args[1] == runtime.ComposeUpServiceCommand {
+		if err := runtime.RunComposeUpService(context.Background(), os.Args[2:], logger); err != nil {
+			logger.Error(fmt.Sprintf("%s: %v", runtime.ComposeUpServiceCommand, err))
+			os.Exit(1)
+		}
+		return
+	}
+	configPath := flag.String("config", "", "path to config YAML file")
+	flag.Parse()
 	if err := run(*configPath); err != nil {
 		logger.Error(fmt.Sprintf("application error: %v", err), zap.Error(err))
 		os.Exit(1)
