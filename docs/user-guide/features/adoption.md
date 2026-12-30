@@ -32,6 +32,16 @@ is placed in. The first apply of an adopted Compose service renders only that
 service into its existing Compose project and leaves the project's other
 containers alone.
 
+The unit is created in `observe_only` mode, in which a deployment is carried out
+by the direct runtime path. Do not set an adopted service's unit to
+`auto_apply`: that mode is served only by the canonical auto-apply executor,
+which refuses adopted runtime configuration, so nothing would ever be deployed.
+A Compose unit's `compose_dir` is a directory on the daemon's own filesystem
+where Bahia writes the files it renders. When the daemon runs in a container,
+point it at a persistent directory inside that container (for example under
+`/var/lib/bahia/managed/`), never at the directory that holds a Compose file
+you maintain by hand.
+
 Keep `--service-id`, `--environment-id`, and `--idempotency-key` fixed for every
 retry, including after a timeout or interrupted publish. An interrupted import
 resumes from its canonical binding. Use the scan findings to select each
