@@ -362,7 +362,7 @@ func TestComposeDesiredStateApplier_ResolvesSiblingSecretsWithoutEnvNameCollisio
 	}
 }
 
-func TestComposeDesiredStateApplier_CommandArgs_UpWithRemoveOrphans(t *testing.T) {
+func TestComposeDesiredStateApplier_CommandArgs_FirstUpKeepsOrphans(t *testing.T) {
 	dir := setupBahiaOwnedDir(t)
 	runner := allSuccessRunner()
 	applier := newTestApplier(t, dir, runner)
@@ -393,15 +393,16 @@ func TestComposeDesiredStateApplier_CommandArgs_UpWithRemoveOrphans(t *testing.T
 
 	argsStr := strings.Join(upCall.Args, " ")
 
-	// Must contain: up -d --remove-orphans
+	// Must contain: up -d. A first apply has no previous render, so it must
+	// not remove containers it did not render.
 	if !strings.Contains(argsStr, "up") {
 		t.Error("args should contain 'up'")
 	}
 	if !strings.Contains(argsStr, "-d") {
 		t.Error("args should contain '-d'")
 	}
-	if !strings.Contains(argsStr, "--remove-orphans") {
-		t.Error("args should contain '--remove-orphans'")
+	if strings.Contains(argsStr, "--remove-orphans") {
+		t.Error("a first apply must not contain '--remove-orphans'")
 	}
 
 	// Must contain --project-directory

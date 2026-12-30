@@ -73,9 +73,10 @@ type FragmentEligibility struct {
 //   - Project-wide volume declarations changed
 //   - Project name changed
 //   - Service is new (no baseline)
-//   - Service is being removed (requires full-project --remove-orphans)
+//   - Service is being removed (full-project apply removes its container)
 //   - Multiple services changed in the same apply
-//   - No baseline render-state exists (first render must be full-project)
+//   - No baseline render-state exists (first render must be full-project;
+//     it removes no container it did not render)
 //
 // A change IS eligible when:
 //   - Only image, env, command, entrypoint, labels, ports, healthcheck,

@@ -28,7 +28,7 @@ import (
 //   4. Network declaration changes require full-project apply.
 //   5. Volume declaration changes require full-project apply.
 //   6. Project name changes require full-project apply.
-//   7. Service removal requires full-project apply with --remove-orphans.
+//   7. Only a dropped service makes a full-project apply remove orphans.
 //   8. New service additions require full-project apply.
 //   9. Fragments never contain plaintext secret values.
 //  10. Fragment project name matches the full project name.
@@ -446,60 +446,72 @@ func TestFragmentSafety_ProjectNameChangeRequiresFullProject(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Service removal requires full-project apply with --remove-orphans
+// 7. Only a dropped service makes a full-project apply remove orphans
 // ---------------------------------------------------------------------------
 
-// TestFragmentSafety_ServiceRemovalRequiresFullProject verifies that
-// removing a service requires full-project with --remove-orphans.
+// TestFragmentSafety_ServiceRemovalRequiresFullProject verifies that orphans
+// are removed only for a service Bahia rendered before and has since dropped.
+// The first apply of a project has no previous render: in an adopted project
+// the containers Bahia did not render are orphans to Compose, and removing
+// them would take down services Bahia was never asked to manage.
 func TestFragmentSafety_ServiceRemovalRequiresFullProject(t *testing.T) {
 	dir := setupBahiaOwnedDir(t)
 	runner := allSuccessRunner()
 	applier := newTestApplier(t, dir, runner)
 
-	plan := testMultiServicePlan()
-	target := &plan.Services[0]
-
-	_, err := applier.ApplyDesiredState(context.Background(), DesiredStateApplyRequest{
-		EnvironmentPlan: plan,
-		TargetService:   target,
-	})
-	if err != nil {
-		t.Fatalf("ApplyDesiredState: %v", err)
-	}
-
-	// Contract: the full-project apply must always include --remove-orphans so
-	// removed services are stopped and cleaned up. A service-scoped fragment
-	// apply only touches one service and cannot safely remove another.
-	var upCall *mockCall
-	for i := range runner.calls {
-		argsStr := strings.Join(runner.calls[i].Args, " ")
-		if strings.Contains(argsStr, " up ") {
-			upCall = &runner.calls[i]
-			break
+	apply := func(plan *domain.DesiredEnvironmentPlan) mockCall {
+		t.Helper()
+		before := len(runner.calls)
+		if _, err := applier.ApplyDesiredState(context.Background(), DesiredStateApplyRequest{
+			EnvironmentPlan: plan,
+			TargetService:   &plan.Services[0],
+		}); err != nil {
+			t.Fatalf("ApplyDesiredState: %v", err)
 		}
-	}
-	if upCall == nil {
-		t.Fatal("expected a 'docker compose up' command for full-project apply")
-	}
-
-	argsStr := strings.Join(upCall.Args, " ")
-	if !strings.Contains(argsStr, "--remove-orphans") {
-		t.Error("compose up must include --remove-orphans: service removal requires full-project apply with orphan cleanup, not service-scoped fragment apply")
-	}
-
-	// Full-project apply must not scope the up command to a specific service name.
-	// Service removal is only safe at project scope.
-	for _, svc := range plan.Services {
-		for _, arg := range upCall.Args {
-			if arg == svc.StableServiceKey {
-				t.Errorf("up command must NOT target specific service %q: service removal requires full-project scope, not a service-scoped fragment", svc.StableServiceKey)
+		for _, c := range runner.calls[before:] {
+			if isFullProjectUp(c) {
+				for _, svc := range plan.Services {
+					for _, arg := range c.Args {
+						if arg == svc.StableServiceKey {
+							t.Errorf("full-project up must not target service %q", svc.StableServiceKey)
+						}
+					}
+				}
+				return c
 			}
 		}
+		t.Fatalf("expected a full-project 'docker compose up'; calls:\n%s", sprintCalls(runner.calls[before:]))
+		return mockCall{}
+	}
+	removesOrphans := func(c mockCall) bool {
+		return strings.Contains(strings.Join(c.Args, " "), "--remove-orphans")
 	}
 
-	// TODO(bahia-zu2p.9.3): When fragment apply is implemented, extend this
-	// test to verify that CheckFragmentEligibility returns ineligible when a
-	// service is present in the previous plan but absent from the current plan.
+	if first := apply(testMultiServicePlan()); removesOrphans(first) {
+		t.Errorf("first apply must not remove orphans: args=%v", first.Args)
+	}
+
+	// The same unit with one of its services dropped.
+	smaller := testMultiServicePlan()
+	dropped := smaller.Services[len(smaller.Services)-1].StableServiceKey
+	smaller.Services = smaller.Services[:len(smaller.Services)-1]
+	if second := apply(smaller); !removesOrphans(second) {
+		t.Errorf("apply that drops %q must remove orphans: args=%v", dropped, second.Args)
+	}
+
+	// Nothing dropped since the last render: orphans stay, whichever path runs.
+	before := len(runner.calls)
+	if _, err := applier.ApplyDesiredState(context.Background(), DesiredStateApplyRequest{
+		EnvironmentPlan: smaller,
+		TargetService:   &smaller.Services[0],
+	}); err != nil {
+		t.Fatalf("ApplyDesiredState: %v", err)
+	}
+	for _, c := range runner.calls[before:] {
+		if removesOrphans(c) {
+			t.Errorf("apply that drops nothing must not remove orphans: args=%v", c.Args)
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------

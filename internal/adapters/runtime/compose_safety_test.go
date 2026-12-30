@@ -505,7 +505,7 @@ func TestSafety_NoForceRecreate_AllPullPolicies(t *testing.T) {
 }
 
 // TestSafety_NoForceRecreate_UpCommandStructure verifies the exact structure
-// of the compose up command: must include up, -d, --remove-orphans but NOT
+// of the compose up command: must include up and -d but NOT
 // --force-recreate or service-scoped arguments.
 func TestSafety_NoForceRecreate_UpCommandStructure(t *testing.T) {
 	dir := setupBahiaOwnedDir(t)
@@ -526,7 +526,7 @@ func TestSafety_NoForceRecreate_UpCommandStructure(t *testing.T) {
 	upCall := findUpCall(t, runner.calls)
 	argsStr := strings.Join(upCall.Args, " ")
 
-	required := []string{"up", "-d", "--remove-orphans"}
+	required := []string{"up", "-d"}
 	for _, req := range required {
 		if !strings.Contains(argsStr, req) {
 			t.Errorf("up command missing required argument %q, got: %v", req, upCall.Args)

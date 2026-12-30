@@ -13,7 +13,10 @@ import (
 type ComposeExecutor interface {
 	RuntimeControlClient
 	Validate(ctx context.Context, staged *StagedFiles) (stdout string, stderr string, err error)
-	Up(ctx context.Context, composeDir string, pullPolicy string) (stdout string, stderr string, err error)
+	// Up converges the full project. removeOrphans also removes containers of
+	// the project that the rendered file does not declare; the caller sets it
+	// only when Bahia itself rendered a service before and has since dropped it.
+	Up(ctx context.Context, composeDir string, pullPolicy string, removeOrphans bool) (stdout string, stderr string, err error)
 	// ValidateWithFragment validates the merged full-project + fragment overlay.
 	// It runs: docker compose -f <docker-compose.yml> -f <fragmentFile> config -q
 	ValidateWithFragment(ctx context.Context, composeDir string, fragmentFile string) (stdout string, stderr string, err error)
@@ -68,7 +71,7 @@ func (e *CLIComposeExecutor) Validate(ctx context.Context, staged *StagedFiles) 
 	return stdout, stderr, nil
 }
 
-func (e *CLIComposeExecutor) Up(ctx context.Context, composeDir string, pullPolicy string) (string, string, error) {
+func (e *CLIComposeExecutor) Up(ctx context.Context, composeDir string, pullPolicy string, removeOrphans bool) (string, string, error) {
 	if e.runtime == nil {
 		return "", "", fmt.Errorf("compose executor runtime is nil")
 	}
@@ -76,7 +79,10 @@ func (e *CLIComposeExecutor) Up(ctx context.Context, composeDir string, pullPoli
 		return "", "", fmt.Errorf("compose executor command runner is nil")
 	}
 
-	args := e.runtime.composeArgs("up", "-d", "--remove-orphans")
+	args := e.runtime.composeArgs("up", "-d")
+	if removeOrphans {
+		args = append(args, "--remove-orphans")
+	}
 	pullPolicy = normalizeComposePullPolicy(pullPolicy)
 	if pullPolicy != "" {
 		args = append(args, "--pull", pullPolicy)

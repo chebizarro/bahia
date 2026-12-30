@@ -150,7 +150,8 @@ func (r *ComposeRuntime) SupportsDesiredState() bool { return true }
 
 // ApplyDesiredState converges the Compose project to match the desired
 // environment plan using full-project render, staged validation, and
-// `docker compose up -d --remove-orphans`.
+// `docker compose up -d`; orphans are removed only for a service Bahia
+// rendered before and has since dropped.
 func (r *ComposeRuntime) ApplyDesiredState(ctx context.Context, req DesiredStateApplyRequest) (*DesiredStateApplyResult, error) {
 	applier := NewComposeDesiredStateApplier(r, r.logger) // uses production exec runner
 	return applier.ApplyDesiredState(ctx, req)

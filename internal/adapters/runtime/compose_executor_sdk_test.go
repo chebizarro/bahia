@@ -336,7 +336,7 @@ func TestSDKComposeExecutor_Up_Options(t *testing.T) {
 	writeSDKTestFile(t, dir, composeFileName, sdkTestComposeYAML)
 
 	e, fake := newFakeSDKExecutor(t, dir)
-	if _, _, err := e.Up(context.Background(), dir, "always"); err != nil {
+	if _, _, err := e.Up(context.Background(), dir, "always", true); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
 
@@ -345,7 +345,7 @@ func TestSDKComposeExecutor_Up_Options(t *testing.T) {
 	}
 	call := fake.upCalls[0]
 	if !call.options.Create.RemoveOrphans {
-		t.Error("full-project Up must set RemoveOrphans (≙ --remove-orphans)")
+		t.Error("Up asked to remove orphans must set RemoveOrphans (≙ --remove-orphans)")
 	}
 	if len(call.options.Create.Services) != 0 {
 		t.Errorf("full-project Up must not scope services, got %v", call.options.Create.Services)
@@ -461,8 +461,11 @@ func TestSDKComposeExecutor_Up_UsesDefaultDiscovery(t *testing.T) {
 	writeSDKTestFile(t, dir, "docker-compose.override.yml", "services:\n  extra:\n    image: busybox:latest\n")
 
 	e, fake := newFakeSDKExecutor(t, dir)
-	if _, _, err := e.Up(context.Background(), dir, ""); err != nil {
+	if _, _, err := e.Up(context.Background(), dir, "", false); err != nil {
 		t.Fatalf("Up: %v", err)
+	}
+	if fake.upCalls[0].options.Create.RemoveOrphans {
+		t.Error("Up not asked to remove orphans must leave RemoveOrphans unset")
 	}
 	project := fake.upCalls[0].project
 	if _, ok := project.Services["extra"]; !ok {

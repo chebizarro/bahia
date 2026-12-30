@@ -26,7 +26,7 @@ import (
 // Semantics mirror the CLIComposeExecutor command lines:
 //
 //   - Validate            ≙ docker compose -f <staged> config -q
-//   - Up                  ≙ docker compose up -d --remove-orphans [--pull <policy>]
+//   - Up                  ≙ docker compose up -d [--remove-orphans] [--pull <policy>]
 //   - ValidateWithFragment ≙ docker compose -f <main> -f <fragment> config -q
 //   - UpService           ≙ docker compose -f <main> -f <fragment> up -d --no-deps [--pull <policy>] <svc>
 //   - Ps                  ≙ docker compose ps --format json <svc>
@@ -369,8 +369,8 @@ func (e *SDKComposeExecutor) Validate(ctx context.Context, staged *StagedFiles) 
 }
 
 // Up converges the full project, the in-process equivalent of
-// `docker compose up -d --remove-orphans [--pull <policy>]`.
-func (e *SDKComposeExecutor) Up(ctx context.Context, composeDir string, pullPolicy string) (string, string, error) {
+// `docker compose up -d [--remove-orphans] [--pull <policy>]`.
+func (e *SDKComposeExecutor) Up(ctx context.Context, composeDir string, pullPolicy string, removeOrphans bool) (string, string, error) {
 	svc, err := e.service()
 	if err != nil {
 		return "", "", err
@@ -393,7 +393,7 @@ func (e *SDKComposeExecutor) Up(ctx context.Context, composeDir string, pullPoli
 
 	if err := svc.Up(ctx, project, api.UpOptions{
 		Create: api.CreateOptions{
-			RemoveOrphans: true,
+			RemoveOrphans: removeOrphans,
 			QuietPull:     true,
 		},
 	}); err != nil {

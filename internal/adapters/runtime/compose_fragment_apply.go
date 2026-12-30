@@ -44,7 +44,7 @@ func LoadRenderMetadata(composeDir string) (*RenderMetadata, error) {
 // ---------------------------------------------------------------------------
 
 // tryFragmentApply attempts a service-scoped Compose fragment apply instead of
-// the full-project `docker compose up -d --remove-orphans`.
+// the full-project `docker compose up -d`.
 //
 // Return semantics:
 //   - (result, nil)  → fragment apply succeeded; return this result to the caller.

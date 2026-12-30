@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/google/uuid"
@@ -105,8 +106,9 @@ func NewComposeDesiredStateApplierWithRunner(rt *ComposeRuntime, runner CommandR
 //  3. Stage rendered files under .bahia/staging/.
 //  4. Validate staged output through the ComposeExecutor control seam.
 //  5. Atomically promote staged files to live locations.
-//  6. Run `docker compose --project-directory <dir> up -d --remove-orphans`
-//     with pull policy.
+//  6. Run `docker compose --project-directory <dir> up -d` with pull policy.
+//     Orphans are removed only when the previous render declared a service
+//     this one no longer does; a first apply removes nothing.
 //  7. Return apply result with resource names and observation hints.
 //
 // Secrets from req.Secrets are NOT injected into the Compose YAML or env
@@ -150,6 +152,9 @@ func (a *ComposeDesiredStateApplier) ApplyDesiredState(ctx context.Context, req 
 	} else if fragmentResult != nil {
 		return fragmentResult, nil
 	}
+
+	// Read what Bahia rendered last time before staging replaces it.
+	removeOrphans := droppedRenderedService(composeDir, unitPlan)
 
 	// Step 3: Render the full project owned by the target deployment unit.
 	renderResult, err := a.renderer.RenderDeploymentUnitPlan(ctx, req.EnvironmentPlan.EnvironmentID.String(), unitPlan)
@@ -199,8 +204,9 @@ func (a *ComposeDesiredStateApplier) ApplyDesiredState(ctx context.Context, req 
 		return nil, fmt.Errorf("compose desired-state apply: promote failed: %w", err)
 	}
 
-	// Step 6: Run docker compose up -d --remove-orphans.
-	if err := a.composeUp(ctx, composeDir, req.PullPolicy); err != nil {
+	// Step 6: Run docker compose up -d, removing orphans only for a service
+	// Bahia rendered before and has since dropped.
+	if err := a.composeUp(ctx, composeDir, req.PullPolicy, removeOrphans); err != nil {
 		return nil, fmt.Errorf("compose desired-state apply: up failed: %w", err)
 	}
 
@@ -339,14 +345,40 @@ func composeUnitServiceKeys(unitPlan *domain.DesiredDeploymentUnitPlan) []string
 // composeUp — full-project docker compose up
 // ---------------------------------------------------------------------------
 
-// composeUp runs `docker compose --project-directory <dir> up -d --remove-orphans`
-// with optional pull policy. This is the ONLY mutating Compose command in the
+// droppedRenderedService reports whether the previous render in composeDir
+// declared a service the unit no longer has. Only then may a full-project up
+// remove orphans. With no previous render, or one that cannot be read, the
+// answer is no: in an adopted project every container Bahia did not render is
+// an orphan to Compose, and Bahia has no record that any of them is its own.
+func droppedRenderedService(composeDir string, unitPlan *domain.DesiredDeploymentUnitPlan) bool {
+	dir, err := filepath.Abs(composeDir)
+	if err != nil {
+		return false
+	}
+	baseline, err := LoadRenderMetadata(dir)
+	if err != nil || baseline == nil {
+		return false
+	}
+	current := make(map[string]struct{}, len(unitPlan.Services))
+	for _, svc := range unitPlan.Services {
+		current[svc.StableServiceKey] = struct{}{}
+	}
+	for _, key := range baseline.ServiceKeys {
+		if _, ok := current[key]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+// composeUp runs `docker compose --project-directory <dir> up -d` with
+// optional pull policy and, when asked, --remove-orphans. This is the ONLY mutating Compose command in the
 // desired-state path — no service-scoped up, no --force-recreate, no
 // <SERVICE>_IMAGE env overrides.
-func (a *ComposeDesiredStateApplier) composeUp(ctx context.Context, composeDir string, pullPolicy string) error {
+func (a *ComposeDesiredStateApplier) composeUp(ctx context.Context, composeDir string, pullPolicy string, removeOrphans bool) error {
 	// Run without any <SERVICE>_IMAGE env overrides — the rendered
 	// docker-compose.yml is the sole source of truth.
-	stdout, stderr, err := a.executor.Up(ctx, composeDir, pullPolicy)
+	stdout, stderr, err := a.executor.Up(ctx, composeDir, pullPolicy, removeOrphans)
 	if err != nil {
 		detail := strings.TrimSpace(stderr)
 		if detail == "" {

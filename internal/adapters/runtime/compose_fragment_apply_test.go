@@ -75,26 +75,30 @@ func assertNoUpServiceCall(t *testing.T, calls []mockCall) {
 	}
 }
 
-// assertHasFullProjectUpCall asserts that at least one command call contains
-// both "up" and "--remove-orphans" (the full-project apply signature).
+// isFullProjectUp reports whether a command is the full-project up: an "up"
+// that is not scoped to one service with --no-deps.
+func isFullProjectUp(c mockCall) bool {
+	argsStr := " " + strings.Join(c.Args, " ") + " "
+	return strings.Contains(argsStr, " up ") && !strings.Contains(argsStr, " --no-deps ")
+}
+
+// assertHasFullProjectUpCall asserts that the full-project up ran.
 func assertHasFullProjectUpCall(t *testing.T, calls []mockCall) {
 	t.Helper()
 	for _, c := range calls {
-		argsStr := strings.Join(c.Args, " ")
-		if strings.Contains(argsStr, "up") && strings.Contains(argsStr, "--remove-orphans") {
+		if isFullProjectUp(c) {
 			return
 		}
 	}
-	t.Errorf("expected a 'docker compose up --remove-orphans' call; calls:\n%s", sprintCalls(calls))
+	t.Errorf("expected a full-project 'docker compose up' call; calls:\n%s", sprintCalls(calls))
 }
 
-// assertNoFullProjectUpCall asserts that no command call contains
-// "--remove-orphans".
+// assertNoFullProjectUpCall asserts that the full-project up did not run.
 func assertNoFullProjectUpCall(t *testing.T, calls []mockCall) {
 	t.Helper()
 	for _, c := range calls {
-		if strings.Contains(strings.Join(c.Args, " "), "--remove-orphans") {
-			t.Errorf("unexpected full-project 'up --remove-orphans' call: args=%v", c.Args)
+		if isFullProjectUp(c) {
+			t.Errorf("unexpected full-project 'up' call: args=%v", c.Args)
 		}
 	}
 }
