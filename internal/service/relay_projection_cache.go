@@ -395,6 +395,9 @@ func serviceApplier(repo repository.ServiceRepository) FamilyApplier {
 		}
 		svc := &domain.Service{ID: id, Name: payload.Name, RepoURL: payload.RepoURL, ArtifactRepo: payload.ArtifactRepo, DefaultBranch: payload.DefaultBranch, RuntimeType: payload.RuntimeType, CreatedAt: payload.CreatedAt, UpdatedAt: payload.UpdatedAt}
 		if existing, err := repo.GetByID(ctx, id); err == nil && existing != nil {
+			if projectionAlreadyApplied(payload.UpdatedAt, existing.UpdatedAt) {
+				return nil
+			}
 			svc.OrgID = existing.OrgID
 			svc.Repository = existing.Repository
 			svc.RuntimeConfig = existing.RuntimeConfig
@@ -402,6 +405,19 @@ func serviceApplier(repo repository.ServiceRepository) FamilyApplier {
 		}
 		return repo.Create(ctx, svc)
 	}
+}
+
+// projectionAlreadyApplied reports whether a registry row already carries the
+// revision of the record being applied, or a later one. Such a record must
+// not be written back: the repository treats a write that does not advance
+// the revision as a new mutation and stamps the row with the current time, so
+// replaying a daemon's own record at every start left the row ahead of the
+// relay record, and no expected_updated_at could then satisfy both the CLI
+// (which reads the record) and the daemon (which reads the row). A record
+// without a revision is applied as before.
+func projectionAlreadyApplied(record, stored time.Time) bool {
+	record, stored = domain.NormalizeRevisionTime(record), domain.NormalizeRevisionTime(stored)
+	return !record.IsZero() && !record.After(stored)
 }
 
 func environmentApplier(repo repository.EnvironmentRepository) FamilyApplier {
@@ -431,7 +447,11 @@ func environmentApplier(repo repository.EnvironmentRepository) FamilyApplier {
 		}
 		env := &domain.Environment{ID: id, Name: payload.Name, Protected: payload.Protected, DeployStrategy: payload.DeployStrategy, CreatedAt: payload.CreatedAt, UpdatedAt: payload.UpdatedAt}
 		if existing, err := repo.GetByID(ctx, id); err == nil && existing != nil {
+			if projectionAlreadyApplied(payload.UpdatedAt, existing.UpdatedAt) {
+				return nil
+			}
 			env.OrgID = existing.OrgID
+			env.Targeting = existing.Targeting
 			env.LoomWorkerSelector = existing.LoomWorkerSelector
 			env.RuntimeConfig = existing.RuntimeConfig
 			return repo.Update(ctx, env)

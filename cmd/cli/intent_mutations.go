@@ -440,9 +440,10 @@ func runEnvironmentUpdateIntent(cmd *cobra.Command, req client.UpdateEnvironment
 	if current.UpdatedAt.IsZero() {
 		return nil, fmt.Errorf("canonical environment %s is missing updated_at", req.ID)
 	}
-	if req.ExpectedUpdatedAt != nil && !domain.SameRevision(current.UpdatedAt, *req.ExpectedUpdatedAt) {
-		return nil, &IntentExitError{Code: 1, Message: "environment revision conflict: re-read and retry"}
-	}
+	// An explicit expected revision is sent as given. The daemon holds the
+	// authoritative revision and answers a mismatch with the actual one;
+	// comparing it here against the relay record would refuse the only value
+	// the daemon accepts whenever the two have drifted apart.
 	env := current.Environment
 	if req.OrgID != nil {
 		org, err := requireIntentOrg(*req.OrgID)
