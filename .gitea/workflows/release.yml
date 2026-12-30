@@ -20,11 +20,15 @@ jobs:
       - name: Build and publish immutable backend artifact
         run: |
           set -euo pipefail
-          ref="${LOOM_CI_REF:-${GITHUB_REF:-}}"
-          [[ "$ref" == refs/heads/master ]] || { echo "ERROR: release requires master" >&2; exit 1; }
+          # Hive CI checks out a commit, not a branch: LOOM_CI_REF is the commit
+          # ID. So ask the server: release only the commit that is the tip of
+          # master right now.
           sha=$(git rev-parse HEAD)
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid checkout SHA" >&2; exit 1; }
+          ref="${LOOM_CI_REF:-$sha}"
           [[ "$(git rev-parse "${ref}^{commit}")" == "$sha" ]] || { echo "ERROR: checkout does not match requested ref" >&2; exit 1; }
+          tip=$(git ls-remote "$(git remote get-url origin)" refs/heads/master | cut -f1)
+          [[ "$tip" == "$sha" ]] || { echo "ERROR: release requires the tip of master (master is ${tip:-unknown}, this is $sha)" >&2; exit 1; }
 
           # Clone credentials and the result signer must not reach build scripts.
           if [[ "${HIVE_CI_GIT_USERNAME+x}" == x || "${HIVE_CI_GIT_PASSWORD+x}" == x || "${HIVE_CI_NSEC+x}" == x ]]; then
