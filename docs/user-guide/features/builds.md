@@ -48,7 +48,7 @@ Bahia accepts workflow run and result evidence only from configured trusted publ
 
 ## Failures
 
-If initiation is unavailable, verify the `hiveci` source provider, mirror endpoint, protected secret reference, worker relay reachability, and trusted publisher lists. If a result is visible on a relay but no artifact appears, compare its author and tags with the configured trust boundary.
+If initiation is unavailable, verify the `hiveci` source provider, mirror endpoint, protected secret reference, worker relay reachability, and trusted publisher lists. If a result is visible on a relay but no artifact appears, compare its author and tags with the configured trust boundary. A result whose run event has not reached the daemon is not lost: when the result arrives the daemon asks its relays for that run by event ID and continues. If no relay holds the run, the result waits until the run arrives.
 
 ## Related
 
