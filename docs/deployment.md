@@ -193,6 +193,11 @@ A pipeline policy deploys builds made after it was last created or changed.
 Builds from before, which it finds in the backlog when it is enabled, are
 registered as artifacts and not deployed.
 
+To know which build a recreated container runs, read its image digest or the
+image's own revision label. An adopted unit keeps the labels its container was
+adopted with, so the container's copied revision label can name an older
+commit.
+
 ## Built-in OCI registry
 
 Set `oci.enabled: true` only with PostgreSQL and Blossom available. The daemon
