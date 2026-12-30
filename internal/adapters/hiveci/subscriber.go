@@ -137,14 +137,17 @@ func NewSubscriber(pool *nostrAdapter.RelayPool, repo repository.HiveCIRepositor
 	if logger == nil {
 		logger = zap.NewNop()
 	}
-	return &Subscriber{
-		pool:     pool,
+	s := &Subscriber{
 		repo:     repo,
 		logger:   logger.Named("hiveci-subscriber"),
 		trusted:  trusted,
 		onResult: onResult,
 		now:      func() time.Time { return time.Now().UTC() },
 	}
+	if pool != nil {
+		s.pool = pool
+	}
+	return s
 }
 
 func (s *Subscriber) Name() string { return "hiveci-subscriber" }
@@ -356,13 +359,16 @@ func (s *Subscriber) handleEvent(ctx context.Context, ev *nostr.Event) {
 			s.handleReleaseAttestation(ctx, ev)
 		}
 	case kinds.HiveCIWorkflowRun:
-		s.handleWorkflowRun(ctx, ev)
+		s.handleWorkflowRun(ctx, ev, true)
 	case kinds.HiveCIWorkflowResult:
 		s.handleWorkflowResult(ctx, ev)
 	}
 }
 
-func (s *Subscriber) handleWorkflowRun(ctx context.Context, ev *nostr.Event) {
+// handleWorkflowRun ingests a kind-5401 Workflow Run. dispatch is false for a
+// run fetched because its result is already here: such a run has been built
+// and must not be handed to the run consumer again.
+func (s *Subscriber) handleWorkflowRun(ctx context.Context, ev *nostr.Event, dispatch bool) {
 	eventID := nostrutil.EventIDHex(ev)
 	pubkey := nostrutil.EventPubKeyHex(ev)
 	_, ok := s.trusted[pubkey]
@@ -426,7 +432,7 @@ func (s *Subscriber) handleWorkflowRun(ctx context.Context, ev *nostr.Event) {
 	// relay. Persisting is idempotent, and dispatch must be as well: otherwise
 	// one workflow event can fan out into multiple Loom jobs and competing 5402
 	// results for the same run.
-	if existing == nil && duplicateOf == nil && s.onRun != nil {
+	if dispatch && existing == nil && duplicateOf == nil && s.onRun != nil {
 		s.onRun(ctx, WorkflowRunDispatch{
 			RunEventID:     eventID,
 			RepoCoordinate: repoCoordinate,
@@ -576,6 +582,57 @@ func (s *Subscriber) handleReleaseAttestation(ctx context.Context, ev *nostr.Eve
 	}
 }
 
+// missingRunFetchTimeout bounds the request for a run a result names.
+const missingRunFetchTimeout = 15 * time.Second
+
+// fetchMissingRun asks the relays for one Workflow Run by its event id and
+// ingests it under the same trust checks as a delivered run, without
+// dispatching it. It makes one request per result arrival and waits no longer
+// than missingRunFetchTimeout; a run no relay holds yet leaves the result an
+// orphan for the run's own arrival, as before.
+func (s *Subscriber) fetchMissingRun(ctx context.Context, runEventID string) {
+	id, err := nostr.IDFromHex(runEventID)
+	if err != nil || s.pool == nil {
+		return
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, missingRunFetchTimeout)
+	defer cancel()
+	merged, err := s.pool.SubscribeAllWithEOSE(fetchCtx, []nostr.Filter{{IDs: []nostr.ID{id}, Kinds: []nostr.Kind{kinds.HiveCIWorkflowRun}}})
+	if err != nil || merged == nil {
+		s.logger.Warn("could not ask relays for the run a result names", zap.String("run_event_id", runEventID), zap.Error(err))
+		return
+	}
+	defer merged.Close()
+	for {
+		select {
+		case <-fetchCtx.Done():
+			return
+		case ev, ok := <-merged.Events:
+			if !ok || s.ingestFetchedRun(ctx, ev, id) {
+				return
+			}
+		case <-merged.EndOfStoredEvents:
+			// Every relay has answered: take the run if it is already queued.
+			select {
+			case ev := <-merged.Events:
+				s.ingestFetchedRun(ctx, ev, id)
+			default:
+			}
+			return
+		}
+	}
+}
+
+// ingestFetchedRun ingests ev when it is the requested run.
+func (s *Subscriber) ingestFetchedRun(ctx context.Context, ev *nostr.Event, id nostr.ID) bool {
+	if ev == nil || ev.ID != id || int(ev.Kind) != kinds.HiveCIWorkflowRun || !ev.CheckID() || !ev.VerifySignature() {
+		return false
+	}
+	s.logger.Info("fetched the run a result names", zap.String("run_event_id", id.Hex()))
+	s.handleWorkflowRun(ctx, ev, false)
+	return true
+}
+
 // handleWorkflowResult ingests an ordinary hive-ci-protocol kind-5402
 // Workflow Result. It is never a release: release evidence is the kind-4903
 // attestation handled above.
@@ -609,6 +666,16 @@ func (s *Subscriber) handleWorkflowResult(ctx context.Context, ev *nostr.Event) 
 	if err != nil {
 		s.logger.Warn("failed to load hiveci workflow run for result", zap.String("run_event_id", runEventID), zap.Error(err))
 		return
+	}
+	if run == nil {
+		// The result names its run. A run event that was not delivered would
+		// otherwise leave the result waiting until the next restart, so ask
+		// the relays for it now, once, on the result's arrival.
+		s.fetchMissingRun(ctx, runEventID)
+		if run, err = s.repo.GetRunByEventID(ctx, runEventID); err != nil {
+			s.logger.Warn("failed to load hiveci workflow run for result", zap.String("run_event_id", runEventID), zap.Error(err))
+			return
+		}
 	}
 	if run != nil && pubkey != run.PublisherPubkey {
 		if _, trustedWorker := s.trustedResults[pubkey]; !trustedWorker {

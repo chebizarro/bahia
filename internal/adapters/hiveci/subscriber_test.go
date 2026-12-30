@@ -426,7 +426,7 @@ func TestTrustedDispatcherFiltering(t *testing.T) {
 	ev := signedHiveCIEvent(t, kindWorkflowRun, now, nostr.Tags{
 		{"a", "30618:pk:repo"}, {"commit", "abc"}, {"branch", "main"}, {"workflow", ".github/workflows/ci.yml"}, {"triggered-by", "user"}, {"publisher", publisher},
 	})
-	s.handleWorkflowRun(context.Background(), ev)
+	s.handleWorkflowRun(context.Background(), ev, true)
 	if len(repo.runs) != 0 {
 		t.Fatalf("expected run to be dropped for untrusted dispatcher")
 	}
