@@ -29,8 +29,9 @@ An adopted service gets its own deployment unit, keyed by the service name, in
 its environment; the environment has no `default` unit. A deploy that names no
 unit, such as a pipeline policy's automatic deploy, goes to the unit the service
 is placed in. The first apply of an adopted Compose service renders only that
-service into its existing Compose project and leaves the project's other
-containers alone.
+service into its existing Compose project, under the service name it has
+there, so Compose recreates the adopted container in place and leaves the
+project's other containers alone.
 
 The unit is created in `observe_only` mode, in which a deployment is carried out
 by the direct runtime path. Do not set an adopted service's unit to
