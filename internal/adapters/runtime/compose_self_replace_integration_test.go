@@ -171,6 +171,54 @@ func TestComposeServiceReplacesItsOwnContainerThroughAHelper(t *testing.T) {
 	}
 	writeFragment("607")
 
+	// The helper waits for Docker's verdict on the new container. One that
+	// Docker reports healthy stays.
+	writeBody := func(service string) {
+		t.Helper()
+		if err := os.WriteFile(fragment, []byte("services:\n  daemon:\n"+service), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := func() string {
+		return docker("inspect", "--format", "{{.State.Running}} {{join .Config.Cmd \" \"}}", containerName)
+	}
+	writeBody("    command: [\"sleep\", \"608\"]\n    healthcheck:\n      test: [\"CMD\", \"true\"]\n      interval: 1s\n")
+	if _, _, err := executor.UpService(ctx, managed, fragment, "daemon", ""); err != nil {
+		t.Fatalf("up to a definition with a passing health check: %v", err)
+	}
+	if health := docker("inspect", "--format", "{{.State.Health.Status}}", containerName); health != "healthy" {
+		t.Fatalf("the helper returned while the new container was %q, want it to wait for healthy", health)
+	}
+
+	// One that exits, or that Docker reports unhealthy, is removed and the
+	// previous container is put back as it was.
+	for want, bad := range map[string]string{
+		"exited with code 3":     "    command: [\"sh\", \"-c\", \"exit 3\"]\n    restart: \"no\"\n",
+		"its health check fails": "    command: [\"sleep\", \"609\"]\n    healthcheck:\n      test: [\"CMD\", \"false\"]\n      interval: 1s\n      retries: 2\n",
+	} {
+		writeBody(bad)
+		_, _, err := executor.UpService(ctx, managed, fragment, "daemon", "")
+		if err == nil || !strings.Contains(err.Error(), "the previous container was restored") {
+			t.Fatalf("up to a definition that does not come up (%s) = %v, want the previous container restored", want, err)
+		}
+		if !strings.Contains(err.Error(), want) && !strings.Contains(err.Error(), "it is not running") {
+			t.Fatalf("restore reason = %v, want %q", err, want)
+		}
+		if got := state(); got != "true sleep 608" {
+			t.Fatalf("after the restore the own container is %q, want the previous definition running", got)
+		}
+		restored := docker("inspect", "--format", "{{range .Mounts}}{{.Destination}} {{end}}|{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}|{{.Config.Healthcheck.Test}}", containerName)
+		if !strings.Contains(restored, "/var/run/docker.sock") || !strings.Contains(restored, "|"+project+"_default|") || !strings.Contains(restored, "true") {
+			t.Fatalf("restored container = %q, want its mounts, network and health check back", restored)
+		}
+		// The restored daemon finds the run unfinished: it is refused, with
+		// the helper's reason.
+		_, _, err = executor.UpService(recovered, managed, fragment, "daemon", "")
+		if !errors.Is(err, ErrSelfDeployNotResumed) || !strings.Contains(err.Error(), "the last self-deploy failed") {
+			t.Fatalf("recovered run after a restore = %v, want it refused with the helper's reason", err)
+		}
+	}
+
 	// A helper that fails reports why.
 	if err := os.WriteFile(fragment, []byte("services:\n  daemon:\n    image: alpine:3.20\n    container_name: "+containerName+"\n    network_mode: \"container:does-not-exist-"+project+"\"\n"), 0o644); err != nil {
 		t.Fatal(err)

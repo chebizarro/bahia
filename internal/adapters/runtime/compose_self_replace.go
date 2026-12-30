@@ -9,6 +9,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/compose/v5/pkg/api"
@@ -119,7 +120,7 @@ func (e *SDKComposeExecutor) upThroughHelper(ctx context.Context, svc api.Compos
 		return true, nil
 	}
 	if domain.IsRecoveredDeploymentRun(ctx) {
-		return true, ErrSelfDeployNotResumed
+		return true, e.notResumed(ctx, "bahia-self-replace-"+project.Name)
 	}
 	if pullPolicy == "" {
 		applyComposePullPolicy(project, "missing")
@@ -137,7 +138,7 @@ func (e *SDKComposeExecutor) upThroughHelper(ctx context.Context, svc api.Compos
 		return true, err
 	}
 	// The helper finds every image present, so it never needs credentials.
-	args := append([]string{ComposeUpCommand, "-pull-policy", "missing"}, upArgs...)
+	args := append([]string{ComposeUpCommand, "-pull-policy", "missing", "-own-container", own.ID}, upArgs...)
 	if host := strings.TrimSpace(e.runtime.dockerHost); host != "" {
 		args = append(args, "-docker-host", host)
 	}
@@ -173,6 +174,20 @@ func (e *SDKComposeExecutor) upThroughHelper(ctx context.Context, svc api.Compos
 		e.logger.Warn("compose self replace: helper not removed", zap.String("helper", name), zap.Error(err))
 	}
 	return true, nil
+}
+
+// notResumed is the refusal of a recovered run, with the reason the last
+// helper gave when it failed: that helper is what restored this daemon.
+func (e *SDKComposeExecutor) notResumed(ctx context.Context, helper string) error {
+	docker, err := e.runtime.getDockerClient()
+	if err != nil {
+		return ErrSelfDeployNotResumed
+	}
+	last, err := docker.ContainerInspect(ctx, helper)
+	if err != nil || last.State == nil || last.State.Running || last.State.ExitCode == 0 {
+		return ErrSelfDeployNotResumed
+	}
+	return fmt.Errorf("%w: the last self-deploy failed: %s", ErrSelfDeployNotResumed, e.helperLogTail(ctx, last.ID))
 }
 
 // clearPreviousHelper makes the helper's name free. A helper that has exited
@@ -233,6 +248,7 @@ func RunComposeUp(ctx context.Context, args []string, logger *zap.Logger) error 
 	removeOrphans := flags.Bool("remove-orphans", false, "remove containers of services no longer in the project")
 	pullPolicy := flags.String("pull-policy", "", "Compose pull policy")
 	dockerHost := flags.String("docker-host", "", "Docker endpoint")
+	ownContainer := flags.String("own-container", "", "container of the daemon that asked; if the up replaces it and the new one is not good, it is restored")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -241,8 +257,23 @@ func RunComposeUp(ctx context.Context, args []string, logger *zap.Logger) error 
 	}
 	executor := NewSDKComposeExecutor(NewComposeRuntimeWithDockerHost(*composeDir, *dockerHost, logger), logger)
 	defer func() { _ = executor.Close() }()
-	if *service != "" {
-		return executor.upService(ctx, *composeDir, *fragment, *service, *pullPolicy, false)
+	run := func() error {
+		if *service != "" {
+			return executor.upService(ctx, *composeDir, *fragment, *service, *pullPolicy, false)
+		}
+		return executor.up(ctx, *composeDir, *pullPolicy, *removeOrphans, false)
 	}
-	return executor.up(ctx, *composeDir, *pullPolicy, *removeOrphans, false)
+	if *ownContainer == "" {
+		return run()
+	}
+	docker, err := executor.runtime.getDockerClient()
+	if err != nil {
+		return fmt.Errorf("%s: docker client: %w", ComposeUpCommand, err)
+	}
+	previous, err := docker.ContainerInspect(ctx, *ownContainer)
+	if err != nil {
+		return fmt.Errorf("%s: inspect the daemon's container before the up: %w", ComposeUpCommand, err)
+	}
+	since := time.Now().Add(-time.Second)
+	return executor.confirmOrRestoreOwn(ctx, previous, since, run())
 }

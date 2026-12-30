@@ -182,6 +182,16 @@ daemon is replaced, the new daemon finds the unfinished deployment run at
 start, sees that it is itself the desired container, and records the outcome.
 A failed helper is kept, and its last log lines are in the deployment error.
 
+After its up the helper waits for Docker's verdict on the new daemon
+container. With a health check, the container is good when Docker reports it
+healthy, and bad when Docker reports it unhealthy or it exits. Without one, it
+is good when it is running and has not restarted. A bad container is removed,
+after its last output is written to the helper's log, and the previous daemon
+container is created again as it was: same image, configuration, mounts and
+networks. The deployment run then ends as failed with the helper's reason.
+Give the daemon a health check, or a new daemon that starts and then stops
+working is not caught.
+
 A daemon never replaces itself from a run it finds unfinished at start. If it
 is not the desired container, the swap failed or an operator restored this
 daemon on purpose; the run is marked failed and the daemon stays up. To
