@@ -39,15 +39,15 @@ func TestReleaseWorkflowEmitsOnlyVerifiedArtifact(t *testing.T) {
 	sha := strings.Repeat("a", 40)
 	digest := "sha256:" + strings.Repeat("b", 64)
 	for _, tc := range []struct {
-		name, mode, ref, secret string
-		success                 bool
+		name, mode, secret string
+		success            bool
 	}{
 		{name: "repo digest", success: true},
 		{name: "registry fallback", mode: "fallback", success: true},
 		{name: "no runtime", mode: "no-runtime"},
 		{name: "push rejected", mode: "push-failed"},
 		{name: "invalid digest", mode: "bad-digest"},
-		{name: "wrong ref", ref: "refs/heads/feature"},
+		{name: "not the tip of master", mode: "not-tip"},
 		{name: "wrong checkout", mode: "wrong-checkout"},
 		{name: "clone secret", secret: "HIVE_CI_GIT_PASSWORD"},
 		{name: "result signer secret", secret: "HIVE_CI_NSEC"},
@@ -55,7 +55,9 @@ func TestReleaseWorkflowEmitsOnlyVerifiedArtifact(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			for name, contents := range map[string]string{
-				"git": "#!/bin/sh\nif [ \"$MODE\" = wrong-checkout ] && [ \"$2\" != HEAD ]; then echo wrong; else echo \"$SHA\"; fi\n",
+				// Hive CI checks out a commit and passes its ID as LOOM_CI_REF;
+				// the workflow asks the server for the tip of master.
+				"git": "#!/bin/sh\nif [ \"$1\" = ls-remote ] && [ \"$MODE\" = not-tip ]; then printf 'cccccccccccccccccccccccccccccccccccccccc\\trefs/heads/master\\n'; elif [ \"$MODE\" = wrong-checkout ] && [ \"$2\" != HEAD ]; then echo wrong; else echo \"$SHA\"; fi\n",
 				"docker": `#!/bin/sh
 case "$1 $2" in
   "version ") [ "$MODE" != no-runtime ] ;;
@@ -74,13 +76,9 @@ esac
 					t.Fatal(err)
 				}
 			}
-			ref := tc.ref
-			if ref == "" {
-				ref = "refs/heads/master"
-			}
 			cmd := exec.Command("bash", "-c", script)
 			cmd.Dir = dir
-			cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin", "SHA=" + sha, "DIGEST=" + digest, "MODE=" + tc.mode, "IMAGE_REPO=registry.example/bahia", "LOOM_CI_REF=" + ref}
+			cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin", "SHA=" + sha, "DIGEST=" + digest, "MODE=" + tc.mode, "IMAGE_REPO=registry.example/bahia", "LOOM_CI_REF=" + sha}
 			if tc.secret != "" {
 				cmd.Env = append(cmd.Env, tc.secret+"=must-not-leak")
 			}
