@@ -256,7 +256,7 @@ func (r *ComposeRenderer) buildComposeDocument(plan *domain.DesiredEnvironmentPl
 
 	for _, svc := range plan.Services {
 		cs := r.buildComposeService(svc)
-		doc.Services[svc.StableServiceKey] = cs
+		doc.Services[composeServiceName(svc)] = cs
 
 		// Collect network declarations from the service extension.
 		if svc.ComposeExtension != nil {
@@ -270,6 +270,17 @@ func (r *ComposeRenderer) buildComposeDocument(plan *domain.DesiredEnvironmentPl
 	}
 
 	return doc
+}
+
+// composeServiceName is the name a service has in the rendered Compose file:
+// the name it was adopted under when the spec carries one, otherwise its
+// stable service key. Bahia's own bookkeeping (render state, env files,
+// fragment files, hashes) stays keyed by the stable service key.
+func composeServiceName(svc domain.DesiredServiceSpec) string {
+	if svc.ComposeExtension != nil && svc.ComposeExtension.ServiceName != "" {
+		return svc.ComposeExtension.ServiceName
+	}
+	return svc.StableServiceKey
 }
 
 // buildComposeService maps a DesiredServiceSpec to a Compose service definition.

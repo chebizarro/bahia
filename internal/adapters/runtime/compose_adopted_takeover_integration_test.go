@@ -1,0 +1,128 @@
+//go:build integration
+
+package runtime
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/openagentsinc/bahia/internal/domain"
+	"go.uber.org/zap"
+)
+
+// TestComposeAdoptedServiceIsRecreatedInPlace runs the real renderer and the
+// real Compose SDK against the local Docker daemon. A hand-kept project runs a
+// service "web" whose container is named "<project>-web" (as bahia-web is in
+// its project) next to a sibling. Bahia then renders that one service, from a
+// different directory, into the same project.
+//
+// Rendered under its stable service key, Compose takes it for a new service
+// and the create fails on the container name already in use. Rendered under
+// the service name it was adopted with, Compose recreates the container in
+// place and leaves the sibling alone.
+func TestComposeAdoptedServiceIsRecreatedInPlace(t *testing.T) {
+	if err := exec.Command("docker", "version").Run(); err != nil {
+		t.Skipf("docker daemon not available: %v", err)
+	}
+	project := fmt.Sprintf("bahia-takeover-%d", time.Now().UnixNano())
+	containerName := project + "-web"
+	handKept, managed := t.TempDir(), t.TempDir()
+
+	recipe := "name: " + project + "\nservices:\n" +
+		"  web:\n    image: alpine:3.20\n    container_name: " + containerName + "\n    command: [\"sleep\", \"600\"]\n" +
+		"  sibling:\n    image: alpine:3.20\n    command: [\"sleep\", \"600\"]\n"
+	if err := os.WriteFile(filepath.Join(handKept, composeFileName), []byte(recipe), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		out, _ := exec.Command("docker", "ps", "-aq", "--filter", "label=com.docker.compose.project="+project).Output()
+		if ids := strings.Fields(string(out)); len(ids) > 0 {
+			_ = exec.Command("docker", append([]string{"rm", "-f"}, ids...)...).Run()
+		}
+		_ = exec.Command("docker", "network", "rm", project+"_default").Run()
+	})
+	inspect := func(name, format string) string {
+		t.Helper()
+		out, err := exec.Command("docker", "inspect", "--format", format, name).Output()
+		if err != nil {
+			t.Fatalf("inspect %s: %v", name, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	siblingID := func() string {
+		t.Helper()
+		out, err := exec.Command("docker", "ps", "-q", "--no-trunc", "--filter", "label=com.docker.compose.project="+project,
+			"--filter", "label=com.docker.compose.service=sibling").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	owner := NewSDKComposeExecutor(NewComposeRuntime(handKept, zap.NewNop()), zap.NewNop())
+	t.Cleanup(func() { _ = owner.Close() })
+	if _, _, err := owner.Up(ctx, handKept, "", false); err != nil {
+		t.Fatalf("hand-kept project up: %v", err)
+	}
+	originalWeb, originalSibling := inspect(containerName, "{{.Id}}"), siblingID()
+	if originalSibling == "" {
+		t.Fatal("sibling is not running")
+	}
+
+	render := func(ext *domain.ComposeExtension) {
+		t.Helper()
+		plan := &domain.DesiredEnvironmentPlan{Services: []domain.DesiredServiceSpec{{
+			SchemaVersion: domain.DesiredStateSchemaVersion, StableServiceKey: containerName,
+			ImageRef: "alpine:3.20", Command: []string{"sleep", "601"}, ComposeExtension: ext,
+		}}}
+		result, err := NewComposeRenderer().RenderEnvironmentPlan(context.Background(), plan)
+		if err != nil {
+			t.Fatalf("render: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(managed, composeFileName), result.ComposeYAML, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bahia := NewSDKComposeExecutor(NewComposeRuntime(managed, zap.NewNop()), zap.NewNop())
+	t.Cleanup(func() { _ = bahia.Close() })
+
+	render(&domain.ComposeExtension{ProjectName: project})
+	_, _, err := bahia.Up(ctx, managed, "", false)
+	if err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Fatalf("up under the stable service key = %v, want the container-name conflict", err)
+	}
+	if got := inspect(containerName, "{{.Id}} {{.State.Running}}"); got != originalWeb+" true" {
+		t.Fatalf("after the refused up the adopted container is %q, want it untouched and running", got)
+	}
+
+	render(&domain.ComposeExtension{ProjectName: project, ServiceName: "web"})
+	if _, _, err := bahia.Up(ctx, managed, "", false); err != nil {
+		t.Fatalf("up under the adopted service name: %v", err)
+	}
+	if got := inspect(containerName, "{{.State.Running}}"); got != "true" {
+		t.Fatalf("recreated container running = %s", got)
+	}
+	if got := inspect(containerName, "{{.Id}}"); got == originalWeb {
+		t.Fatal("the adopted container was not recreated")
+	}
+	if got := inspect(containerName, `{{join .Config.Cmd " "}}`); got != "sleep 601" {
+		t.Fatalf("recreated container runs %q, want the rendered command", got)
+	}
+	if got := inspect(containerName, `{{index .Config.Labels "com.docker.compose.service"}}`); got != "web" {
+		t.Fatalf("recreated container belongs to service %q, want web", got)
+	}
+	if got := inspect(containerName, `{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}`); got != project+"_default" {
+		t.Fatalf("recreated container is on networks %q, want the project's own default network", got)
+	}
+	if got := siblingID(); got != originalSibling {
+		t.Fatalf("sibling container changed from %s to %q", originalSibling, got)
+	}
+}

@@ -105,6 +105,9 @@ func (a *ComposeDesiredStateApplier) tryFragmentApply(
 	}
 
 	serviceKey := req.TargetService.StableServiceKey
+	// The name Compose knows the service by; it differs from the key only for
+	// a service adopted from a Compose project.
+	composeName := composeServiceName(*req.TargetService)
 
 	// --- Step 3: Render the service fragment. ---
 	// fragmentRendererFn matches RenderServiceFragment's signature:
@@ -164,7 +167,7 @@ func (a *ComposeDesiredStateApplier) tryFragmentApply(
 	}
 
 	// --- Step 6: Apply the service fragment. ---
-	if _, _, err := a.executor.UpService(ctx, composeDir, layout.FragmentFile, serviceKey, req.PullPolicy); err != nil {
+	if _, _, err := a.executor.UpService(ctx, composeDir, layout.FragmentFile, composeName, req.PullPolicy); err != nil {
 		a.logger.Warn("compose fragment apply: up service failed, falling back to full-project",
 			zap.String("service", serviceKey),
 			zap.Error(err))

@@ -76,6 +76,13 @@ type ComposeExtension struct {
 	EnvFile string `json:"env_file,omitempty"`
 	// ProjectName is the explicit Compose project name.
 	ProjectName string `json:"project_name,omitempty"`
+	// ServiceName is the service's name in the Compose file when it differs
+	// from the stable service key. A service adopted from a Compose project
+	// keeps the name it had there: Compose identifies a service's container
+	// by project and service name, so only under that name does an apply
+	// recreate the adopted container instead of trying to create a second
+	// one with the same container name.
+	ServiceName string `json:"service_name,omitempty"`
 	// Networks lists Compose network declarations needed by this service.
 	Networks []string `json:"networks,omitempty"`
 	// VolumeDeclarations lists named volume declarations for the project.

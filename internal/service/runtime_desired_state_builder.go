@@ -246,8 +246,6 @@ func (b *DesiredStateBuilder) Build(input BuildInput) (*domain.DesiredServiceSpe
 	return spec, nil
 }
 
-// buildRendererExtensions populates the appropriate renderer extension
-// based on the service's RuntimeType.
 func desiredUnitIdentity(input BuildInput) (*uuid.UUID, string, domain.RuntimeType) {
 	unitKey := domain.DefaultDeploymentUnitKey
 	runtimeType := input.Service.RuntimeType
@@ -267,14 +265,14 @@ func desiredUnitIdentity(input BuildInput) (*uuid.UUID, string, domain.RuntimeTy
 	return unitID, unitKey, runtimeType
 }
 
+// buildRendererExtensions populates the renderer extension for the service's
+// runtime type. A service adopted from a Compose project and placed in a
+// Compose unit is rendered by Compose whatever its own runtime type says, so
+// it also gets the Compose extension.
 func buildRendererExtensions(spec *domain.DesiredServiceSpec, svc *domain.Service, adopted *domain.AdoptedRuntimeConfig, unit *domain.DeploymentUnit) {
 	switch svc.RuntimeType {
 	case domain.RuntimeTypeCompose:
-		ext := &domain.ComposeExtension{}
-		if adopted != nil && adopted.Compose != nil {
-			ext.ProjectName = adopted.Compose.ProjectName
-		}
-		spec.ComposeExtension = ext
+		spec.ComposeExtension = adoptedComposeExtension(adopted)
 
 	case domain.RuntimeTypeDocker:
 		ext := &domain.DockerExtension{}
@@ -289,6 +287,25 @@ func buildRendererExtensions(spec *domain.DesiredServiceSpec, svc *domain.Servic
 	case domain.RuntimeTypeK8s:
 		spec.KubernetesExtension = domain.KubernetesExtensionFromDeploymentUnit(unit)
 	}
+
+	inComposeUnit := unit != nil && unit.RuntimeType == domain.RuntimeTypeCompose
+	if spec.ComposeExtension == nil && inComposeUnit && adopted != nil && adopted.Compose != nil {
+		spec.ComposeExtension = adoptedComposeExtension(adopted)
+	}
+}
+
+// adoptedComposeExtension names the Compose project an adopted workload came
+// from and the service it was there. Rendered under those two names, an apply
+// recreates the adopted container in place; under any other service name
+// Compose would try to create a second container. Without Compose metadata
+// the extension is empty.
+func adoptedComposeExtension(adopted *domain.AdoptedRuntimeConfig) *domain.ComposeExtension {
+	ext := &domain.ComposeExtension{}
+	if adopted != nil && adopted.Compose != nil {
+		ext.ProjectName = adopted.Compose.ProjectName
+		ext.ServiceName = adopted.Compose.ServiceName
+	}
+	return ext
 }
 
 func managedConfig(cfg *domain.ServiceRuntimeConfig) *domain.ManagedRuntimeConfig {

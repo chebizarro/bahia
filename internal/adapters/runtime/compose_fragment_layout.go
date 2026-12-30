@@ -106,7 +106,7 @@ func (r *ComposeFragmentRenderer) RenderServiceFragment(
 	doc := composeDocument{
 		Name: projectName,
 		Services: map[string]composeService{
-			svc.StableServiceKey: cs,
+			composeServiceName(svc): cs,
 		},
 	}
 
