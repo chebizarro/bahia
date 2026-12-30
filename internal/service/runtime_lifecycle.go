@@ -249,6 +249,36 @@ func (s *RuntimeLifecycleService) buildDesiredStateSnapshot(
 	})
 }
 
+// placedDeploymentUnit returns the unit the service already runs in within
+// the environment, or nil when it has not been placed. A caller that names no
+// unit means "where this service is", and only a service that is nowhere yet
+// goes to the environment's default: an adopted service lives in its own unit,
+// keyed by its name, in an environment whose default key names no unit.
+func (s *RuntimeLifecycleService) placedDeploymentUnit(ctx context.Context, serviceID, envID uuid.UUID) (*domain.DeploymentUnit, error) {
+	if s.state == nil {
+		return nil, nil
+	}
+	st, err := s.state.Get(ctx, serviceID, envID)
+	if err != nil {
+		return nil, fmt.Errorf("looking up the service's deployment unit: %w", err)
+	}
+	if st == nil || st.DeploymentUnitID == nil || *st.DeploymentUnitID == uuid.Nil {
+		return nil, nil
+	}
+	unit, err := s.units.GetByID(ctx, *st.DeploymentUnitID)
+	if errors.Is(err, repository.ErrNotFound) {
+		// The implicit default unit is synthesized, never stored.
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("loading the service's deployment unit %s: %w", *st.DeploymentUnitID, err)
+	}
+	if unit == nil || unit.EnvironmentID != envID {
+		return nil, nil
+	}
+	return unit, nil
+}
+
 func (s *RuntimeLifecycleService) resolveDesiredStateDeploymentUnit(
 	ctx context.Context,
 	serviceID, envID uuid.UUID,
@@ -283,6 +313,10 @@ func (s *RuntimeLifecycleService) resolveDesiredStateDeploymentUnit(
 			return nil, nil, nil, fmt.Errorf("%w: deployment_unit_id", domain.ErrNilUUID)
 		}
 		unit, err = s.units.GetByID(ctx, *requestedUnitID)
+	} else if placed, placedErr := s.placedDeploymentUnit(ctx, serviceID, envID); placedErr != nil {
+		return nil, nil, nil, placedErr
+	} else if placed != nil {
+		unit = placed
 	} else {
 		unit, err = s.units.ResolveDefault(ctx, env)
 	}

@@ -291,6 +291,105 @@ func TestBuildDesiredStateSnapshotSupportsBahiaManagedComposeUnitWithoutAdoption
 	}
 }
 
+// An adopted service lives in its own unit, keyed by its name, while the
+// environment's default key ("default") names no unit. A deploy that names no
+// unit, as the pipeline's auto-deploy does, must land in the service's unit
+// instead of failing on the missing default.
+func TestBuildDesiredStateSnapshotUsesTheUnitTheServiceIsPlacedIn(t *testing.T) {
+	ctx := context.Background()
+	registry, svcRepo, envRepo, _, artifactRepo, _, _ := newTestRegistry()
+	stateRepo := registry.state.(*mockStateRepo)
+	svc, env, artifact := seedRuntimeLifecycleFixtures(t, registry)
+
+	unitRepo := newEnvironmentMutationUnitRepo()
+	unit := &domain.DeploymentUnit{
+		ID:            uuid.New(),
+		EnvironmentID: env.ID,
+		Key:           "bahia-controlplane-web",
+		RuntimeType:   domain.RuntimeTypeCompose,
+		EndpointRef:   "edge-01-docker",
+		ComposeDir:    "/srv/data/bahia-controlplane",
+		ReconcileMode: domain.ReconcileModeAutoApply,
+		OwnershipMode: domain.OwnershipModeBahiaManaged,
+	}
+	if err := unitRepo.Create(ctx, unit); err != nil {
+		t.Fatalf("seed deployment unit: %v", err)
+	}
+	lifecycle := NewRuntimeLifecycleService(
+		registry, svcRepo, envRepo, artifactRepo, stateRepo,
+		&mockRuntimeResolver{rt: &desiredStateLifecycleMockRuntime{}}, &events.NoopPublisher{}, zap.NewNop(),
+		WithRuntimeLifecycleDeploymentUnits(unitRepo),
+	)
+
+	// Not placed yet: the environment has an explicit unit and no "default".
+	if _, err := lifecycle.BuildDesiredStateSnapshot(ctx, svc.ID, env.ID, artifact.ID, nil); err == nil {
+		t.Fatal("an unplaced service in an environment without its default unit must not resolve")
+	}
+
+	st, err := stateRepo.Get(ctx, svc.ID, env.ID)
+	if err != nil {
+		t.Fatalf("read service state: %v", err)
+	}
+	if st == nil {
+		st = &domain.EnvironmentServiceState{ServiceID: svc.ID, EnvironmentID: env.ID}
+	}
+	st.DeploymentUnitID = &unit.ID
+	if err := stateRepo.Upsert(ctx, st); err != nil {
+		t.Fatalf("place service in its unit: %v", err)
+	}
+
+	spec, err := lifecycle.BuildDesiredStateSnapshot(ctx, svc.ID, env.ID, artifact.ID, nil)
+	if err != nil {
+		t.Fatalf("BuildDesiredStateSnapshot for a placed service: %v", err)
+	}
+	if spec.DeploymentUnitID == nil || *spec.DeploymentUnitID != unit.ID {
+		t.Fatalf("deployment unit ID = %v, want the service's unit %s", spec.DeploymentUnitID, unit.ID)
+	}
+	if spec.DeploymentUnitKey != unit.Key {
+		t.Fatalf("deployment unit key = %q, want %q", spec.DeploymentUnitKey, unit.Key)
+	}
+}
+
+// A service recorded in the synthesized default unit, which is never stored,
+// still resolves to the environment's default.
+func TestBuildDesiredStateSnapshotFallsBackWhenTheRecordedUnitIsNotStored(t *testing.T) {
+	ctx := context.Background()
+	registry, svcRepo, envRepo, _, artifactRepo, _, _ := newTestRegistry()
+	stateRepo := registry.state.(*mockStateRepo)
+	svc, env, artifact := seedRuntimeLifecycleFixtures(t, registry)
+
+	lifecycle := NewRuntimeLifecycleService(
+		registry, svcRepo, envRepo, artifactRepo, stateRepo,
+		&mockRuntimeResolver{rt: &desiredStateLifecycleMockRuntime{}}, &events.NoopPublisher{}, zap.NewNop(),
+		WithRuntimeLifecycleDeploymentUnits(newEnvironmentMutationUnitRepo()),
+	)
+	want, err := lifecycle.BuildDesiredStateSnapshot(ctx, svc.ID, env.ID, artifact.ID, nil)
+	if err != nil {
+		t.Fatalf("BuildDesiredStateSnapshot before placement: %v", err)
+	}
+
+	st, err := stateRepo.Get(ctx, svc.ID, env.ID)
+	if err != nil {
+		t.Fatalf("read service state: %v", err)
+	}
+	if st == nil {
+		st = &domain.EnvironmentServiceState{ServiceID: svc.ID, EnvironmentID: env.ID}
+	}
+	unstored := uuid.New()
+	st.DeploymentUnitID = &unstored
+	if err := stateRepo.Upsert(ctx, st); err != nil {
+		t.Fatalf("record unstored unit: %v", err)
+	}
+
+	got, err := lifecycle.BuildDesiredStateSnapshot(ctx, svc.ID, env.ID, artifact.ID, nil)
+	if err != nil {
+		t.Fatalf("BuildDesiredStateSnapshot with an unstored recorded unit: %v", err)
+	}
+	if got.DeploymentUnitKey != want.DeploymentUnitKey || got.DeploymentUnitKey != domain.DefaultDeploymentUnitKey {
+		t.Fatalf("deployment unit key = %q, want the default %q", got.DeploymentUnitKey, want.DeploymentUnitKey)
+	}
+}
+
 func TestRuntimeLifecycleRejectsNonAdoptedOrNonDirectRuntimeWorkloads(t *testing.T) {
 	ctx := context.Background()
 	registry, svcRepo, envRepo, _, artifactRepo, _, _ := newTestRegistry()
