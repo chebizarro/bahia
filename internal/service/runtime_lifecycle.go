@@ -628,7 +628,7 @@ func (s *RuntimeLifecycleService) deployDesiredState(
 	notify(DeployStepObserving, "Observing runtime state after deploy")
 
 	waitForHealthy := unit != nil && unit.RuntimeType == domain.RuntimeTypeCompose
-	obs, observeErr := s.observeDeploymentHealth(ctx, rt, serviceID, envID, targetName, waitForHealthy, targetSpec.DesiredHash)
+	obs, observeErr := s.observeDeploymentHealth(ctx, rt, serviceID, envID, deployedRuntimeName(targetName, targetSpec), waitForHealthy, targetSpec.DesiredHash)
 	if obs == nil {
 		s.logDeployAction(ctx, injected, svc, env, serviceID, envID, &artifact.ID, start, "failed", observeErr)
 		return nil, observeErr
@@ -744,6 +744,17 @@ func (s *RuntimeLifecycleService) observeDeploymentHealth(
 			}
 		}
 	}
+}
+
+// deployedRuntimeName is the name the runtime knows a just-deployed service
+// by. A service adopted from a Compose project is applied under the name it
+// has in that project, which is not the container name adoption recorded as
+// its target.
+func deployedRuntimeName(targetName string, spec *domain.DesiredServiceSpec) string {
+	if spec != nil && spec.ComposeExtension != nil && spec.ComposeExtension.ServiceName != "" {
+		return spec.ComposeExtension.ServiceName
+	}
+	return targetName
 }
 
 func deploymentObservationConverged(obs *domain.RuntimeObservation, desiredHash string) bool {

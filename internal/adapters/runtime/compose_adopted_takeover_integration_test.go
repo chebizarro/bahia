@@ -5,6 +5,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"github.com/google/uuid"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -124,5 +125,19 @@ func TestComposeAdoptedServiceIsRecreatedInPlace(t *testing.T) {
 	}
 	if got := siblingID(); got != originalSibling {
 		t.Fatalf("sibling container changed from %s to %q", originalSibling, got)
+	}
+
+	// The recreated container is found under the Compose service name, not
+	// under the container name the adoption recorded as its target.
+	observer := NewComposeRuntime(managed, zap.NewNop())
+	if byTarget, err := observer.Observe(ctx, uuid.New(), uuid.New(), containerName); err == nil && byTarget.ObservedContainerID != "" {
+		t.Fatalf("observing by container name found %s, want nothing", byTarget.ObservedContainerID)
+	}
+	byService, err := observer.Observe(ctx, uuid.New(), uuid.New(), "web")
+	if err != nil {
+		t.Fatalf("observe by service name: %v", err)
+	}
+	if byService.ObservedContainerID == "" || !strings.HasPrefix(inspect(containerName, "{{.Id}}"), byService.ObservedContainerID) || byService.HealthStatus != domain.HealthStatusHealthy {
+		t.Fatalf("observing by service name = %s %s, want the recreated container, healthy", byService.ObservedContainerID, byService.HealthStatus)
 	}
 }
