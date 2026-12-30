@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -526,7 +527,9 @@ func TestDockerDiscoveryNormalizesContainerInspectData(t *testing.T) {
 					},
 					"Cmd":["serve"],
 					"Entrypoint":["/entrypoint.sh"],
-					"WorkingDir":"/app"
+					"WorkingDir":"/app",
+					"User":"0:0",
+					"Healthcheck":{"Test":["CMD","wget","-q","http://web/health"],"Interval":10000000000,"Timeout":5000000000,"StartPeriod":15000000000,"Retries":5}
 				},
 				"State":{"Status":"running","Health":{"Status":"healthy"}},
 				"HostConfig":{"Binds":["/host/data:/data:ro"],"NetworkMode":"demo_default","RestartPolicy":{"Name":"unless-stopped"}},
@@ -577,6 +580,20 @@ func TestDockerDiscoveryNormalizesContainerInspectData(t *testing.T) {
 	}
 	if got.Compose == nil || got.Compose.ProjectName != "demo" || got.Compose.ServiceName != "web" || len(got.Compose.ConfigFiles) != 2 {
 		t.Fatalf("unexpected compose metadata: %#v", got.Compose)
+	}
+	wantCheck := &domain.HealthcheckConfig{Test: []string{"CMD", "wget", "-q", "http://web/health"}, Interval: "10s", Timeout: "5s", StartPeriod: "15s", Retries: 5}
+	if got.User != "0:0" || !reflect.DeepEqual(got.Healthcheck, wantCheck) {
+		t.Fatalf("user %q healthcheck %#v, want 0:0 and %#v", got.User, got.Healthcheck, wantCheck)
+	}
+}
+
+func TestDiscoveredHealthcheckIsNilWhenAbsentOrDisabled(t *testing.T) {
+	var absent, disabled dockerContainerConfig
+	if err := json.Unmarshal([]byte(`{"Healthcheck":{"Test":["NONE"]}}`), &disabled); err != nil {
+		t.Fatal(err)
+	}
+	if discoveredHealthcheck(absent) != nil || discoveredHealthcheck(disabled) != nil {
+		t.Fatal("a container without a health check, or with it disabled, was given one")
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/openagentsinc/bahia/internal/config"
 	"github.com/openagentsinc/bahia/internal/domain"
@@ -52,6 +53,8 @@ type DiscoveredContainer struct {
 	Command         []string
 	Entrypoint      []string
 	WorkingDir      string
+	User            string
+	Healthcheck     *domain.HealthcheckConfig
 	NetworkMode     string
 	Compose         *domain.ComposeMetadata
 	HealthStatus    domain.HealthStatus
@@ -231,6 +234,37 @@ type dockerContainerConfig struct {
 	Cmd        []string          `json:"Cmd"`
 	Entrypoint []string          `json:"Entrypoint"`
 	WorkingDir string            `json:"WorkingDir"`
+	User       string            `json:"User"`
+	// Healthcheck durations are nanoseconds, as Docker reports them.
+	Healthcheck *struct {
+		Test        []string      `json:"Test"`
+		Interval    time.Duration `json:"Interval"`
+		Timeout     time.Duration `json:"Timeout"`
+		StartPeriod time.Duration `json:"StartPeriod"`
+		Retries     int           `json:"Retries"`
+	} `json:"Healthcheck"`
+}
+
+// discoveredHealthcheck returns the container's health check in the form the
+// desired state carries, or nil when it has none or has it disabled.
+func discoveredHealthcheck(config dockerContainerConfig) *domain.HealthcheckConfig {
+	check := config.Healthcheck
+	if check == nil || len(check.Test) == 0 || check.Test[0] == "NONE" {
+		return nil
+	}
+	duration := func(d time.Duration) string {
+		if d <= 0 {
+			return ""
+		}
+		return d.String()
+	}
+	return &domain.HealthcheckConfig{
+		Test:        append([]string(nil), check.Test...),
+		Interval:    duration(check.Interval),
+		Timeout:     duration(check.Timeout),
+		StartPeriod: duration(check.StartPeriod),
+		Retries:     check.Retries,
+	}
 }
 
 type dockerContainerState struct {
@@ -324,6 +358,8 @@ func normalizeDiscoveredContainer(target DockerDiscoveryTarget, inspected *docke
 		Command:         append([]string(nil), inspected.Config.Cmd...),
 		Entrypoint:      append([]string(nil), inspected.Config.Entrypoint...),
 		WorkingDir:      inspected.Config.WorkingDir,
+		User:            inspected.Config.User,
+		Healthcheck:     discoveredHealthcheck(inspected.Config),
 		NetworkMode:     inspected.HostConfig.NetworkMode,
 		Compose:         compose,
 		HealthStatus:    mapDockerInspectHealth(inspected.State),

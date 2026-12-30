@@ -204,6 +204,7 @@ type composeService struct {
 	Command       []string
 	Entrypoint    []string
 	WorkingDir    string
+	User          string
 	Environment   map[string]string
 	EnvFile       []string
 	Ports         []string
@@ -290,6 +291,7 @@ func (r *ComposeRenderer) buildComposeService(svc domain.DesiredServiceSpec) com
 		Command:    svc.Command,
 		Entrypoint: svc.Entrypoint,
 		WorkingDir: svc.WorkDir,
+		User:       svc.User,
 		Ports:      sortedCopy(svc.Ports),
 		Volumes:    sortedCopy(svc.Volumes),
 		Restart:    svc.RestartPolicy,
@@ -548,6 +550,13 @@ func buildServiceNode(svc composeService) *yaml.Node {
 	// working_dir
 	if svc.WorkingDir != "" {
 		addScalarPair(node, "working_dir", svc.WorkingDir)
+	}
+	if svc.User != "" {
+		// Quoted: a numeric "uid:gid" must stay a string for every YAML reader.
+		node.Content = append(node.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "user"},
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: svc.User, Style: yaml.DoubleQuotedStyle},
+		)
 	}
 
 	// environment (sorted keys)

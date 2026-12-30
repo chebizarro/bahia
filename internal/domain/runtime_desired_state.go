@@ -610,6 +610,8 @@ type DesiredServiceSpec struct {
 	Command    []string `json:"command,omitempty"`
 	Entrypoint []string `json:"entrypoint,omitempty"`
 	WorkDir    string   `json:"work_dir,omitempty"`
+	// User is the user the process runs as; empty means the image's default.
+	User string `json:"user,omitempty"`
 
 	// Environment — literal values only; secrets are in SecretRefs.
 	Env map[string]string `json:"env,omitempty"`
@@ -870,6 +872,7 @@ type hashInput struct {
 	Command           []string                `json:"command"`
 	Entrypoint        []string                `json:"entrypoint"`
 	WorkDir           string                  `json:"work_dir"`
+	User              string                  `json:"user,omitempty"`
 	Env               map[string]string       `json:"env"`
 	SecretRefKeys     []string                `json:"secret_ref_keys"`
 	SecretBindings    []desiredSecretBinding  `json:"secret_bindings,omitempty"`
@@ -975,6 +978,7 @@ func (s *DesiredServiceSpec) ComputeDesiredHash() string {
 		Command:           cmd,
 		Entrypoint:        ep,
 		WorkDir:           s.WorkDir,
+		User:              s.User,
 		Env:               env,
 		SecretRefKeys:     secretKeys,
 		SecretBindings:    bindings,

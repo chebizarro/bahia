@@ -175,6 +175,11 @@ type AdoptedRuntimeConfig struct {
 	NetworkMode   string            `json:"network_mode,omitempty"`
 	Labels        map[string]string `json:"labels,omitempty"`
 	Compose       *ComposeMetadata  `json:"compose,omitempty"`
+	// User and Healthcheck are the adopted container's own. Without them a
+	// container Bahia recreates would run as the image's default user and
+	// lose the health check its definition gave it.
+	User        string             `json:"user,omitempty"`
+	Healthcheck *HealthcheckConfig `json:"healthcheck,omitempty"`
 }
 
 // ComposeMetadata preserves Docker Compose origin metadata for adopted workloads.

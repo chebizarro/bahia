@@ -31,7 +31,8 @@ unit, such as a pipeline policy's automatic deploy, goes to the unit the service
 is placed in. The first apply of an adopted Compose service renders only that
 service into its existing Compose project, under the service name it has
 there, so Compose recreates the adopted container in place and leaves the
-project's other containers alone.
+project's other containers alone. The adopted definition includes the user the
+container runs as and its health check, so a recreated container keeps both.
 
 The unit is created in `observe_only` mode, in which a deployment is carried out
 by the direct runtime path. Do not set an adopted service's unit to

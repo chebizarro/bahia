@@ -71,6 +71,7 @@ func (b *DesiredStateBuilder) Build(input BuildInput) (*domain.DesiredServiceSpe
 		extraHosts     []string
 		labels         map[string]string
 		envLiterals    map[string]string
+		user           string
 		healthcheck    *domain.HealthcheckConfig
 		resourceLimits *domain.RuntimeResourceLimits
 		readOnlyRootFS bool
@@ -105,6 +106,8 @@ func (b *DesiredStateBuilder) Build(input BuildInput) (*domain.DesiredServiceSpe
 		command = copySlice(adopted.Command)
 		entrypoint = copySlice(adopted.Entrypoint)
 		workDir = adopted.WorkingDir
+		user = adopted.User
+		healthcheck = adopted.Healthcheck
 		restart = adopted.Restart
 		networkMode = adopted.NetworkMode
 		ports = copySlice(adopted.Ports)
@@ -210,6 +213,7 @@ func (b *DesiredStateBuilder) Build(input BuildInput) (*domain.DesiredServiceSpe
 		Command:           command,
 		Entrypoint:        entrypoint,
 		WorkDir:           workDir,
+		User:              user,
 		Env:               envLiterals,
 		SecretRefs:        secretRefs,
 		Ports:             ports,

@@ -1951,6 +1951,8 @@ func adoptedRuntimeConfig(target AdoptionTarget, discovered runtime.DiscoveredCo
 		Command:       append([]string(nil), discovered.Command...),
 		Entrypoint:    append([]string(nil), discovered.Entrypoint...),
 		WorkingDir:    discovered.WorkingDir,
+		User:          discovered.User,
+		Healthcheck:   discovered.Healthcheck,
 		NetworkMode:   discovered.NetworkMode,
 		Labels:        copyStringMap(classified.SafeLabels),
 		Compose:       discovered.Compose,

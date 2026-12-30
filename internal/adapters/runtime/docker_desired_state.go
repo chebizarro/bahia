@@ -151,6 +151,9 @@ func MapDesiredSpecToContainerConfig(spec *domain.DesiredServiceSpec, secrets ma
 	if spec.WorkDir != "" {
 		containerConfig["WorkingDir"] = spec.WorkDir
 	}
+	if spec.User != "" {
+		containerConfig["User"] = spec.User
+	}
 
 	// Exposed ports.
 	exposedPorts, portBindings, err := buildDockerPortConfig(spec.Ports)
