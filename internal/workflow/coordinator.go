@@ -1193,7 +1193,7 @@ func (c *Coordinator) startDirectRuntimeRecovery(run *domain.DeploymentRun) {
 			}
 			return
 		}
-		if err := c.applyDirectRuntimeRun(c.ctx, &runCopy, intent, unit); err != nil && !errors.Is(err, context.Canceled) {
+		if err := c.applyDirectRuntimeRun(domain.WithRecoveredDeploymentRun(c.ctx), &runCopy, intent, unit); err != nil && !errors.Is(err, context.Canceled) {
 			c.logger.Error("recover direct runtime run failed", zap.String("run_id", runCopy.ID.String()), zap.Error(err))
 		}
 	}()

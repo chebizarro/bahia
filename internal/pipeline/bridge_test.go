@@ -866,6 +866,55 @@ func TestBridge_PSTFGreenGateAllowsPromotion(t *testing.T) {
 	}
 }
 
+// A policy deploys what is built after it was armed. Enabling the daemon's
+// policy once made Bahia deploy the oldest build in its backlog over a newer
+// running daemon.
+func TestBridge_BuildFromBeforeThePolicyWasArmedIsRegisteredButNotDeployed(t *testing.T) {
+	armed := time.Date(2026, 12, 30, 20, 30, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		built   time.Time
+		intents int
+	}{
+		"built before the policy was armed": {armed.Add(-4 * time.Hour), 0},
+		"built after the policy was armed":  {armed.Add(6 * time.Minute), 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newMockHiveRepo()
+			seedRunResult(h, "success", "trusted-pub", "trusted-pub")
+			h.runs["run-1"].EventCreatedAt = tc.built
+			envID := uuid.New()
+			h.policy = &domain.HiveCIPipelinePolicy{
+				ServiceID: uuid.New(), EnvironmentID: envID, UpdatedAt: armed,
+				Metadata: map[string]any{"auto_deploy_staging": true},
+			}
+			a := newMockArtifactRepo()
+			o := newMockOCIRepo()
+			o.manifests[artifactKey("ghcr.io/acme/api", "main")] = &domain.OCIManifest{
+				Digest:    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				MediaType: "application/vnd.oci.image.manifest.v1+json",
+				SizeBytes: 123,
+			}
+			i := newMockIntentRepo()
+			e := newMockEnvRepo()
+			e.byID[envID] = &domain.Environment{ID: envID, Name: "edge"}
+			bridge := newBridgeForTest(h, newMockBuildRepo(), a, i, e, o)
+
+			if err := bridge.ProcessResult(context.Background(), "res-1"); err != nil {
+				t.Fatalf("ProcessResult: %v", err)
+			}
+			if i.created != tc.intents {
+				t.Fatalf("deployment intents created = %d, want %d", i.created, tc.intents)
+			}
+			if h.updated["res-1"] != domain.HiveCIProcessingStateProcessed {
+				t.Fatalf("result state = %q, want processed so it is not tried again", h.updated["res-1"])
+			}
+			if len(a.byDigest) != 1 {
+				t.Fatalf("artifacts registered = %d, want the build kept as an artifact either way", len(a.byDigest))
+			}
+		})
+	}
+}
+
 func TestBridge_FailedPSTFGateBlocksPromotion(t *testing.T) {
 	h := newMockHiveRepo()
 	seedRunResult(h, "success", "trusted-pub", "trusted-pub")

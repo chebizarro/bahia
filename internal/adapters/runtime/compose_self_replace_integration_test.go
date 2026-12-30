@@ -4,6 +4,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openagentsinc/bahia/internal/domain"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -118,6 +120,56 @@ func TestComposeServiceReplacesItsOwnContainerThroughAHelper(t *testing.T) {
 	if logged := logs.FilterMessageSnippet("running up in a helper container").Len(); logged != 3 {
 		t.Fatalf("ups that went through the helper = %d, want all 3", logged)
 	}
+
+	// A helper that is still running is in the middle of a swap. A second up
+	// waits for it; it does not remove it.
+	docker("run", "-d", "--name", helperName, "alpine:3.20", "sh", "-c", "sleep 4; touch /finished; sleep 1")
+	writeFragment("603")
+	if _, _, err := executor.UpService(ctx, managed, fragment, "daemon", ""); err != nil {
+		t.Fatalf("up while another helper was running: %v", err)
+	}
+	if waited := logs.FilterMessageSnippet("already bringing this project up").Len(); waited != 1 {
+		t.Fatalf("waited for the running helper %d times, want 1", waited)
+	}
+	if after := docker("inspect", "--format", "{{join .Config.Cmd \" \"}}", containerName); after != "sleep 603" {
+		t.Fatalf("after the wait the own container runs %q, want the new definition", after)
+	}
+
+	// A daemon that already is the desired container is not replaced again,
+	// and a run found unfinished at start never replaces the daemon at all.
+	writeHashed := func(seconds, hash string) {
+		t.Helper()
+		body := "services:\n  daemon:\n    command: [\"sleep\", \"" + seconds + "\"]\n    labels:\n      bahia.desired_hash: " + hash + "\n"
+		if err := os.WriteFile(fragment, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	helperRuns := func() int { return logs.FilterMessageSnippet("running up in a helper container").Len() }
+	writeHashed("605", "hash-a")
+	if _, _, err := executor.UpService(ctx, managed, fragment, "daemon", ""); err != nil {
+		t.Fatalf("up to hash-a: %v", err)
+	}
+	swapped, runs := docker("inspect", "--format", "{{.Id}}", containerName), helperRuns()
+	recovered := domain.WithRecoveredDeploymentRun(ctx)
+	for _, c := range []context.Context{ctx, recovered} {
+		if _, _, err := executor.UpService(c, managed, fragment, "daemon", ""); err != nil {
+			t.Fatalf("up when already the desired container: %v", err)
+		}
+	}
+	if helperRuns() != runs || docker("inspect", "--format", "{{.Id}}", containerName) != swapped {
+		t.Fatal("a daemon that already was the desired container was sent through the helper again")
+	}
+	writeHashed("606", "hash-b")
+	if _, _, err := executor.UpService(recovered, managed, fragment, "daemon", ""); !errors.Is(err, ErrSelfDeployNotResumed) {
+		t.Fatalf("recovered run that would replace the daemon = %v, want it refused", err)
+	}
+	if _, _, err := executor.Up(recovered, managed, "", false); err != nil && !errors.Is(err, ErrSelfDeployNotResumed) {
+		t.Fatalf("recovered whole-project up = %v", err)
+	}
+	if helperRuns() != runs || docker("inspect", "--format", "{{.Id}}", containerName) != swapped {
+		t.Fatal("a recovered run replaced the daemon")
+	}
+	writeFragment("607")
 
 	// A helper that fails reports why.
 	if err := os.WriteFile(fragment, []byte("services:\n  daemon:\n    image: alpine:3.20\n    container_name: "+containerName+"\n    network_mode: \"container:does-not-exist-"+project+"\"\n"), 0o644); err != nil {

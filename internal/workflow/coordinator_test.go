@@ -533,6 +533,8 @@ type stubDeploymentRuntimeLifecycle struct {
 	// does through service.SecretAccessRecorderFrom.
 	injects   []domain.SecretAccessManifest
 	recordErr error
+	// recovered records, per apply, whether the run was marked as recovered.
+	recovered []bool
 }
 
 func (s *stubDeploymentRuntimeLifecycle) DeployDeploymentUnitWithStatus(
@@ -546,6 +548,7 @@ func (s *stubDeploymentRuntimeLifecycle) DeployDeploymentUnitWithStatus(
 	s.unit = unit
 	s.calls++
 	s.specs = append(s.specs, desiredState)
+	s.recovered = append(s.recovered, domain.IsRecoveredDeploymentRun(ctx))
 	if record := service.SecretAccessRecorderFrom(ctx); record != nil && s.injects != nil {
 		if s.recordErr = record(ctx, s.injects); s.recordErr != nil {
 			return nil, s.recordErr
@@ -1122,6 +1125,11 @@ func TestRecoverNonTerminalRuns_ResumesDirectRuntimeAndPersistsPhases(t *testing
 	}
 	if updated.Status != domain.RunStatusSucceeded || lifecycle.calls != 1 {
 		t.Fatalf("direct recovery = status:%s calls:%d", updated.Status, lifecycle.calls)
+	}
+	// The runtime is told this run was found at start, not just requested: it
+	// uses that to refuse replacing the daemon that found it.
+	if !lifecycle.recovered[0] {
+		t.Fatal("a recovered run was applied without being marked as recovered")
 	}
 	if phases := metadataPhases(updated.ApplyMetadata["phases"]); len(phases) < 2 {
 		t.Fatalf("recovered run phases were not persisted: %#v", updated.ApplyMetadata)
@@ -2505,3 +2513,64 @@ var (
 	_ repository.RuntimeObservationRepository      = (*stubObsRepo)(nil)
 	_ repository.EnvironmentServiceStateRepository = (*stubStateRepo)(nil)
 )
+
+// A run the runtime refuses to resume ends as failed, so it is not found
+// again at the next start. Before this, a run that replaced the daemon was
+// re-applied at every start and undid every restore.
+func TestRecoveredRunTheRuntimeRefusesToResumeEndsAsFailed(t *testing.T) {
+	ctx := context.Background()
+	svcRepo, envRepo, artRepo, intentRepo, runRepo, stateRepo := newTestCoordinatorDeps()
+	registry := newTestRegistry(svcRepo, envRepo, artRepo, intentRepo, runRepo, stateRepo)
+	svc, env, art := createCoordinatorTestServiceEnvArtifact(t, svcRepo, envRepo, artRepo)
+	unit := &domain.DeploymentUnit{
+		ID: uuid.New(), EnvironmentID: env.ID, Key: "daemon",
+		RuntimeType: domain.RuntimeTypeCompose, EndpointRef: "local", ComposeDir: "/srv/daemon",
+		ReconcileMode: domain.ReconcileModeObserveOnly, OwnershipMode: domain.OwnershipModeBahiaManaged,
+	}
+	unitRepo := &stubDeploymentUnitRepo{units: map[uuid.UUID]*domain.DeploymentUnit{unit.ID: unit}}
+	desired := &domain.DesiredServiceSpec{
+		SchemaVersion: domain.DesiredStateSchemaVersion,
+		ServiceID:     svc.ID, EnvironmentID: env.ID, ArtifactID: art.ID,
+		DeploymentUnitID: &unit.ID, DeploymentUnitKey: unit.Key, UnitRuntimeType: unit.RuntimeType,
+		DesiredHash: "sha256:reviewed",
+	}
+	intent := &domain.DeploymentIntent{
+		ServiceID: svc.ID, EnvironmentID: env.ID, DeploymentUnitID: &unit.ID, ArtifactID: art.ID,
+		RequestedBy: "test", SourceKind: domain.SourceKindManual,
+		ApprovalStatus: domain.ApprovalStatusNotRequired, Status: domain.IntentStatusApproved,
+		DesiredState: desired, DesiredHash: desired.DesiredHash,
+	}
+	if err := registry.CreateDeploymentIntent(ctx, intent); err != nil {
+		t.Fatal(err)
+	}
+	intentRepo.intents[intent.ID].Status = domain.IntentStatusApproved
+	now := time.Now().UTC()
+	run := &domain.DeploymentRun{
+		DeploymentIntentID: intent.ID, DeploymentUnitID: &unit.ID,
+		LoomJobID: "runtime:direct", Status: domain.RunStatusRunning, StartedAt: &now,
+		ApplyMetadata: map[string]any{"phases": []map[string]any{}, "phase_sequence": 0},
+	}
+	if err := registry.CreateDeploymentRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	lifecycle := &stubDeploymentRuntimeLifecycle{err: fmt.Errorf("applying desired state: %w", runtimeadapter.ErrSelfDeployNotResumed)}
+	coord := NewCoordinator(registry, nil, &events.NoopPublisher{}, zap.NewNop(), WithDeploymentUnitRouting(unitRepo, lifecycle))
+	if err := coord.RecoverNonTerminalRuns(ctx); err != nil {
+		t.Fatal(err)
+	}
+	coord.wg.Wait()
+	updated, err := registry.GetDeploymentRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status != domain.RunStatusFailed {
+		t.Fatalf("refused recovered run status = %s, want failed", updated.Status)
+	}
+	remaining, err := registry.ListNonTerminalDeploymentRuns(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("%d runs would be recovered again at the next start", len(remaining))
+	}
+}

@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -168,6 +169,13 @@ func (a *ComposeDesiredStateApplier) tryFragmentApply(
 
 	// --- Step 6: Apply the service fragment. ---
 	if _, _, err := a.executor.UpService(ctx, composeDir, layout.FragmentFile, composeName, req.PullPolicy); err != nil {
+		if ctx.Err() != nil || errors.Is(err, ErrSelfDeployNotResumed) {
+			// The apply was cancelled, for instance because this daemon is
+			// the service being replaced, or it was refused outright. Neither
+			// is a reason to try the same up another way; the fragment stays
+			// as the record of it.
+			return nil, fmt.Errorf("compose fragment apply: up service: %w", err)
+		}
 		a.logger.Warn("compose fragment apply: up service failed, falling back to full-project",
 			zap.String("service", serviceKey),
 			zap.Error(err))

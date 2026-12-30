@@ -179,8 +179,19 @@ images, then starts a helper container (`bahia-self-replace-<project>`) from
 its own image with its own volumes, which runs `bahia-server compose-up` and
 exits. This holds for a single-service up and for a whole-project up. If the
 daemon is replaced, the new daemon finds the unfinished deployment run at
-start, applies it again with nothing left to change, and records the outcome.
+start, sees that it is itself the desired container, and records the outcome.
 A failed helper is kept, and its last log lines are in the deployment error.
+
+A daemon never replaces itself from a run it finds unfinished at start. If it
+is not the desired container, the swap failed or an operator restored this
+daemon on purpose; the run is marked failed and the daemon stays up. To
+recover from a bad self-deploy, start the previous daemon image by hand: it
+will hold. A second up for a project never removes a helper that is still
+running; it waits for it.
+
+A pipeline policy deploys builds made after it was last created or changed.
+Builds from before, which it finds in the backlog when it is enabled, are
+registered as artifacts and not deployed.
 
 ## Built-in OCI registry
 

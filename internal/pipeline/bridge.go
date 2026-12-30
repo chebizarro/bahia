@@ -557,12 +557,24 @@ func stripRegistryHost(imageRepo string) string {
 	}
 	return imageRepo
 }
-func (b *Bridge) autoCreateStagingIntent(ctx context.Context, policy *domain.HiveCIPipelinePolicy, _ *domain.HiveCIWorkflowRun, result *domain.HiveCIWorkflowResult, artifact *domain.Artifact) error {
+func (b *Bridge) autoCreateStagingIntent(ctx context.Context, policy *domain.HiveCIPipelinePolicy, run *domain.HiveCIWorkflowRun, result *domain.HiveCIWorkflowResult, artifact *domain.Artifact) error {
 	if policy == nil || policy.Metadata == nil || b.intentRepo == nil || b.envRepo == nil || b.registry == nil || artifact == nil {
 		return nil
 	}
 	autoDeploy, _ := policy.Metadata["auto_deploy_staging"].(bool)
 	if !autoDeploy {
+		return nil
+	}
+	if run != nil && !run.EventCreatedAt.IsZero() && run.EventCreatedAt.Before(policy.UpdatedAt) {
+		// A policy deploys what is built after it was armed. The backlog of
+		// builds from before, which it finds when it is created or enabled
+		// again, is registered but not deployed: deploying it would put an
+		// older build over whatever runs now, oldest first.
+		b.logger.Info("not deploying a build made before its pipeline policy was armed",
+			zap.String("result_event_id", result.ResultEventID),
+			zap.String("commit", run.CommitSHA),
+			zap.Time("run_created_at", run.EventCreatedAt),
+			zap.Time("policy_updated_at", policy.UpdatedAt))
 		return nil
 	}
 	if requiresPSTFGreen(policy.Metadata) && !pstfGateGreen(result) {

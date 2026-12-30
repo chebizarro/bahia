@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -449,6 +450,35 @@ func TestFragmentApply_UpServiceFailureFallsToFullProject(t *testing.T) {
 
 	// Must have fallen back to full-project.
 	assertHasFullProjectUpCall(t, runner.calls)
+}
+
+// A cancelled apply is not retried another way. When the daemon is the service
+// being replaced, its own wait is cancelled as it is stopped; falling back to a
+// whole-project up at that moment started a second up against the first.
+func TestFragmentApply_CancelledUpServiceDoesNotFallBack(t *testing.T) {
+	dir := setupBahiaOwnedDir(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runner := &composeDirRunner{
+		handler: func(name string, args []string, dir string) (string, string, error) {
+			if strings.Contains(strings.Join(args, " "), "--no-deps") {
+				cancel()
+				return "", "", context.Canceled
+			}
+			return "", "", nil
+		},
+	}
+	applier := newTestApplierWithFragmentHooks(t, dir, runner,
+		alwaysEligibleFn(),
+		testFragmentRendererFn("web-frontend", "nginx:1.26"),
+	)
+	plan := testEnvironmentPlan()
+
+	_, err := applier.ApplyDesiredState(ctx, DesiredStateApplyRequest{EnvironmentPlan: plan, TargetService: &plan.Services[0]})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled apply returned %v, want the cancellation", err)
+	}
+	assertNoFullProjectUpCall(t, runner.calls)
 }
 
 // ---------------------------------------------------------------------------

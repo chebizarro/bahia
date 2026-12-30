@@ -3,6 +3,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -13,7 +14,9 @@ import (
 	"github.com/docker/compose/v5/pkg/api"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
+	dockerclient "github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
+	"github.com/openagentsinc/bahia/internal/domain"
 	"go.uber.org/zap"
 )
 
@@ -23,8 +26,8 @@ import (
 // daemon's own service therefore runs in a short-lived helper container that
 // shares this container's volumes and outlives it. That holds for a
 // single-service up and for a whole-project up alike. If the daemon is replaced,
-// the next daemon finds the unfinished deployment run at start, applies it
-// again (nothing is left to change) and records the outcome.
+// the next daemon finds the unfinished deployment run at start, sees that it
+// is itself the desired container, and records the outcome without another up.
 
 // ComposeUpCommand is the first argument that makes the server binary run
 // one Compose up and exit, instead of starting the daemon.
@@ -35,7 +38,17 @@ const (
 	composeProjectKey  = "com.docker.compose.project"
 	composeServiceKey  = "com.docker.compose.service"
 	selfReplaceLogTail = "40"
+	desiredHashLabel   = "bahia.desired_hash"
 )
+
+// ErrSelfDeployNotResumed ends a deployment run that was found unfinished at
+// start and would replace the daemon that found it. A daemon never replaces
+// itself from a recovered run. If the swap had worked, this daemon would
+// already be the desired container. It is not, so either the swap failed or
+// an operator put this daemon here on purpose, and replacing it again at every
+// start would undo that with no way to stop it. The run fails; the next build
+// deploys normally.
+var ErrSelfDeployNotResumed = errors.New("the interrupted deployment would replace the running daemon and is not resumed at start; deploy again")
 
 var mountinfoContainerID = regexp.MustCompile(`/containers/([0-9a-f]{64})/`)
 
@@ -98,6 +111,16 @@ func (e *SDKComposeExecutor) upThroughHelper(ctx context.Context, svc api.Compos
 	if err != nil || own == nil {
 		return err != nil, err
 	}
+	desired := project.Services[own.Config.Labels[composeServiceKey]].Labels[desiredHashLabel]
+	if desired != "" && own.Config.Labels[desiredHashLabel] == desired {
+		// This daemon is already the container the up asks for: it is the
+		// result of the swap, and there is nothing to replace.
+		e.logger.Info("compose apply: this daemon already runs the desired definition", zap.String("project", project.Name))
+		return true, nil
+	}
+	if domain.IsRecoveredDeploymentRun(ctx) {
+		return true, ErrSelfDeployNotResumed
+	}
 	if pullPolicy == "" {
 		applyComposePullPolicy(project, "missing")
 	}
@@ -110,9 +133,8 @@ func (e *SDKComposeExecutor) upThroughHelper(ctx context.Context, svc api.Compos
 		return true, fmt.Errorf("compose self replace: docker client: %w", err)
 	}
 	name := "bahia-self-replace-" + project.Name
-	// A helper left by a daemon that was replaced mid-wait has done its work.
-	if err := docker.ContainerRemove(ctx, name, container.RemoveOptions{Force: true}); err != nil && !strings.Contains(err.Error(), "No such container") {
-		return true, fmt.Errorf("compose self replace: remove previous helper: %w", err)
+	if err := e.clearPreviousHelper(ctx, name); err != nil {
+		return true, err
 	}
 	// The helper finds every image present, so it never needs credentials.
 	args := append([]string{ComposeUpCommand, "-pull-policy", "missing"}, upArgs...)
@@ -151,6 +173,38 @@ func (e *SDKComposeExecutor) upThroughHelper(ctx context.Context, svc api.Compos
 		e.logger.Warn("compose self replace: helper not removed", zap.String("helper", name), zap.Error(err))
 	}
 	return true, nil
+}
+
+// clearPreviousHelper makes the helper's name free. A helper that has exited
+// was left by a daemon that was replaced mid-wait, and is removed. A helper
+// that is still RUNNING is in the middle of a swap: removing it would leave
+// the old container stopped with nothing to start the new one, so this waits
+// for it to finish instead.
+func (e *SDKComposeExecutor) clearPreviousHelper(ctx context.Context, name string) error {
+	docker, err := e.runtime.getDockerClient()
+	if err != nil {
+		return fmt.Errorf("compose self replace: docker client: %w", err)
+	}
+	previous, err := docker.ContainerInspect(ctx, name)
+	if dockerclient.IsErrNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("compose self replace: inspect previous helper: %w", err)
+	}
+	if previous.State != nil && previous.State.Running {
+		e.logger.Info("compose apply: a helper is already bringing this project up, waiting for it", zap.String("helper", name))
+		statusCh, errCh := docker.ContainerWait(ctx, previous.ID, container.WaitConditionNotRunning)
+		select {
+		case err := <-errCh:
+			return fmt.Errorf("compose self replace: wait for the helper already running: %w", err)
+		case <-statusCh:
+		}
+	}
+	if err := docker.ContainerRemove(ctx, previous.ID, container.RemoveOptions{}); err != nil && !dockerclient.IsErrNotFound(err) {
+		return fmt.Errorf("compose self replace: remove previous helper: %w", err)
+	}
+	return nil
 }
 
 func (e *SDKComposeExecutor) helperLogTail(ctx context.Context, id string) string {

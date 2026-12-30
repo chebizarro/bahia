@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -146,7 +147,9 @@ func (a *ComposeDesiredStateApplier) ApplyDesiredState(ctx context.Context, req 
 	// Step 2a: Try the fragment apply optimisation (service-scoped overlay).
 	// Returns (result, nil) on success, (nil, nil) to fall through, or (nil, err)
 	// on hard failure. Any failure falls through to the full-project path.
-	if fragmentResult, fragmentErr := a.tryFragmentApply(ctx, req, unitPlan); fragmentErr != nil {
+	if fragmentResult, fragmentErr := a.tryFragmentApply(ctx, req, unitPlan); fragmentErr != nil && (ctx.Err() != nil || errors.Is(fragmentErr, ErrSelfDeployNotResumed)) {
+		return nil, fmt.Errorf("compose desired-state apply: %w", fragmentErr)
+	} else if fragmentErr != nil {
 		a.logger.Warn("compose desired-state apply: fragment path error, falling through to full-project",
 			zap.Error(fragmentErr))
 	} else if fragmentResult != nil {
