@@ -42,7 +42,9 @@ A Compose unit's `compose_dir` is a directory on the daemon's own filesystem
 where Bahia writes the files it renders. When the daemon runs in a container,
 point it at a persistent directory inside that container (for example under
 `/var/lib/bahia/managed/`), never at the directory that holds a Compose file
-you maintain by hand.
+you maintain by hand. Give each adopted unit a directory of its own, even when
+several units belong to the same Compose project: the project is named in the
+files Bahia renders, not by the directory.
 
 Keep `--service-id`, `--environment-id`, and `--idempotency-key` fixed for every
 retry, including after a timeout or interrupted publish. An interrupted import
