@@ -36,7 +36,7 @@ func TestComposeRendersAnAdoptedServiceUnderItsOwnComposeName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(fragment.FragmentYAML), "\n  web:\n") || fragment.ServiceKey != "bahia-web" {
+	if !strings.Contains(string(fragment.FragmentYAML), "\n  web: !override\n") || fragment.ServiceKey != "bahia-web" {
 		t.Fatalf("fragment key %q, yaml:\n%s", fragment.ServiceKey, fragment.FragmentYAML)
 	}
 

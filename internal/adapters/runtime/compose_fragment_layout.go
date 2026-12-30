@@ -103,8 +103,13 @@ func (r *ComposeFragmentRenderer) RenderServiceFragment(
 	// Fragment: project name + single service only.
 	// Networks and Volumes are left nil so marshalDeterministicYAML omits them,
 	// keeping project-wide declarations in the full docker-compose.yml only.
+	// The fragment is the service's whole definition, so it replaces the one
+	// in the project file. Compose would otherwise merge the two, and whatever
+	// the desired state no longer names (a label, a variable, a port, a
+	// volume) would stay on the container.
 	doc := composeDocument{
-		Name: projectName,
+		ReplaceServices: true,
+		Name:            projectName,
 		Services: map[string]composeService{
 			composeServiceName(svc): cs,
 		},

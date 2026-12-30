@@ -194,8 +194,12 @@ func (r *ComposeRenderer) projectName(plan *domain.DesiredEnvironmentPlan) strin
 type composeDocument struct {
 	Name     string
 	Services map[string]composeService
-	Networks map[string]composeNetwork
-	Volumes  map[string]composeVolume
+	// ReplaceServices marks every service with Compose's !override tag: loaded
+	// over another file, each replaces the service of the same name instead
+	// of being merged into it.
+	ReplaceServices bool
+	Networks        map[string]composeNetwork
+	Volumes         map[string]composeVolume
 }
 
 type composeService struct {
@@ -472,6 +476,9 @@ func marshalDeterministicYAML(doc composeDocument) ([]byte, error) {
 	for _, key := range serviceKeys {
 		svc := doc.Services[key]
 		svcNode := buildServiceNode(svc)
+		if doc.ReplaceServices {
+			svcNode.Tag = "!override"
+		}
 		addNodePair(servicesNode, key, svcNode)
 	}
 	addNodePair(root, "services", servicesNode)
