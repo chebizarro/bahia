@@ -240,7 +240,7 @@ func TestComposeDesiredStateApplier_ResolvesSecretsOnlyIntoProtectedEnvFile(t *t
 	if err != nil {
 		t.Fatalf("read protected env file: %v", err)
 	}
-	if !strings.Contains(string(envData), "PG_DSN="+secret) {
+	if !strings.Contains(string(envData), "PG_DSN="+dotenvValue(secret)) {
 		t.Fatal("protected env file does not contain resolved secret")
 	}
 	if strings.Contains(string(envData), "REDACTED(PG_DSN)") {

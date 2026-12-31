@@ -388,6 +388,48 @@ func (r *ComposeRenderer) buildComposeService(svc domain.DesiredServiceSpec) com
 // Env material generation
 // ---------------------------------------------------------------------------
 
+// dotenvValue writes a value so that Compose reads it back from an env file
+// byte for byte. Unquoted, Compose interpolates "$", cuts at " #", trims
+// spaces and takes a leading quote as the start of a quoted value. Single
+// quotes switch all of that off; a value that itself holds a single quote is
+// double-quoted with its backslashes, double quotes and dollars escaped.
+// Values with a line break cannot be written and are refused by the caller.
+func dotenvValue(value string) string {
+	plain := true
+	for _, r := range value {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_./:@%+,=-", r)) {
+			plain = false
+			break
+		}
+	}
+	switch {
+	case plain:
+		return value
+	case !strings.Contains(value, "'"):
+		return "'" + value + "'"
+	default:
+		return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`).Replace(value) + `"`
+	}
+}
+
+// escapeComposeInterpolation doubles every "$" in the values under node, so
+// that Compose, which interpolates variables in every value of a project
+// file, hands the text on as written.
+func escapeComposeInterpolation(node *yaml.Node) {
+	switch node.Kind {
+	case yaml.ScalarNode:
+		node.Value = strings.ReplaceAll(node.Value, "$", "$$")
+	case yaml.MappingNode:
+		for i := 1; i < len(node.Content); i += 2 {
+			escapeComposeInterpolation(node.Content[i])
+		}
+	default:
+		for _, child := range node.Content {
+			escapeComposeInterpolation(child)
+		}
+	}
+}
+
 // buildEnvMaterial generates .env file content for each service, keyed by
 // stable service key. This includes resolved secret refs (for file writing)
 // and literal env vars. The caller is responsible for writing these to
@@ -405,7 +447,7 @@ func (r *ComposeRenderer) buildEnvMaterial(plan *domain.DesiredEnvironmentPlan) 
 		// Literal env vars — sorted for determinism.
 		envKeys := sortedKeys(svc.Env)
 		for _, k := range envKeys {
-			lines = append(lines, fmt.Sprintf("%s=%s", k, svc.Env[k]))
+			lines = append(lines, k+"="+dotenvValue(svc.Env[k]))
 		}
 
 		// Secret refs — write redacted placeholders only.
@@ -476,6 +518,7 @@ func marshalDeterministicYAML(doc composeDocument) ([]byte, error) {
 	for _, key := range serviceKeys {
 		svc := doc.Services[key]
 		svcNode := buildServiceNode(svc)
+		escapeComposeInterpolation(svcNode)
 		if doc.ReplaceServices {
 			svcNode.Tag = "!override"
 		}

@@ -275,7 +275,7 @@ func resolveComposeEnvMaterial(result *RenderResult, unitPlan *domain.DesiredDep
 			resolved := false
 			for i := range lines {
 				if lines[i] == placeholder {
-					lines[i] = ref.EnvVar + "=" + value
+					lines[i] = ref.EnvVar + "=" + dotenvValue(value)
 					resolved = true
 					break
 				}
