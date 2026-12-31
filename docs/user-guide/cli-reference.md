@@ -130,6 +130,8 @@ bahia services stop    --org "$ORG" --service <service-id> --environment <env-id
 
 `--set-restart POLICY` (`no`, `always`, `unless-stopped`, `on-failure`) and `--set-healthcheck-cmd COMMAND` replace the restart policy and the health check of an **adopted** service, for a container that was adopted without them. The command runs in the container's shell; `--healthcheck-interval`, `--healthcheck-timeout`, `--healthcheck-start-period` and `--healthcheck-retries` set its timings and otherwise Docker's defaults apply. Like `--set-env`, both reach the container with the service's next deployment.
 
+`--set-stop-grace DURATION` (whole seconds, such as `45s`) replaces the time an adopted service's container is given to stop before it is killed. Adoption records the running container's own stop timeout; use the flag for a service adopted before Bahia kept it, or to change it. Without a recorded time a recreated container gets Docker's ten seconds.
+
 ```bash
 bahia services update --org "$ORG" --service <service-id> --set-restart unless-stopped \
   --set-healthcheck-cmd 'curl -f http://127.0.0.1:3337/health' --healthcheck-interval 30s --healthcheck-retries 3

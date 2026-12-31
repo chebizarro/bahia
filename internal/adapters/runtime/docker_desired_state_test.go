@@ -900,3 +900,43 @@ func splitEnvEntry(entry string) [2]string {
 	}
 	return [2]string{entry[:idx], entry[idx+1:]}
 }
+
+// A spec's stop grace period becomes the container's stop timeout in whole
+// seconds; a spec without one leaves Docker's default.
+func TestMapDesiredSpecToContainerConfig_StopGracePeriod(t *testing.T) {
+	spec := &domain.DesiredServiceSpec{StableServiceKey: "relay", ImageRef: "registry.example/relay@sha256:abc", StopGracePeriod: "45s"}
+	cfg, err := MapDesiredSpecToContainerConfig(spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.ContainerConfig["StopTimeout"]; got != 45 {
+		t.Fatalf("StopTimeout = %v, want 45", got)
+	}
+	spec.StopGracePeriod = ""
+	cfg, err = MapDesiredSpecToContainerConfig(spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := cfg.ContainerConfig["StopTimeout"]; ok {
+		t.Fatalf("StopTimeout = %v, want none", got)
+	}
+}
+
+// Docker reports a container's stop timeout in seconds, and nothing when the
+// container takes the default.
+func TestDiscoveredStopGracePeriod(t *testing.T) {
+	var config dockerContainerConfig
+	if err := json.Unmarshal([]byte(`{"StopTimeout":45}`), &config); err != nil {
+		t.Fatal(err)
+	}
+	if got := discoveredStopGracePeriod(config); got != "45s" {
+		t.Fatalf("stop grace period = %q, want 45s", got)
+	}
+	got := normalizeDiscoveredContainer(DockerDiscoveryTarget{EnvironmentName: "prod"}, &dockerContainerInspect{Config: config}, nil)
+	if got.StopGracePeriod != "45s" {
+		t.Fatalf("discovered container stop grace period = %q, want 45s", got.StopGracePeriod)
+	}
+	if got := discoveredStopGracePeriod(dockerContainerConfig{}); got != "" {
+		t.Fatalf("stop grace period without a timeout = %q, want none", got)
+	}
+}

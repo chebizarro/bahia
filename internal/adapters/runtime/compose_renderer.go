@@ -209,6 +209,7 @@ type composeService struct {
 	Entrypoint    []string
 	WorkingDir    string
 	User          string
+	StopGrace     string
 	Environment   map[string]string
 	EnvFile       []string
 	Ports         []string
@@ -323,6 +324,7 @@ func (r *ComposeRenderer) buildComposeService(svc domain.DesiredServiceSpec) com
 		Entrypoint: svc.Entrypoint,
 		WorkingDir: svc.WorkDir,
 		User:       svc.User,
+		StopGrace:  svc.StopGracePeriod,
 		Ports:      sortedCopy(svc.Ports),
 		Volumes:    sortedCopy(svc.Volumes),
 		Restart:    svc.RestartPolicy,
@@ -634,6 +636,9 @@ func buildServiceNode(svc composeService) *yaml.Node {
 			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "user"},
 			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: svc.User, Style: yaml.DoubleQuotedStyle},
 		)
+	}
+	if svc.StopGrace != "" {
+		addScalarPair(node, "stop_grace_period", svc.StopGrace)
 	}
 
 	// environment (sorted keys)

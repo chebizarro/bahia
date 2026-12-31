@@ -290,6 +290,7 @@ func servicesCommands() *cobra.Command {
 				DefaultBranch: defaultBranch, RuntimeType: runtimeType, ManagedRuntimeConfig: managed, IdempotencyKey: idempotencyKey,
 				AdoptedPublicEnvironment: adoptedEnvironment, AdoptedPublicEnvironmentRemove: unsetEnv,
 				AdoptedRestart: optionalChangedStringFlag(cmd, "set-restart"), AdoptedHealthcheck: adoptedHealthcheck,
+				AdoptedStopGracePeriod: optionalChangedStringFlag(cmd, "set-stop-grace"),
 			})
 			if err != nil {
 				return err
@@ -313,6 +314,7 @@ func servicesCommands() *cobra.Command {
 	updateCmd.Flags().String("managed-runtime-config-file", "", "Read managed_runtime_config JSON object from this file")
 	updateCmd.Flags().StringArray("set-env", nil, "Adopted service: set a plain environment value, KEY=VALUE (repeatable); applies with the next deployment")
 	updateCmd.Flags().StringArray("unset-env", nil, "Adopted service: remove a plain environment value by KEY (repeatable)")
+	updateCmd.Flags().String("set-stop-grace", "", "Adopted service: time the container is given to stop before it is killed, such as 45s; applies with the next deployment")
 	updateCmd.Flags().String("set-restart", "", "Adopted service: restart policy: no, always, unless-stopped or on-failure; applies with the next deployment")
 	updateCmd.Flags().String("set-healthcheck-cmd", "", "Adopted service: health check command, run in the container's shell; applies with the next deployment")
 	updateCmd.Flags().String("healthcheck-interval", "", "With --set-healthcheck-cmd: time between checks, for example 30s")

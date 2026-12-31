@@ -612,6 +612,9 @@ type DesiredServiceSpec struct {
 	WorkDir    string   `json:"work_dir,omitempty"`
 	// User is the user the process runs as; empty means the image's default.
 	User string `json:"user,omitempty"`
+	// StopGracePeriod is the time the process is given to stop before it is
+	// killed, as a duration such as "45s"; empty means the runtime's default.
+	StopGracePeriod string `json:"stop_grace_period,omitempty"`
 
 	// Environment — literal values only; secrets are in SecretRefs.
 	Env map[string]string `json:"env,omitempty"`
@@ -873,6 +876,7 @@ type hashInput struct {
 	Entrypoint        []string                `json:"entrypoint"`
 	WorkDir           string                  `json:"work_dir"`
 	User              string                  `json:"user,omitempty"`
+	StopGracePeriod   string                  `json:"stop_grace_period,omitempty"`
 	Env               map[string]string       `json:"env"`
 	SecretRefKeys     []string                `json:"secret_ref_keys"`
 	SecretBindings    []desiredSecretBinding  `json:"secret_bindings,omitempty"`
@@ -979,6 +983,7 @@ func (s *DesiredServiceSpec) ComputeDesiredHash() string {
 		Entrypoint:        ep,
 		WorkDir:           s.WorkDir,
 		User:              s.User,
+		StopGracePeriod:   s.StopGracePeriod,
 		Env:               env,
 		SecretRefKeys:     secretKeys,
 		SecretBindings:    bindings,

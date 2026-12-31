@@ -92,6 +92,25 @@ func TestChangeAdoptedSupervisionRefusals(t *testing.T) {
 	require.NoError(t, changeAdoptedSupervision(managed, nil, nil))
 }
 
+func TestChangeAdoptedStopGrace(t *testing.T) {
+	svc := adoptedServiceWith(map[string]string{"PORT": "3337"})
+	svc.RuntimeConfig.Adopted.Restart = "unless-stopped"
+	grace := "45s"
+	require.NoError(t, changeAdoptedStopGrace(svc, &grace))
+	require.Equal(t, "45s", svc.RuntimeConfig.Adopted.StopGracePeriod)
+	require.Equal(t, "unless-stopped", svc.RuntimeConfig.Adopted.Restart)
+	require.Equal(t, map[string]string{"PORT": "3337"}, svc.RuntimeConfig.Adopted.Environment)
+	require.NoError(t, changeAdoptedStopGrace(svc, nil))
+	require.Equal(t, "45s", svc.RuntimeConfig.Adopted.StopGracePeriod)
+
+	for value, refusal := range map[string]string{"soon": "want a duration such as 45s", "500ms": "want whole seconds", "0s": "want whole seconds", "1500ms": "want whole seconds"} {
+		value := value
+		require.ErrorContains(t, changeAdoptedStopGrace(adoptedServiceWith(nil), &value), refusal, value)
+	}
+	managed := &domain.Service{RuntimeConfig: &domain.ServiceRuntimeConfig{Managed: &domain.ManagedRuntimeConfig{}}}
+	require.ErrorContains(t, changeAdoptedStopGrace(managed, &grace), "is not an adopted service")
+}
+
 func TestShellHealthcheck(t *testing.T) {
 	none, err := shellHealthcheck("", "", "", "", 0)
 	require.NoError(t, err)

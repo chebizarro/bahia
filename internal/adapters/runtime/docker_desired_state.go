@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/openagentsinc/bahia/internal/domain"
 )
@@ -153,6 +154,9 @@ func MapDesiredSpecToContainerConfig(spec *domain.DesiredServiceSpec, secrets ma
 	}
 	if spec.User != "" {
 		containerConfig["User"] = spec.User
+	}
+	if grace, err := time.ParseDuration(spec.StopGracePeriod); err == nil && grace >= time.Second {
+		containerConfig["StopTimeout"] = int(grace / time.Second)
 	}
 
 	// Exposed ports.

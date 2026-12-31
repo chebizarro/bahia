@@ -180,6 +180,11 @@ type AdoptedRuntimeConfig struct {
 	// lose the health check its definition gave it.
 	User        string             `json:"user,omitempty"`
 	Healthcheck *HealthcheckConfig `json:"healthcheck,omitempty"`
+	// StopGracePeriod is how long the adopted container is given to stop
+	// before it is killed, as a duration such as "45s". Without it a
+	// container Bahia recreates gets Docker's ten seconds, and a process that
+	// needs longer to close its store is killed in the middle of it.
+	StopGracePeriod string `json:"stop_grace_period,omitempty"`
 }
 
 // imageLabelPrefix is the namespace of labels that describe an image (OCI

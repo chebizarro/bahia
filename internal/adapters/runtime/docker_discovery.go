@@ -56,6 +56,7 @@ type DiscoveredContainer struct {
 	WorkingDir      string
 	User            string
 	Healthcheck     *domain.HealthcheckConfig
+	StopGracePeriod string
 	NetworkMode     string
 	Compose         *domain.ComposeMetadata
 	HealthStatus    domain.HealthStatus
@@ -236,6 +237,8 @@ type dockerContainerConfig struct {
 	Entrypoint []string          `json:"Entrypoint"`
 	WorkingDir string            `json:"WorkingDir"`
 	User       string            `json:"User"`
+	// StopTimeout is in seconds; nil when the container takes Docker's default.
+	StopTimeout *int `json:"StopTimeout"`
 	// Healthcheck durations are nanoseconds, as Docker reports them.
 	Healthcheck *struct {
 		Test        []string      `json:"Test"`
@@ -266,6 +269,15 @@ func discoveredHealthcheck(config dockerContainerConfig) *domain.HealthcheckConf
 		StartPeriod: duration(check.StartPeriod),
 		Retries:     check.Retries,
 	}
+}
+
+// discoveredStopGracePeriod returns the container's own stop timeout as a
+// duration, or "" when it takes Docker's default.
+func discoveredStopGracePeriod(config dockerContainerConfig) string {
+	if config.StopTimeout == nil || *config.StopTimeout <= 0 {
+		return ""
+	}
+	return (time.Duration(*config.StopTimeout) * time.Second).String()
 }
 
 type dockerContainerState struct {
@@ -361,6 +373,7 @@ func normalizeDiscoveredContainer(target DockerDiscoveryTarget, inspected *docke
 		WorkingDir:      inspected.Config.WorkingDir,
 		User:            inspected.Config.User,
 		Healthcheck:     discoveredHealthcheck(inspected.Config),
+		StopGracePeriod: discoveredStopGracePeriod(inspected.Config),
 		NetworkMode:     inspected.HostConfig.NetworkMode,
 		Compose:         compose,
 		HealthStatus:    mapDockerInspectHealth(inspected.State),

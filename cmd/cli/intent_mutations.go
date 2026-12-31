@@ -366,6 +366,29 @@ func changeAdoptedSupervision(svc *domain.Service, restart *string, healthcheck 
 	return nil
 }
 
+// changeAdoptedStopGrace replaces the time an adopted service's container is
+// given to stop before it is killed. A service adopted before Bahia kept that
+// time has none recorded, and its next container would be killed after
+// Docker's ten seconds. The change reaches the container with the service's
+// next deployment.
+func changeAdoptedStopGrace(svc *domain.Service, stopGrace *string) error {
+	if stopGrace == nil {
+		return nil
+	}
+	if svc.RuntimeConfig == nil || svc.RuntimeConfig.Adopted == nil {
+		return fmt.Errorf("service %s is not an adopted service: --set-stop-grace changes what was adopted", svc.ID)
+	}
+	grace, err := time.ParseDuration(*stopGrace)
+	if err != nil {
+		return fmt.Errorf("--set-stop-grace %q: want a duration such as 45s: %w", *stopGrace, err)
+	}
+	if grace < time.Second || grace%time.Second != 0 {
+		return fmt.Errorf("--set-stop-grace %q: want whole seconds, one or more", *stopGrace)
+	}
+	svc.RuntimeConfig.Adopted.StopGracePeriod = grace.String()
+	return nil
+}
+
 // shellHealthcheck builds the health check of --set-healthcheck-cmd: the
 // command runs in the container's shell, as a Compose string test does.
 // Timings left empty take Docker's defaults.
@@ -481,6 +504,9 @@ func runServiceUpdateIntent(cmd *cobra.Command, req client.UpdateServiceNostrReq
 		return nil, err
 	}
 	if err := changeAdoptedSupervision(svc, req.AdoptedRestart, req.AdoptedHealthcheck); err != nil {
+		return nil, err
+	}
+	if err := changeAdoptedStopGrace(svc, req.AdoptedStopGracePeriod); err != nil {
 		return nil, err
 	}
 	org, err := requireIntentOrg(svc.OrgID.String())

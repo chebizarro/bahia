@@ -84,8 +84,9 @@ func TestComposeAdoptedServiceIsRecreatedInPlace(t *testing.T) {
 			SchemaVersion: domain.DesiredStateSchemaVersion, StableServiceKey: containerName,
 			ImageRef: "alpine:3.20", Command: []string{"sleep", "601"}, ComposeExtension: ext,
 			// As adopted from the running container: its user and health check.
-			User:        "65534:65534",
-			Healthcheck: &domain.HealthcheckConfig{Test: []string{"CMD", "true"}, Interval: "1s", Timeout: "1s", StartPeriod: "1s", Retries: 5},
+			User:            "65534:65534",
+			StopGracePeriod: "45s",
+			Healthcheck:     &domain.HealthcheckConfig{Test: []string{"CMD", "true"}, Interval: "1s", Timeout: "1s", StartPeriod: "1s", Retries: 5},
 		}}}
 		result, err := NewComposeRenderer().RenderEnvironmentPlan(context.Background(), plan)
 		if err != nil {
@@ -122,6 +123,9 @@ func TestComposeAdoptedServiceIsRecreatedInPlace(t *testing.T) {
 	}
 	if got := inspect(containerName, `{{.Config.User}} {{join .Config.Healthcheck.Test " "}} {{.Config.Healthcheck.Retries}}`); got != "65534:65534 CMD true 5" {
 		t.Fatalf("recreated container user and health check = %q", got)
+	}
+	if got := inspect(containerName, `{{.Config.StopTimeout}}`); got != "45" {
+		t.Fatalf("recreated container stop timeout = %q, want the adopted 45 seconds", got)
 	}
 	if got := inspect(containerName, `{{index .Config.Labels "com.docker.compose.service"}}`); got != "web" {
 		t.Fatalf("recreated container belongs to service %q, want web", got)

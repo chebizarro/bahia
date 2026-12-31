@@ -72,6 +72,7 @@ func (b *DesiredStateBuilder) Build(input BuildInput) (*domain.DesiredServiceSpe
 		labels         map[string]string
 		envLiterals    map[string]string
 		user           string
+		stopGrace      string
 		healthcheck    *domain.HealthcheckConfig
 		resourceLimits *domain.RuntimeResourceLimits
 		readOnlyRootFS bool
@@ -107,6 +108,7 @@ func (b *DesiredStateBuilder) Build(input BuildInput) (*domain.DesiredServiceSpe
 		entrypoint = copySlice(adopted.Entrypoint)
 		workDir = adopted.WorkingDir
 		user = adopted.User
+		stopGrace = adopted.StopGracePeriod
 		healthcheck = adopted.Healthcheck
 		restart = adopted.Restart
 		networkMode = adopted.NetworkMode
@@ -214,6 +216,7 @@ func (b *DesiredStateBuilder) Build(input BuildInput) (*domain.DesiredServiceSpe
 		Entrypoint:        entrypoint,
 		WorkDir:           workDir,
 		User:              user,
+		StopGracePeriod:   stopGrace,
 		Env:               envLiterals,
 		SecretRefs:        secretRefs,
 		Ports:             ports,

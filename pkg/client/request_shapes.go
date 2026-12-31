@@ -92,7 +92,10 @@ type UpdateServiceNostrRequest struct {
 	// health check of an adopted service; nil leaves each as it was adopted.
 	AdoptedRestart     *string                   `json:"adopted_restart,omitempty"`
 	AdoptedHealthcheck *domain.HealthcheckConfig `json:"adopted_healthcheck,omitempty"`
-	IdempotencyKey     string                    `json:"idempotency_key,omitempty"`
+	// AdoptedStopGracePeriod replaces the time an adopted service's container
+	// is given to stop before it is killed; nil leaves it as it was adopted.
+	AdoptedStopGracePeriod *string `json:"adopted_stop_grace_period,omitempty"`
+	IdempotencyKey         string  `json:"idempotency_key,omitempty"`
 }
 
 // ServiceCommandResult is the terminal acknowledgment for signer-first service mutations.
