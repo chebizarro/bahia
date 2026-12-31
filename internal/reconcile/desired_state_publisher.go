@@ -44,48 +44,58 @@ func NewDesiredStatePublisher(rows repository.EnvironmentServiceStateRepository,
 // SetupSubscriptions registers the publisher on the event bus.
 func (p *DesiredStatePublisher) SetupSubscriptions(bus events.Publisher) {
 	bus.Subscribe(events.EventEnvironmentServiceStateChanged, func(ctx context.Context, e events.Event) {
-		p.handleEvent(ctx, e)
+		serviceID, envID, deleted, ok := stateEventCoordinate(e)
+		if ok && !deleted {
+			p.PublishPending(ctx, serviceID, envID)
+		}
 	})
 }
 
-func (p *DesiredStatePublisher) handleEvent(ctx context.Context, e events.Event) {
-	serviceID, envID, deleted, ok := stateEventCoordinate(e)
-	if !ok || deleted {
-		return
-	}
+// PublishPending publishes the service's row if it holds a deployment the
+// published record does not, and reports whether the row holds one.
+//
+// A relay can refuse the record, as it does while the daemon's start-up
+// burst has spent the outbound budget. The deployment then stays pending in
+// the row. The reconciler calls this for every state of every cycle and
+// leaves a pending row alone, so the record is offered again each cycle
+// until a relay takes it.
+func (p *DesiredStatePublisher) PublishPending(ctx context.Context, serviceID, envID uuid.UUID) bool {
 	logger := p.logger.With(zap.String("service_id", serviceID.String()), zap.String("environment_id", envID.String()))
 	row, err := p.rows.Get(ctx, serviceID, envID)
 	if err != nil {
 		logger.Error("desired state not published: reading the state row failed", zap.Error(err))
-		return
+		return false
 	}
 	published, err := p.published.state(ctx, serviceID, envID)
 	if err != nil {
 		logger.Error("desired state not published: reading the published record failed", zap.Error(err))
-		return
+		return false
 	}
 	// A row alone never creates a record: adoption and the registry publish
-	// the first one, and a deleted coordinate stays deleted.
-	if row == nil || published == nil || sameDeployment(row, &published.EnvironmentServiceState) {
-		return
+	// the first one, and a deleted coordinate stays deleted. A row no newer
+	// than the record is an index that lags it, not a deployment.
+	if row == nil || published == nil || sameDeployment(row, &published.EnvironmentServiceState) ||
+		!row.UpdatedAt.After(published.UpdatedAt) {
+		return false
 	}
 	// The reconciler refuses every state it reads if one record fails this
 	// check, so a row that would fail it is not published.
 	if err := validateCanonicalDesiredState(row); err != nil {
 		logger.Error("desired state not published: the state row is not a valid record", zap.Error(err))
-		return
+		return false
 	}
 	var observation *domain.RuntimeObservation
 	if row.CurrentObservationID != nil {
 		observation, err = p.observations.GetByID(ctx, *row.CurrentObservationID)
 		if err != nil {
 			logger.Error("desired state not published: reading its observation failed", zap.Error(err))
-			return
+			return true
 		}
 	}
 	if err := p.publisher.PublishState(ctx, row, observation); err != nil {
-		logger.Error("publishing desired state failed", zap.Error(err))
+		logger.Error("publishing desired state failed; it is offered again on the next reconcile cycle", zap.Error(err))
 	}
+	return true
 }
 
 // sameDeployment reports whether two states agree on everything a deployment

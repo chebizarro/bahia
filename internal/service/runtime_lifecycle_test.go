@@ -1061,3 +1061,51 @@ func TestRuntimeLifecycleDispatchesCorrectly(t *testing.T) {
 		t.Fatalf("expected runtime.stop event")
 	}
 }
+
+// A direct deploy names no unit. For a service that runs in a unit, the
+// desired state it records must name that unit, or the state row contradicts
+// itself and can never be published as the service's record.
+func TestADirectDeployRecordsTheUnitTheServiceIsPlacedIn(t *testing.T) {
+	ctx := context.Background()
+	registry, svcRepo, envRepo, _, artifactRepo, _, _ := newTestRegistry()
+	stateRepo := registry.state.(*mockStateRepo)
+	svc, env, artifact := seedRuntimeLifecycleFixtures(t, registry)
+
+	unitRepo := newEnvironmentMutationUnitRepo()
+	unit := &domain.DeploymentUnit{
+		ID:            uuid.New(),
+		EnvironmentID: env.ID,
+		Key:           "grasp-bridge",
+		RuntimeType:   domain.RuntimeTypeCompose,
+		EndpointRef:   "edge-01-docker",
+		ComposeDir:    "/srv/data/bahia-managed",
+		ReconcileMode: domain.ReconcileModeAutoApply,
+		OwnershipMode: domain.OwnershipModeBahiaManaged,
+	}
+	if err := unitRepo.Create(ctx, unit); err != nil {
+		t.Fatalf("seed deployment unit: %v", err)
+	}
+	if err := stateRepo.Upsert(ctx, &domain.EnvironmentServiceState{ServiceID: svc.ID, EnvironmentID: env.ID, DeploymentUnitID: &unit.ID}); err != nil {
+		t.Fatalf("place the service in its unit: %v", err)
+	}
+	lifecycle := NewRuntimeLifecycleService(
+		registry, svcRepo, envRepo, artifactRepo, stateRepo,
+		&mockRuntimeResolver{rt: &desiredStateLifecycleMockRuntime{}}, &events.NoopPublisher{}, zap.NewNop(),
+		WithRuntimeLifecycleDeploymentUnits(unitRepo),
+	)
+
+	if _, err := lifecycle.Deploy(ctx, svc.ID, env.ID, &artifact.ID); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+
+	state := stateRepo.states[stateKey(svc.ID, env.ID)]
+	if state == nil || state.DesiredRuntimeState == nil {
+		t.Fatalf("the deploy recorded no desired state: %#v", state)
+	}
+	if state.DeploymentUnitID == nil || *state.DeploymentUnitID != unit.ID {
+		t.Fatalf("state unit = %v, want %s", state.DeploymentUnitID, unit.ID)
+	}
+	if got := state.DesiredRuntimeState.DeploymentUnitID; got == nil || *got != unit.ID {
+		t.Fatalf("desired state unit = %v, want the service's unit %s", got, unit.ID)
+	}
+}

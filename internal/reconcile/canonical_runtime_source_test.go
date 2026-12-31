@@ -356,9 +356,14 @@ type storingRuntimeStatePublisher struct {
 	key   gonostr.SecretKey
 	count int
 	at    gonostr.Timestamp
+	// refuse, when set, is returned instead of storing the record.
+	refuse error
 }
 
 func (p *storingRuntimeStatePublisher) PublishState(_ context.Context, state *domain.EnvironmentServiceState, obs *domain.RuntimeObservation) error {
+	if p.refuse != nil {
+		return p.refuse
+	}
 	p.count++
 	tags, content := nostrAdapter.RuntimeStateRecord(state, obs)
 	at := p.at

@@ -1065,10 +1065,14 @@ func (r *fakeEnvironmentRepo) Update(context.Context, *domain.Environment) error
 func (r *fakeEnvironmentRepo) Delete(context.Context, uuid.UUID) error           { return nil }
 
 type fakeStateRepo struct {
-	states []domain.EnvironmentServiceState
+	states  []domain.EnvironmentServiceState
+	upserts int
 }
 
-func (r *fakeStateRepo) Upsert(context.Context, *domain.EnvironmentServiceState) error { return nil }
+func (r *fakeStateRepo) Upsert(context.Context, *domain.EnvironmentServiceState) error {
+	r.upserts++
+	return nil
+}
 func (r *fakeStateRepo) Get(_ context.Context, serviceID, envID uuid.UUID) (*domain.EnvironmentServiceState, error) {
 	for i := range r.states {
 		if r.states[i].ServiceID == serviceID && r.states[i].EnvironmentID == envID {

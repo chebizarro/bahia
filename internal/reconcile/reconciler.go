@@ -51,6 +51,7 @@ type Reconciler struct {
 	// reconcile stops treating it as progress. Zero selects the default.
 	startingTimeout time.Duration
 	statePublisher  RuntimeStatePublisher
+	desired         *DesiredStatePublisher
 	canonicalReady  <-chan struct{}
 }
 
@@ -440,6 +441,13 @@ func (r *Reconciler) reconcileOne(ctx context.Context, currentState *domain.Envi
 		}
 	} else {
 		persistedObservation = latestObservation
+	}
+
+	// A deployment whose record no relay has taken yet is still in the row.
+	// Writing this cycle's copy would replace the row with the record the
+	// deployment was meant to replace.
+	if r.desired != nil && r.desired.PublishPending(ctx, currentState.ServiceID, currentState.EnvironmentID) {
+		return nil
 	}
 
 	// A deployment may have changed what is desired while this cycle held its
@@ -855,6 +863,12 @@ func (r *Reconciler) publishStateToRelay(ctx context.Context, state *domain.Envi
 			zap.String("environment_id", state.EnvironmentID.String()),
 			zap.Error(err))
 	}
+}
+
+// SetDesiredStatePublisher makes every cycle offer a deployment's pending
+// desired state to the relays before it writes a state back.
+func (r *Reconciler) SetDesiredStatePublisher(p *DesiredStatePublisher) {
+	r.desired = p
 }
 
 // SetRuntimeStatePublisher configures the reconciler to publish state directly

@@ -374,7 +374,27 @@ func (s *RuntimeLifecycleService) Deploy(ctx context.Context, serviceID, envID u
 
 // DeployWithStatus deploys an artifact and reports step progression through the callback.
 func (s *RuntimeLifecycleService) DeployWithStatus(ctx context.Context, serviceID, envID uuid.UUID, artifactID *uuid.UUID, statusFn DeployStatusCallback) (*domain.RuntimeObservation, error) {
-	return s.deployDesiredState(ctx, serviceID, envID, artifactID, nil, nil, statusFn, true)
+	// A caller that names no unit means "where this service is". Deploying a
+	// placed service as if it had no unit records a desired state without the
+	// unit the service's state names, and that record is not valid.
+	unit, err := s.placedManagedUnit(ctx, serviceID, envID)
+	if err != nil {
+		return nil, err
+	}
+	return s.deployDesiredState(ctx, serviceID, envID, artifactID, unit, nil, statusFn, true)
+}
+
+// placedManagedUnit returns the Bahia-managed unit the service runs in, or
+// nil when it has none and deploys by its environment alone.
+func (s *RuntimeLifecycleService) placedManagedUnit(ctx context.Context, serviceID, envID uuid.UUID) (*domain.DeploymentUnit, error) {
+	if s.units == nil {
+		return nil, nil
+	}
+	unit, err := s.placedDeploymentUnit(ctx, serviceID, envID)
+	if err != nil || unit == nil || unit.OwnershipMode != domain.OwnershipModeBahiaManaged {
+		return nil, err
+	}
+	return unit, nil
 }
 
 // DeployDeploymentUnit executes an intent against an explicitly resolved,

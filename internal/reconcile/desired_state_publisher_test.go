@@ -2,6 +2,7 @@ package reconcile
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -73,12 +74,34 @@ func (s *deployedService) published() *domain.EnvironmentServiceState {
 	return &state.EnvironmentServiceState
 }
 
+// deployed returns the row a deployment of the given image leaves: a valid
+// state written after every record already on the relay.
+func (s *deployedService) deployed(image string) *domain.EnvironmentServiceState {
+	row := s.wanting(image, domain.DriftStatusDeploying)
+	row.UpdatedAt = time.Now().UTC()
+	return row
+}
+
+func (s *deployedService) publisher() *DesiredStatePublisher {
+	return NewDesiredStatePublisher(s.rows, &fakeObservationRepo{}, s.source, s.relay, zap.NewNop())
+}
+
+// stateChanged announces on the event bus that the service's row changed.
 func (s *deployedService) stateChanged(deleted bool) {
-	NewDesiredStatePublisher(s.rows, &fakeObservationRepo{}, s.source, s.relay, zap.NewNop()).handleEvent(context.Background(), events.Event{
+	bus := &capturingBus{}
+	s.publisher().SetupSubscriptions(bus)
+	bus.handler(context.Background(), events.Event{
 		Type: events.EventEnvironmentServiceStateChanged,
 		Data: events.ResourceData{ServiceID: s.serviceID.String(), EnvironmentID: s.envID.String(), Deleted: deleted},
 	})
 }
+
+type capturingBus struct {
+	events.NoopPublisher
+	handler events.Handler
+}
+
+func (b *capturingBus) Subscribe(_ events.EventType, h events.Handler) { b.handler = h }
 
 func (s *deployedService) reconciler() *Reconciler {
 	services, environments, states, observations, units := CanonicalRuntimeRepositories(s.source, nil, nil, s.rows, nil, nil)
@@ -86,6 +109,7 @@ func (s *deployedService) reconciler() *Reconciler {
 		&mockRuntimeResolver{rt: &mockRuntime{observeNormHash: "observed", observeHealth: domain.HealthStatusHealthy}},
 		&mockPublisher{}, time.Minute, zap.NewNop())
 	r.SetRuntimeStatePublisher(s.relay)
+	r.SetDesiredStatePublisher(s.publisher())
 	return r
 }
 
@@ -93,7 +117,7 @@ func TestADeploymentReplacesTheDesiredStateOnTheRelay(t *testing.T) {
 	s := newDeployedService(t)
 	adopted := s.wanting("registry.example/api@sha256:adopted", domain.DriftStatusInSync)
 	s.onRelay(adopted, 100)
-	deployed := s.wanting("registry.example/api@sha256:built", domain.DriftStatusDeploying)
+	deployed := s.deployed("registry.example/api@sha256:built")
 	intentID := uuid.New()
 	deployed.DesiredIntentID = &intentID
 	s.rows.states = []domain.EnvironmentServiceState{*deployed}
@@ -120,21 +144,26 @@ func TestARowIsNotPublishedUnlessADeploymentChangedIt(t *testing.T) {
 			row: func(_ *deployedService, adopted *domain.EnvironmentServiceState) *domain.EnvironmentServiceState {
 				lagging := *adopted
 				lagging.DriftStatus = domain.DriftStatusDrifted
+				lagging.UpdatedAt = time.Now().UTC()
 				return &lagging
 			}},
 		{name: "the row's desired state does not match its hash",
 			row: func(s *deployedService, _ *domain.EnvironmentServiceState) *domain.EnvironmentServiceState {
-				broken := s.wanting("registry.example/api@sha256:built", domain.DriftStatusDeploying)
+				broken := s.deployed("registry.example/api@sha256:built")
 				broken.DesiredHash = "sha256:other"
 				return broken
 			}},
-		{name: "the state was deleted", deleted: true,
+		{name: "the row was written before the record and so only lags it",
 			row: func(s *deployedService, _ *domain.EnvironmentServiceState) *domain.EnvironmentServiceState {
 				return s.wanting("registry.example/api@sha256:built", domain.DriftStatusDeploying)
 			}},
+		{name: "the state was deleted", deleted: true,
+			row: func(s *deployedService, _ *domain.EnvironmentServiceState) *domain.EnvironmentServiceState {
+				return s.deployed("registry.example/api@sha256:built")
+			}},
 		{name: "the service has no record on the relay", noRelay: true,
 			row: func(s *deployedService, _ *domain.EnvironmentServiceState) *domain.EnvironmentServiceState {
-				return s.wanting("registry.example/api@sha256:built", domain.DriftStatusDeploying)
+				return s.deployed("registry.example/api@sha256:built")
 			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -176,4 +205,25 @@ func TestADeploymentWithoutAnIntentIsObservedAgain(t *testing.T) {
 
 	require.Equal(t, 1, s.relay.count)
 	require.NotEqual(t, domain.DriftStatusDeploying, s.published().DriftStatus)
+}
+
+// The daemon replaces itself by a deployment and its first seconds spend the
+// outbound budget, so the relays refuse the record of that very deployment.
+func TestADeploymentTheRelaysRefusedIsOfferedAgainByTheNextCycle(t *testing.T) {
+	s := newDeployedService(t)
+	s.onRelay(s.wanting("registry.example/api@sha256:adopted", domain.DriftStatusInSync), 100)
+	heldByTheCycle := *s.published()
+	deployed := s.deployed("registry.example/api@sha256:built")
+	s.rows.states = []domain.EnvironmentServiceState{*deployed}
+
+	s.relay.refuse = errors.New("outbound publication budget exhausted")
+	s.stateChanged(false)
+	require.NoError(t, s.reconciler().reconcileOne(context.Background(), &heldByTheCycle))
+	require.Zero(t, s.relay.count, "the cycle must not write the old desired state over the pending deployment")
+	require.Zero(t, s.rows.upserts, "the row still holds the deployment")
+
+	s.relay.refuse = nil
+	require.NoError(t, s.reconciler().reconcileOne(context.Background(), &heldByTheCycle))
+	require.Equal(t, 1, s.relay.count)
+	require.Equal(t, deployed.DesiredArtifactID, s.published().DesiredArtifactID)
 }

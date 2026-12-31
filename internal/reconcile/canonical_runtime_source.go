@@ -250,11 +250,18 @@ func validateCanonicalDesiredState(state *domain.EnvironmentServiceState) error 
 	if spec == nil {
 		return nil
 	}
-	if spec.ServiceID != state.ServiceID || spec.EnvironmentID != state.EnvironmentID ||
-		state.DesiredArtifactID == nil || spec.ArtifactID != *state.DesiredArtifactID ||
-		(spec.DeploymentUnitID == nil) != (state.DeploymentUnitID == nil) ||
-		(spec.DeploymentUnitID != nil && *spec.DeploymentUnitID != *state.DeploymentUnitID) {
-		return fmt.Errorf("canonical desired runtime state identity differs from service state")
+	differs := func(field string) error {
+		return fmt.Errorf("canonical desired runtime state identity differs from service state: %s", field)
+	}
+	switch {
+	case spec.ServiceID != state.ServiceID:
+		return differs("service")
+	case spec.EnvironmentID != state.EnvironmentID:
+		return differs("environment")
+	case state.DesiredArtifactID == nil || spec.ArtifactID != *state.DesiredArtifactID:
+		return differs("artifact")
+	case !sameID(spec.DeploymentUnitID, state.DeploymentUnitID):
+		return differs("deployment unit")
 	}
 	if state.DesiredHash == "" || spec.DesiredHash != state.DesiredHash {
 		return fmt.Errorf("canonical desired runtime state hash differs from service state")
