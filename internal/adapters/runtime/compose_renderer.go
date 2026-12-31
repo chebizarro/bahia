@@ -246,7 +246,8 @@ type composeNetwork struct {
 }
 
 type composeVolume struct {
-	// Empty struct means use defaults; fields can be added later.
+	// External marks a volume that exists already: Compose uses it under
+	// this exact name and never creates, labels or removes it.
 	External bool
 }
 
@@ -273,8 +274,34 @@ func (r *ComposeRenderer) buildComposeDocument(plan *domain.DesiredEnvironmentPl
 			}
 		}
 	}
+	// A service mount whose source is a volume name needs that volume in the
+	// project, or Compose rejects the file. A volume the project does not
+	// declare itself is one that exists already (an adopted container's
+	// data): it is used as it is.
+	for _, svc := range plan.Services {
+		for _, name := range namedVolumeSources(svc.Volumes) {
+			if _, declared := doc.Volumes[name]; !declared {
+				doc.Volumes[name] = composeVolume{External: true}
+			}
+		}
+	}
 
 	return doc
+}
+
+// namedVolumeSources returns the volume names among the sources of mounts
+// written "source:target[:mode]". A source that is a path (absolute, relative
+// or home) is a bind mount, and a mount without a source is anonymous.
+func namedVolumeSources(mounts []string) []string {
+	var names []string
+	for _, mount := range mounts {
+		source, _, hasTarget := strings.Cut(mount, ":")
+		if !hasTarget || source == "" || strings.Contains(source, "/") || strings.HasPrefix(source, ".") || strings.HasPrefix(source, "~") {
+			continue
+		}
+		names = append(names, source)
+	}
+	return names
 }
 
 // composeServiceName is the name a service has in the rendered Compose file:
