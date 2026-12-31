@@ -332,6 +332,32 @@ func (e *SDKComposeExecutor) DeployService(ctx context.Context, composeDir, serv
 	return nil
 }
 
+// composeServiceForTarget returns the project service a target name means: a
+// service of that name, or else the one service whose container_name it is.
+// An adopted container keeps its own name while Bahia recreates it under the
+// Compose service name it was adopted with ("bahia-web" in service "web").
+// Looked up by the container's name alone such a service was never found, so
+// it was recorded as stopped and drifted while it ran.
+func composeServiceForTarget(project *types.Project, target string) string {
+	if _, ok := project.Services[target]; ok {
+		return target
+	}
+	match := ""
+	for name, service := range project.Services {
+		if service.ContainerName != target {
+			continue
+		}
+		if match != "" {
+			return target
+		}
+		match = name
+	}
+	if match == "" {
+		return target
+	}
+	return match
+}
+
 // RemoveService mirrors compose rm -s -f for one configured service.
 func (e *SDKComposeExecutor) RemoveService(ctx context.Context, composeDir, serviceName string) error {
 	serviceName, err := validateComposeServiceName(serviceName)

@@ -137,11 +137,17 @@ func TestComposeAdoptedServiceIsRecreatedInPlace(t *testing.T) {
 		t.Fatalf("sibling container changed from %s to %q", originalSibling, got)
 	}
 
-	// The recreated container is found under the Compose service name, not
-	// under the container name the adoption recorded as its target.
+	// The recreated container is found under the Compose service name and
+	// under the container name the adoption recorded as its target: the
+	// reconciler observes by that target, and a service it cannot find is
+	// recorded as stopped and drifted.
 	observer := NewComposeRuntime(managed, zap.NewNop())
-	if byTarget, err := observer.Observe(ctx, uuid.New(), uuid.New(), containerName); err == nil && byTarget.ObservedContainerID != "" {
-		t.Fatalf("observing by container name found %s, want nothing", byTarget.ObservedContainerID)
+	byTarget, err := observer.Observe(ctx, uuid.New(), uuid.New(), containerName)
+	if err != nil {
+		t.Fatalf("observe by container name: %v", err)
+	}
+	if byTarget.ObservedContainerID == "" || !strings.HasPrefix(inspect(containerName, "{{.Id}}"), byTarget.ObservedContainerID) || byTarget.HealthStatus != domain.HealthStatusHealthy {
+		t.Fatalf("observing by container name = %q %s, want the recreated container, healthy", byTarget.ObservedContainerID, byTarget.HealthStatus)
 	}
 	byService, err := observer.Observe(ctx, uuid.New(), uuid.New(), "web")
 	if err != nil {

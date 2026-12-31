@@ -207,6 +207,7 @@ func (r *ComposeRuntime) Observe(ctx context.Context, serviceID, envID uuid.UUID
 	if err != nil {
 		return nil, err
 	}
+	serviceName = r.serviceForTarget(ctx, serviceName)
 	var entries []composePSEntry
 	if r.ExecutionMode() == ExecutionModeSDK {
 		entries, err = r.composeSDK().Ps(ctx, r.projectDir, serviceName)
@@ -341,11 +342,23 @@ func (r *ComposeRuntime) StopInstance(ctx context.Context, key domain.ManagedIns
 	return nil
 }
 
+// serviceForTarget resolves a target name against the project in projectDir
+// (see composeServiceForTarget). A project that cannot be loaded leaves the
+// name as it is, and the lookup that follows reports the failure.
+func (r *ComposeRuntime) serviceForTarget(ctx context.Context, target string) string {
+	project, err := r.composeSDK().loadProject(ctx, r.projectDir, nil)
+	if err != nil {
+		return target
+	}
+	return composeServiceForTarget(project, target)
+}
+
 func (r *ComposeRuntime) composeContainerID(ctx context.Context, serviceName string) (string, error) {
 	serviceName, err := validateComposeServiceName(serviceName)
 	if err != nil {
 		return "", err
 	}
+	serviceName = r.serviceForTarget(ctx, serviceName)
 	var entries []composePSEntry
 	if r.ExecutionMode() == ExecutionModeSDK {
 		entries, err = r.composeSDK().Ps(ctx, r.projectDir, serviceName)
