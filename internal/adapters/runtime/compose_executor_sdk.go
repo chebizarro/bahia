@@ -225,9 +225,11 @@ func (e *SDKComposeExecutor) ApplyProject(ctx context.Context, project *types.Pr
 	if err != nil {
 		return fmt.Errorf("compose sdk: %w", err)
 	}
+	start := startOnly(selected)
+	start.Wait, start.Services = true, services
 	if err := svc.Up(ctx, selected, api.UpOptions{
 		Create: api.CreateOptions{Services: services, QuietPull: true, IgnoreOrphans: true},
-		Start:  api.StartOptions{Wait: true, Services: services},
+		Start:  start,
 	}); err != nil {
 		return fmt.Errorf("compose sdk: up with wait: %w", err)
 	}
@@ -324,7 +326,7 @@ func (e *SDKComposeExecutor) DeployService(ctx context.Context, composeDir, serv
 	}
 	if err := svc.Up(ctx, project, api.UpOptions{Create: api.CreateOptions{
 		Services: []string{serviceName}, Recreate: api.RecreateForce, IgnoreOrphans: true,
-	}}); err != nil {
+	}, Start: startOnly(project)}); err != nil {
 		return fmt.Errorf("compose sdk up: %w", err)
 	}
 	return nil
@@ -415,6 +417,7 @@ func (e *SDKComposeExecutor) up(ctx context.Context, composeDir, pullPolicy stri
 			RemoveOrphans: removeOrphans,
 			QuietPull:     true,
 		},
+		Start: startOnly(project),
 	}); err != nil {
 		return fmt.Errorf("compose sdk up: %w", err)
 	}
@@ -491,10 +494,19 @@ func (e *SDKComposeExecutor) upService(ctx context.Context, composeDir, fragment
 			IgnoreOrphans: true,
 			QuietPull:     true,
 		},
+		Start: startOnly(project),
 	}); err != nil {
 		return fmt.Errorf("compose sdk up service: %w", err)
 	}
 	return nil
+}
+
+// startOnly scopes the start phase of an up to the project being applied.
+// Without it Compose rebuilds "the project" from every container that carries
+// the project's name and starts them all: in a project Bahia took one service
+// of, each apply would start the stopped containers of the other services.
+func startOnly(project *types.Project) api.StartOptions {
+	return api.StartOptions{Project: project}
 }
 
 // applyComposePullPolicy sets the pull policy on every service, mirroring how
