@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -463,17 +464,25 @@ func normalizeDiscoveredPorts(ports map[string][]dockerPortPublish) []string {
 	return out
 }
 
+// normalizeDiscoveredVolumes lists every mount of an inspected container as
+// "source:destination[:mode]". HostConfig.Binds holds only the mounts declared
+// in the short form; one declared in the long form (Compose `type: bind`,
+// `docker run --mount`) appears in Mounts alone, so each mount whose
+// destination no bind covers is added.
 func normalizeDiscoveredVolumes(binds []string, mounts []dockerContainerMount) []string {
-	if cleaned := cleanDockerBinds(binds); len(cleaned) > 0 {
-		return cleaned
+	out := cleanDockerBinds(binds)
+	covered := make(map[string]bool, len(out))
+	for _, bind := range out {
+		if parts := strings.Split(bind, ":"); len(parts) >= 2 {
+			covered[path.Clean(parts[1])] = true
+		}
 	}
-	out := make([]string, 0, len(mounts))
 	for _, mount := range mounts {
-		if mount.Destination == "" {
+		if mount.Destination == "" || covered[path.Clean(mount.Destination)] {
 			continue
 		}
 		source := mount.Source
-		if source == "" {
+		if mount.Type == "volume" || source == "" {
 			source = mount.Name
 		}
 		if source == "" {
@@ -485,6 +494,7 @@ func normalizeDiscoveredVolumes(binds []string, mounts []dockerContainerMount) [
 		} else if mount.Mode != "" {
 			volume += ":" + mount.Mode
 		}
+		covered[path.Clean(mount.Destination)] = true
 		out = append(out, volume)
 	}
 	if len(out) == 0 {
