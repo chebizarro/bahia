@@ -133,6 +133,9 @@ func (e *SDKComposeExecutor) upThroughHelper(ctx context.Context, svc api.Compos
 	if err != nil {
 		return true, fmt.Errorf("compose self replace: docker client: %w", err)
 	}
+	// From here on this process is about to be stopped. Wait for the applies
+	// it is running for other services, and start no new one.
+	defer composeApplies.replaceSelf()()
 	name := "bahia-self-replace-" + project.Name
 	if err := e.clearPreviousHelper(ctx, name); err != nil {
 		return true, err

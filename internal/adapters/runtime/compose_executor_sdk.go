@@ -227,9 +227,11 @@ func (e *SDKComposeExecutor) ApplyProject(ctx context.Context, project *types.Pr
 	}
 	start := startOnly(selected)
 	start.Wait, start.Services = true, services
-	if err := svc.Up(ctx, selected, api.UpOptions{
-		Create: api.CreateOptions{Services: services, QuietPull: true, IgnoreOrphans: true},
-		Start:  start,
+	if err := composeApplies.apply(func() error {
+		return svc.Up(ctx, selected, api.UpOptions{
+			Create: api.CreateOptions{Services: services, QuietPull: true, IgnoreOrphans: true},
+			Start:  start,
+		})
 	}); err != nil {
 		return fmt.Errorf("compose sdk: up with wait: %w", err)
 	}
@@ -324,9 +326,11 @@ func (e *SDKComposeExecutor) DeployService(ctx context.Context, composeDir, serv
 	if err := svc.Pull(ctx, project, api.PullOptions{}); err != nil {
 		e.logger.Warn("compose sdk pull failed, continuing", zap.Error(err))
 	}
-	if err := svc.Up(ctx, project, api.UpOptions{Create: api.CreateOptions{
-		Services: []string{serviceName}, Recreate: api.RecreateForce, IgnoreOrphans: true,
-	}, Start: startOnly(project)}); err != nil {
+	if err := composeApplies.apply(func() error {
+		return svc.Up(ctx, project, api.UpOptions{Create: api.CreateOptions{
+			Services: []string{serviceName}, Recreate: api.RecreateForce, IgnoreOrphans: true,
+		}, Start: startOnly(project)})
+	}); err != nil {
 		return fmt.Errorf("compose sdk up: %w", err)
 	}
 	return nil
@@ -375,7 +379,9 @@ func (e *SDKComposeExecutor) RemoveService(ctx context.Context, composeDir, serv
 	if _, ok := project.Services[serviceName]; !ok {
 		return fmt.Errorf("compose sdk rm: service %q is not in project %q", serviceName, project.Name)
 	}
-	if err := svc.Remove(ctx, project.Name, api.RemoveOptions{Project: project, Stop: true, Force: true, Services: []string{serviceName}}); err != nil {
+	if err := composeApplies.apply(func() error {
+		return svc.Remove(ctx, project.Name, api.RemoveOptions{Project: project, Stop: true, Force: true, Services: []string{serviceName}})
+	}); err != nil {
 		return fmt.Errorf("compose sdk rm: %w", err)
 	}
 	return nil
@@ -438,12 +444,14 @@ func (e *SDKComposeExecutor) up(ctx context.Context, composeDir, pullPolicy stri
 		zap.String("pull_policy", pullPolicy),
 	)
 
-	if err := svc.Up(ctx, project, api.UpOptions{
-		Create: api.CreateOptions{
-			RemoveOrphans: removeOrphans,
-			QuietPull:     true,
-		},
-		Start: startOnly(project),
+	if err := composeApplies.apply(func() error {
+		return svc.Up(ctx, project, api.UpOptions{
+			Create: api.CreateOptions{
+				RemoveOrphans: removeOrphans,
+				QuietPull:     true,
+			},
+			Start: startOnly(project),
+		})
 	}); err != nil {
 		return fmt.Errorf("compose sdk up: %w", err)
 	}
@@ -511,16 +519,18 @@ func (e *SDKComposeExecutor) upService(ctx context.Context, composeDir, fragment
 		zap.String("pull_policy", pullPolicy),
 	)
 
-	if err := svc.Up(ctx, project, api.UpOptions{
-		Create: api.CreateOptions{
-			Services: []string{serviceKey},
-			// Service-scoped apply must not touch containers outside the
-			// selected service; ignore (do not remove or warn about) other
-			// project containers.
-			IgnoreOrphans: true,
-			QuietPull:     true,
-		},
-		Start: startOnly(project),
+	if err := composeApplies.apply(func() error {
+		return svc.Up(ctx, project, api.UpOptions{
+			Create: api.CreateOptions{
+				Services: []string{serviceKey},
+				// Service-scoped apply must not touch containers outside the
+				// selected service; ignore (do not remove or warn about) other
+				// project containers.
+				IgnoreOrphans: true,
+				QuietPull:     true,
+			},
+			Start: startOnly(project),
+		})
 	}); err != nil {
 		return fmt.Errorf("compose sdk up service: %w", err)
 	}
