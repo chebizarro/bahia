@@ -223,11 +223,17 @@ func (e *SDKComposeExecutor) clearPreviousHelper(ctx context.Context, name strin
 }
 
 func (e *SDKComposeExecutor) helperLogTail(ctx context.Context, id string) string {
+	return e.containerLogTail(ctx, id, selfReplaceLogTail)
+}
+
+// containerLogTail returns the last lines of a container's output, with
+// Docker's timestamps, or "" when they cannot be read.
+func (e *SDKComposeExecutor) containerLogTail(ctx context.Context, id, lines string) string {
 	docker, err := e.runtime.getDockerClient()
 	if err != nil {
 		return ""
 	}
-	logs, err := docker.ContainerLogs(ctx, id, container.LogsOptions{ShowStdout: true, ShowStderr: true, Tail: selfReplaceLogTail})
+	logs, err := docker.ContainerLogs(ctx, id, container.LogsOptions{ShowStdout: true, ShowStderr: true, Timestamps: true, Tail: lines})
 	if err != nil {
 		return ""
 	}
@@ -274,6 +280,7 @@ func RunComposeUp(ctx context.Context, args []string, logger *zap.Logger) error 
 	if err != nil {
 		return fmt.Errorf("%s: inspect the daemon's container before the up: %w", ComposeUpCommand, err)
 	}
+	executor.keepPreviousDaemonLog(ctx, *composeDir, previous, time.Now())
 	since := time.Now().Add(-time.Second)
 	return executor.confirmOrRestoreOwn(ctx, previous, since, run())
 }

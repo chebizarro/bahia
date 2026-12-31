@@ -192,6 +192,11 @@ networks. The deployment run then ends as failed with the helper's reason.
 Give the daemon a health check, or a new daemon that starts and then stops
 working is not caught.
 
+Before its up the helper writes the last 5000 lines of the daemon container's
+log to `.bahia/self-deploy/<UTC time>-<container>.log` in the unit's Compose
+directory, because Compose removes the old container and Docker removes its
+log with it. The newest five files are kept.
+
 A daemon never replaces itself from a run it finds unfinished at start. If it
 is not the desired container, the swap failed or an operator restored this
 daemon on purpose; the run is marked failed and the daemon stays up. To

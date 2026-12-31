@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -180,4 +183,46 @@ func restoreContainer(ctx context.Context, docker *dockerclient.Client, previous
 		return fmt.Errorf("start: %w", err)
 	}
 	return nil
+}
+
+const (
+	previousDaemonLogDir   = "self-deploy"
+	previousDaemonLogTail  = "5000"
+	previousDaemonLogsKept = 5
+)
+
+// keepPreviousDaemonLog writes the end of the daemon container's log to a
+// file under the project's .bahia directory before the up removes that
+// container, and its log with it: what the daemon did before it was replaced
+// is the evidence for anything that went wrong on the way to this deploy. The
+// newest few files are kept. A failure here is logged and never stops the up.
+func (e *SDKComposeExecutor) keepPreviousDaemonLog(ctx context.Context, composeDir string, previous container.InspectResponse, now time.Time) {
+	tail := e.containerLogTail(ctx, previous.ID, previousDaemonLogTail)
+	if tail == "" {
+		return
+	}
+	dir := filepath.Join(composeDir, bahiaMarkerDir, previousDaemonLogDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		e.logger.Warn("compose self replace: previous daemon log not kept", zap.Error(err))
+		return
+	}
+	short := previous.ID
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	name := filepath.Join(dir, now.UTC().Format("20060102T150405Z")+"-"+short+".log")
+	if err := os.WriteFile(name, []byte(tail+"\n"), 0o600); err != nil {
+		e.logger.Warn("compose self replace: previous daemon log not kept", zap.Error(err))
+		return
+	}
+	e.logger.Info("compose self replace: kept the end of the previous daemon's log", zap.String("file", name))
+	kept, err := filepath.Glob(filepath.Join(dir, "*.log"))
+	if err != nil {
+		return
+	}
+	sort.Strings(kept) // the names start with the time
+	for len(kept) > previousDaemonLogsKept {
+		_ = os.Remove(kept[0])
+		kept = kept[1:]
+	}
 }

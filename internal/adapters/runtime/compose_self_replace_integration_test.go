@@ -45,7 +45,7 @@ func TestComposeServiceReplacesItsOwnContainerThroughAHelper(t *testing.T) {
 	project := fmt.Sprintf("bahia-self-%d", time.Now().UnixNano())
 	containerName := project + "-daemon"
 	recipe := "name: " + project + "\nservices:\n  daemon:\n    image: alpine:3.20\n    container_name: " + containerName +
-		"\n    command: [\"sleep\", \"600\"]\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n      - " +
+		"\n    command: [\"sh\", \"-c\", \"echo the-previous-daemon-said-this; exec sleep 600\"]\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n      - " +
 		managed + ":" + managed + "\n      - " + bin + ":/usr/local/bin/bahia-server:ro\n"
 	if err := os.WriteFile(filepath.Join(managed, composeFileName), []byte(recipe), 0o644); err != nil {
 		t.Fatal(err)
@@ -94,6 +94,14 @@ func TestComposeServiceReplacesItsOwnContainerThroughAHelper(t *testing.T) {
 	if left := docker("ps", "-aq", "--filter", "name="+helperName); left != "" {
 		t.Fatalf("helper container %s was left behind", left)
 	}
+	// The replaced container's log went with it; the helper kept its end.
+	kept, err := filepath.Glob(filepath.Join(managed, ".bahia", "self-deploy", "*-"+original[:12]+".log"))
+	if err != nil || len(kept) != 1 {
+		t.Fatalf("kept logs of the replaced container = %v, %v; want one file", kept, err)
+	}
+	if body, err := os.ReadFile(kept[0]); err != nil || !strings.Contains(string(body), "the-previous-daemon-said-this") {
+		t.Fatalf("kept log = %q, %v; want the replaced container's output", body, err)
+	}
 
 	if _, _, err := executor.UpService(ctx, managed, fragment, "daemon", ""); err != nil {
 		t.Fatalf("second up of the own service: %v", err)
@@ -104,7 +112,7 @@ func TestComposeServiceReplacesItsOwnContainerThroughAHelper(t *testing.T) {
 
 	// A whole-project up takes the same road: the first apply of a unit, and
 	// the fall-back after a failed service up, are whole-project ups.
-	recipe = strings.Replace(recipe, `"600"`, `"602"`, 1)
+	recipe = strings.Replace(recipe, `["sh", "-c", "echo the-previous-daemon-said-this; exec sleep 600"]`, `["sleep", "602"]`, 1)
 	if err := os.WriteFile(filepath.Join(managed, composeFileName), []byte(recipe), 0o644); err != nil {
 		t.Fatal(err)
 	}
