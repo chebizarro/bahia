@@ -3,7 +3,6 @@ package reconcile
 import (
 	"context"
 
-	"github.com/google/uuid"
 	"github.com/openagentsinc/bahia/internal/events"
 	"go.uber.org/zap"
 )
@@ -33,29 +32,14 @@ func (h *StateTombstoneHandler) SetupSubscriptions(bus events.Publisher) {
 }
 
 func (h *StateTombstoneHandler) handleEvent(ctx context.Context, e events.Event) {
-	res, ok := e.Data.(events.ResourceData)
-	if !ok {
-		if ptr, ok := e.Data.(*events.ResourceData); ok && ptr != nil {
-			res = *ptr
-		} else {
-			return
-		}
-	}
-	if !res.Deleted {
-		return
-	}
-	serviceID, err := uuid.Parse(res.ServiceID)
-	if err != nil {
-		return
-	}
-	envID, err := uuid.Parse(res.EnvironmentID)
-	if err != nil {
+	serviceID, envID, deleted, ok := stateEventCoordinate(e)
+	if !ok || !deleted {
 		return
 	}
 	if pubErr := h.publisher.PublishStateTombstone(ctx, serviceID, envID); pubErr != nil {
 		h.logger.Warn("publish state tombstone failed",
-			zap.String("service_id", res.ServiceID),
-			zap.String("environment_id", res.EnvironmentID),
+			zap.String("service_id", serviceID.String()),
+			zap.String("environment_id", envID.String()),
 			zap.Error(pubErr))
 	}
 }

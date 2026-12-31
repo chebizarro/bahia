@@ -442,6 +442,17 @@ func (r *Reconciler) reconcileOne(ctx context.Context, currentState *domain.Envi
 		persistedObservation = latestObservation
 	}
 
+	// A deployment may have changed what is desired while this cycle held its
+	// copy. Writing the copy would undo the deployment's record; the next
+	// cycle reads the new one.
+	latest, err := r.state.Get(ctx, currentState.ServiceID, currentState.EnvironmentID)
+	if err != nil {
+		return err
+	}
+	if latest != nil && !sameDeployment(latest, currentState) {
+		return nil
+	}
+
 	// Update state.
 	now := time.Now().UTC()
 	currentState.CurrentObservationID = &persistedObservation.ID
@@ -597,7 +608,11 @@ func (r *Reconciler) repairStuckRouteOnlyState(ctx context.Context, currentState
 }
 
 func (r *Reconciler) successfulFullDeploymentReadyForObservation(ctx context.Context, currentState *domain.EnvironmentServiceState) (bool, error) {
-	if r.intents == nil || r.runs == nil || currentState.DesiredIntentID == nil {
+	// A deployment made without an intent has no run to wait for.
+	if currentState.DesiredIntentID == nil {
+		return true, nil
+	}
+	if r.intents == nil || r.runs == nil {
 		return false, nil
 	}
 	intent, err := r.intents.GetByID(ctx, *currentState.DesiredIntentID)

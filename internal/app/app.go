@@ -1472,6 +1472,9 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 		rec.SetRuntimeStatePublisher(statePublisher)
 		tombstoneHandler := reconcile.NewStateTombstoneHandler(statePublisher, logger)
 		tombstoneHandler.SetupSubscriptions(publisher)
+		if canonicalRuntime != nil && stateRepo != nil && obsRepo != nil {
+			reconcile.NewDesiredStatePublisher(stateRepo, obsRepo, canonicalRuntime, statePublisher, logger).SetupSubscriptions(publisher)
+		}
 		logger.Info("runtime state direct publisher and tombstone handler wired")
 	}
 
