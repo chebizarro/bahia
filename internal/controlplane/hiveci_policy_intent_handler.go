@@ -70,10 +70,48 @@ type HiveCIPolicyStore interface {
 	DeletePipelinePolicy(context.Context, uuid.UUID) error
 }
 
-type HiveCIPolicyIntentHandler struct{ store HiveCIPolicyStore }
+// EnvironmentsByName resolves the environment a policy names in
+// metadata.staging_environment.
+type EnvironmentsByName interface {
+	GetByName(ctx context.Context, name string) (*domain.Environment, error)
+}
+
+type HiveCIPolicyIntentHandler struct {
+	store        HiveCIPolicyStore
+	environments EnvironmentsByName
+}
 
 func NewHiveCIPolicyIntentHandler(store HiveCIPolicyStore) *HiveCIPolicyIntentHandler {
 	return &HiveCIPolicyIntentHandler{store: store}
+}
+
+// WithEnvironments makes the handler refuse a policy that names two targets.
+func (h *HiveCIPolicyIntentHandler) WithEnvironments(environments EnvironmentsByName) *HiveCIPolicyIntentHandler {
+	h.environments = environments
+	return h
+}
+
+// requireOneTarget refuses a policy whose metadata.staging_environment names
+// another environment than its environment_id. A deployment follows the name,
+// so a policy that says both would deploy somewhere its environment_id does
+// not say.
+func (h *HiveCIPolicyIntentHandler) requireOneTarget(ctx context.Context, policy domain.HiveCIPipelinePolicy) error {
+	name, _ := policy.Metadata["staging_environment"].(string)
+	name = strings.TrimSpace(name)
+	if name == "" || h.environments == nil {
+		return nil
+	}
+	named, err := h.environments.GetByName(ctx, name)
+	if err != nil {
+		return fmt.Errorf("resolve metadata.staging_environment %q: %w", name, err)
+	}
+	if named == nil {
+		return fmt.Errorf("metadata.staging_environment %q names no environment", name)
+	}
+	if named.ID != policy.EnvironmentID {
+		return fmt.Errorf("metadata.staging_environment %q is environment %s but environment_id is %s: a deployment follows the name, so remove it or make the two agree", name, named.ID, policy.EnvironmentID)
+	}
+	return nil
 }
 
 func (*HiveCIPolicyIntentHandler) IsFleetScoped() bool { return true }
@@ -207,5 +245,8 @@ func (h *HiveCIPolicyIntentHandler) HandleIntent(ctx context.Context, intent *In
 	policy := domain.HiveCIPipelinePolicy{ID: id, RepoCoordinate: repo, WorkflowPath: workflow,
 		BranchPattern: branch, ServiceID: serviceID, EnvironmentID: environmentID,
 		Enabled: enabled, Metadata: metadata}
+	if err := h.requireOneTarget(ctx, policy); err != nil {
+		return err
+	}
 	return h.store.EnsurePipelinePolicy(ctx, policy)
 }

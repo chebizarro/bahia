@@ -2464,7 +2464,7 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 			zap.Int("build_dispatch_policies", len(cfg.HiveCI.Policies)))
 	}
 	if enabledDomains["hiveci-policy"] {
-		intentProcessor.RegisterHandler("hiveci-policy", controlplane.NewHiveCIPolicyIntentHandler(hiveRepo))
+		intentProcessor.RegisterHandler("hiveci-policy", controlplane.NewHiveCIPolicyIntentHandler(hiveRepo).WithEnvironments(envRepo))
 	}
 	healthProvider.RegisterCheck("hiveci", func() HealthCheck {
 		check := HealthCheck{Name: "hiveci", Status: HealthStatusPass, Message: "Hive-CI evidence, result state and the accepted-release ledger are read from the local event store; pending results resume from canonical state",

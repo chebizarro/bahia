@@ -88,7 +88,7 @@ Updates carry the record's canonical `updated_at` as `expected_updated_at`; on a
 Three fields decide where a build goes; check each when you write a policy from another one:
 
 - `branch_pattern` must match the repository's branch (`main` is not `master`).
-- `metadata.staging_environment`, when present, is an environment **name** and takes precedence over `environment_id`. Remove it, or set it to the target environment's name. A copied policy that keeps the other service's name sends the build to that service's environment.
+- `metadata.staging_environment`, when present, is an environment **name**, and a deployment follows it. It must name the same environment as `environment_id`: the daemon refuses a policy where the two differ or the name matches no environment, and says which. Leave it out unless you need it. Policies stored before this check are not re-examined until they are applied again.
 - `service_id` and `environment_id` name the service's own service and environment.
 
 A deployment that never succeeded in an environment leaves the service out of that environment's later deployments; a wrong target is corrected by fixing the policy and deploying again.
