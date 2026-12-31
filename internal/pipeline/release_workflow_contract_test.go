@@ -72,6 +72,7 @@ func runReleaseStep(t *testing.T, script, digest, inspect, mode, secret string) 
 		"docker": `#!/bin/sh
 case "$1 $2" in
   "version ") [ "$MODE" != no-runtime ] ;;
+  "build "*) printf '%s\n' "$*" > docker-build-args ;;
   "push "*) [ "$MODE" != push-failed ] ;;
   "image inspect")
     case "$MODE" in
@@ -94,7 +95,47 @@ esac
 		cmd.Env = append(cmd.Env, secret+"=must-not-leak")
 	}
 	output, err := cmd.CombinedOutput()
+	if built, readErr := os.ReadFile(filepath.Join(dir, "docker-build-args")); readErr == nil {
+		lastReleaseBuildArgs = string(built)
+	}
 	return string(output), err
+}
+
+// lastReleaseBuildArgs is the argument list of the last `docker build` a
+// release step ran against the stand-in.
+var lastReleaseBuildArgs string
+
+// Bahia binds one immutable artifact, a digest, to one service and refuses a
+// second registration of it. Both workflows build the same Dockerfile with the
+// same arguments, which gives the same digest whenever the layer cache is
+// warm; the service whose result arrives second is then never deployed. The
+// sidecar's build carries a label the backend's does not, so the two images
+// always differ.
+func TestRelaySidecarArtifactIsNeverTheBackendImage(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("b", 64)
+	buildArgs := func(path, step string) string {
+		t.Helper()
+		lastReleaseBuildArgs = ""
+		if output, err := runReleaseStep(t, workflowRunStep(t, path, step), digest, "registry.example/bahia@"+digest, "", ""); err != nil {
+			t.Fatalf("%s: %v: %s", path, err, output)
+		}
+		if lastReleaseBuildArgs == "" {
+			t.Fatalf("%s ran no docker build", path)
+		}
+		return lastReleaseBuildArgs
+	}
+	backend := buildArgs("../../.gitea/workflows/release.yml", "Build and publish immutable backend artifact")
+	relay := buildArgs("../../.gitea/workflows/release-relay.yml", "Build and publish the immutable artifact the relay sidecar runs from")
+	const label = "--label bahia.component=relay-sidecar"
+	if !strings.Contains(relay, label) {
+		t.Fatalf("the sidecar's build lacks %q, so it can produce the backend's digest: %s", label, relay)
+	}
+	if strings.Contains(backend, "bahia.component") {
+		t.Fatalf("the backend's build carries a component label too: %s", backend)
+	}
+	if strings.ReplaceAll(relay, " "+label, "") != backend {
+		t.Fatalf("the two builds differ in more than the label:\n backend: %s\n sidecar: %s", backend, relay)
+	}
 }
 
 func assertReleaseStepEmitsOnlyVerifiedArtifact(t *testing.T, script, digest, inspect string) {
