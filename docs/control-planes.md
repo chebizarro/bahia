@@ -116,7 +116,7 @@ by operating `mode`).
 | Org membership and roles | `org-member` records (OCK-encrypted `30900`), loaded into the daemon's TrustSet; `auth.bootstrap_owner_pubkeys` may create organizations and act as platform owners |
 | Loom workers | `loom.authorized_pubkeys` |
 | Relay write admission | the sidecar's NIP-86 policy file (`administrator_pubkeys`, allowed and banned sets) plus the intent-author set the daemon pushes with `setintentauthors` |
-| Relay read admission (protected topics) | service pubkey, NIP-86 administrators and allowed pubkeys, intent authors, `nostr.sidecar.read_auth_allowed_pubkeys` |
+| Relay read admission (protected topics) | service pubkey, NIP-86 administrators and allowed pubkeys, intent authors, `nostr.sidecar.read_auth_allowed_pubkeys`, `nostr.authorized_pubkeys` |
 | MCP and HTTP callers | NIP-98 `Authorization: Nostr <base64 event>` when `auth.enabled` is true; `Bearer` tokens are rejected with `401` |
 
 Allowlists hold 64-hex pubkeys; they are trimmed, lowercased and

@@ -30,6 +30,7 @@ import (
 //   - intent authors (TrustSet-derived, from setintentauthors)
 //   - the daemon's service pubkey
 //   - configured ReadAuthAllowedPubkeys (fleet operators)
+//   - the daemon's authorized operators (nostr.authorized_pubkeys)
 //
 // The mode controls behaviour:
 //   - "enforce": CLOSED auth-required for unauthenticated protected-kind REQs
@@ -58,6 +59,20 @@ type readAuthPolicy struct {
 	// beyond the admin and intent-author sets. Populated from config at init.
 	extraReadersMu sync.RWMutex
 	extraReaders   map[string]bool
+}
+
+// withAuthorizedOperatorsAsReaders returns the sidecar settings with the
+// daemon's authorized operators (nostr.authorized_pubkeys) added to the
+// reader list. A key the daemon obeys may read what the daemon publishes.
+// Without this the two lists are kept by hand in the same file, and a
+// rewrite that fills one and leaves the other empty locks the owner out of
+// the dashboard while the daemon still takes his intents.
+func withAuthorizedOperatorsAsReaders(nostrCfg config.NostrConfig) config.RelaySidecarConfig {
+	cfg := nostrCfg.Sidecar
+	readers := make([]string, 0, len(cfg.ReadAuthAllowedPubkeys)+len(nostrCfg.AuthorizedPubkeys))
+	readers = append(readers, cfg.ReadAuthAllowedPubkeys...)
+	cfg.ReadAuthAllowedPubkeys = append(readers, nostrCfg.AuthorizedPubkeys...)
+	return cfg
 }
 
 func newReadAuthPolicy(cfg config.RelaySidecarConfig, admission *policy, logger *zap.Logger) *readAuthPolicy {

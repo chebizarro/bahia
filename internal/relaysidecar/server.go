@@ -156,7 +156,7 @@ func New(ctx context.Context, nostrCfg config.NostrConfig, signer nostr.Signer, 
 		return nil, err
 	}
 	pol.admin = admin
-	readAuth := newReadAuthPolicy(nostrCfg.Sidecar, pol, logger)
+	readAuth := newReadAuthPolicy(withAuthorizedOperatorsAsReaders(nostrCfg), pol, logger)
 
 	var mirror *mirrorForwarder
 	if nostrCfg.Sidecar.MirrorExternal {

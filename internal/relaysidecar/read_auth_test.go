@@ -264,6 +264,31 @@ func TestReadAuthEnforce_AuthenticatedExtraReader_Succeeds(t *testing.T) {
 	assert.False(t, reject, "configured extra reader should be allowed to read protected kinds")
 }
 
+// A key the daemon obeys reads the protected records without being named a
+// second time in the sidecar's own list: with only nostr.authorized_pubkeys
+// set, the owner's dashboard was refused every protected read.
+func TestReadAuthEnforce_AuthorizedOperator_Succeeds(t *testing.T) {
+	operator, stranger := nostr.Generate(), nostr.Generate()
+	cfg := sidecarTestConfig(t)
+	cfg.Sidecar.Enabled = true
+	cfg.Sidecar.PublicURL = "ws://localhost:3334"
+	cfg.Sidecar.ReadAuthMode = config.ReadAuthModeEnforce
+	cfg.Sidecar.ReadAuthAllowedPubkeys = nil
+	cfg.AuthorizedPubkeys = []string{operator.Public().Hex()}
+
+	server, err := New(t.Context(), cfg, localSigner(t, nostr.Generate()), zap.NewNop())
+	require.NoError(t, err)
+	defer closeSidecarTest(t, server)
+
+	filter := nostr.Filter{Kinds: []nostr.Kind{30900}}
+	reject, _ := server.readAuth.checkReadAuth(khatru.ForceSetAuthed(context.Background(), operator.Public()), filter)
+	assert.False(t, reject, "an authorized operator should be allowed to read protected kinds")
+	reject, reason := server.readAuth.checkReadAuth(khatru.ForceSetAuthed(context.Background(), stranger.Public()), filter)
+	assert.True(t, reject, "a key in neither list stays refused")
+	assert.Contains(t, reason, "restricted")
+	assert.Empty(t, cfg.Sidecar.ReadAuthAllowedPubkeys, "the caller's configuration is not changed")
+}
+
 func TestReadAuthEnforce_PublicKind_StaysOpen(t *testing.T) {
 	server, _, _ := testSidecarForReadAuth(t, config.ReadAuthModeEnforce)
 	defer closeSidecarTest(t, server)

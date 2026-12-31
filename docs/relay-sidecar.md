@@ -160,8 +160,10 @@ What is protected is decided per filter in
   and Loom families, documentation `30023` and intents therefore need AUTH.
 
 Admitted readers are the service pubkey (the `nostr.signer` identity), NIP-86
-administrators and allowed pubkeys, the intent-author set, and
-`read_auth_allowed_pubkeys`. Any service that subscribes to a protected topic
+administrators and allowed pubkeys, the intent-author set,
+`read_auth_allowed_pubkeys`, and the daemon's authorized operators
+(`nostr.authorized_pubkeys`): a key the daemon obeys may read what it
+publishes, so the owner is not named twice. Any service that subscribes to a protected topic
 with its own key must be listed: a separate SoulFactory controller key,
 pinned runtime pubkeys, Loom workers reading job kinds, the Hive-CI runner.
 The DNS agent (`dns-zone-sync`), the FIPS bridge (`dns-endpoint`) and
