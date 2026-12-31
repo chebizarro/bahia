@@ -1,6 +1,7 @@
 package localstore
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -189,7 +190,7 @@ func TestPruneExpiredEventsHonoursNIP40OnEveryKind(t *testing.T) {
 		_, err := store.SaveEvent(ev)
 		require.NoError(t, err)
 	}
-	removed, err := store.PruneExpiredEvents(now)
+	removed, err := store.PruneExpiredEvents(context.Background(), now)
 	require.NoError(t, err)
 	require.Equal(t, 2, removed)
 	var held []nostr.ID
@@ -197,7 +198,7 @@ func TestPruneExpiredEventsHonoursNIP40OnEveryKind(t *testing.T) {
 		held = append(held, ev.ID)
 	}
 	require.ElementsMatch(t, []nostr.ID{liveTombstone.ID, noExpiry.ID, malformed.ID}, held)
-	removed, err = store.PruneExpiredEvents(now.Add(time.Second))
+	removed, err = store.PruneExpiredEvents(context.Background(), now.Add(time.Second))
 	require.NoError(t, err)
 	require.Equal(t, 1, removed, "the deadline is inclusive")
 }
@@ -235,4 +236,37 @@ func TestPruneRegularEventsRetainsAssistantCheckpointEvidence(t *testing.T) {
 	require.True(t, reopened.hasLocked(pending.ID), "pre-OK evidence can only trigger refusal")
 	require.False(t, reopened.hasLocked(other.ID))
 	require.Error(t, reopened.DeleteEvent(root.ID), "committed checkpoint cannot be removed")
+}
+
+// One prune runs per store at a time: a second caller returns at once and
+// leaves the work to the first. A prune stops when its context ends.
+func TestPruneRegularEventsRunsOnceAtATimeAndStopsWithItsContext(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "events.bolt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	for i := 0; i < 6; i++ {
+		ev := nostr.Event{Kind: 1, CreatedAt: nostr.Timestamp(100 + i), Content: "old"}
+		ev.ID[0], ev.ID[20] = byte(i+1), byte(i+1)
+		if _, err := store.SaveEvent(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cutoff := time.Unix(1000, 0)
+
+	store.shared.pruning.Store(true)
+	if removed, err := store.PruneRegularEvents(cutoff); err != nil || removed != 0 {
+		t.Fatalf("prune while another runs = %d, %v; want it to leave the work to the other", removed, err)
+	}
+	store.shared.pruning.Store(false)
+
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if removed, err := store.PruneRegularEventsContext(ended, cutoff); err != nil || removed != 0 {
+		t.Fatalf("prune with an ended context = %d, %v; want it to stop before removing anything", removed, err)
+	}
+	if removed, err := store.PruneRegularEvents(cutoff); err != nil || removed != 6 {
+		t.Fatalf("prune = %d, %v; want all 6 removed, and the flag released by the earlier calls", removed, err)
+	}
 }

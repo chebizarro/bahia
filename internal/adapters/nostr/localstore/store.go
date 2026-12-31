@@ -128,6 +128,8 @@ type sharedStore struct {
 	// must not interleave with another save of the same id or coordinate.
 	saveMu       sync.Mutex
 	evidenceHold atomic.Bool
+	// pruning is set while a PruneRegularEvents runs on this store.
+	pruning atomic.Bool
 }
 
 var openStores = struct {
@@ -502,9 +504,24 @@ func (s *Store) SetEvidenceHold(active bool) { s.shared.evidenceHold.Store(activ
 // new by an ordinary resume. NIP-09 deletion requests are kept: they are
 // tombstones for state that never expires, reconciled in full like it.
 func (s *Store) PruneRegularEvents(cutoff time.Time) (int, error) {
+	return s.PruneRegularEventsContext(context.Background(), cutoff)
+}
+
+// PruneRegularEventsContext is PruneRegularEvents that stops, returning what
+// it removed so far, when ctx ends.
+//
+// One prune runs per store at a time. Every handle of a store would remove
+// the same events, and each removal is its own synced write: on a slow disk a
+// few hundred of them take minutes. A caller that finds a prune under way
+// returns at once with nothing removed; the one running does the work.
+func (s *Store) PruneRegularEventsContext(ctx context.Context, cutoff time.Time) (int, error) {
 	if s.shared.evidenceHold.Load() {
 		return 0, nil
 	}
+	if !s.shared.pruning.CompareAndSwap(false, true) {
+		return 0, nil
+	}
+	defer s.shared.pruning.Store(false)
 	until := nostr.Timestamp(cutoff.Unix())
 	if until <= 0 {
 		return 0, nil
@@ -516,7 +533,7 @@ func (s *Store) PruneRegularEvents(cutoff time.Time) (int, error) {
 		}
 	}
 	for i, id := range expired {
-		if s.shared.evidenceHold.Load() {
+		if s.shared.evidenceHold.Load() || ctx.Err() != nil {
 			return i, nil
 		}
 		if err := s.DeleteEvent(id); err != nil {
@@ -556,19 +573,23 @@ func assistantCheckpointEvent(ev nostr.Event) bool {
 // run) leave the store as it leaves the relay sidecar's
 // retention sweep; without it, latest-wins coordinates would stay for good.
 // Events without a parsable expiration are kept.
-func (s *Store) PruneExpiredEvents(now time.Time) (int, error) {
+// It stops, returning what it removed so far, when ctx ends.
+func (s *Store) PruneExpiredEvents(ctx context.Context, now time.Time) (int, error) {
 	if s.shared.evidenceHold.Load() {
 		return 0, nil
 	}
 	deadline := now.Unix()
 	var expired []nostr.ID
 	for ev := range s.QueryEvents(nostr.Filter{}) {
+		if ctx.Err() != nil {
+			return 0, nil
+		}
 		if expiresAt, ok := expirationOf(ev); ok && expiresAt <= deadline {
 			expired = append(expired, ev.ID)
 		}
 	}
 	for i, id := range expired {
-		if s.shared.evidenceHold.Load() {
+		if s.shared.evidenceHold.Load() || ctx.Err() != nil {
 			return i, nil
 		}
 		if err := s.DeleteEvent(id); err != nil {

@@ -64,9 +64,6 @@ func (s *Subscriber) Run(ctx context.Context) error {
 			observer.ObserveSubscriptionEnd()
 		}
 	}()
-	s.pruneStore()
-	lastPrune := s.now()
-
 	runCtx, cancel := context.WithCancel(ctx)
 	inbound := make(chan inboundItem, 256)
 	var workers sync.WaitGroup
@@ -74,6 +71,17 @@ func (s *Subscriber) Run(ctx context.Context) error {
 		cancel()
 		workers.Wait()
 	}()
+	// Pruning runs beside the sync, never in front of it or inside its
+	// delivery loop: it can take minutes on a slow disk. See ProcessSync.Run.
+	pruneBeside := func() {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			s.pruneStore(runCtx)
+		}()
+	}
+	pruneBeside()
+	lastPrune := s.now()
 	connected, stopConnectedNotify := s.pool.NotifyRelayConnected()
 	defer stopConnectedNotify()
 	removed, stopRemovedNotify := s.pool.NotifyRelayRemoved()
@@ -136,7 +144,7 @@ func (s *Subscriber) Run(ctx context.Context) error {
 					zap.Strings("relays", s.pool.URLs()))
 			}
 			if item.op == opCaughtUp && s.now().Sub(lastPrune) >= regularRetentionPruneInterval {
-				s.pruneStore()
+				pruneBeside()
 				lastPrune = s.now()
 			}
 			if s.trace != nil {
@@ -325,8 +333,8 @@ func (s *Subscriber) markCaughtUp() {
 	s.logger.Info("inbound sync caught up with stored events", zap.Ints("kinds", s.kinds))
 }
 
-func (s *Subscriber) pruneStore() {
-	removed, err := s.store.PruneRegularEvents(s.now().Add(-defaultInboundRegularRetention))
+func (s *Subscriber) pruneStore(ctx context.Context) {
+	removed, err := s.store.PruneRegularEventsContext(ctx, s.now().Add(-defaultInboundRegularRetention))
 	if err != nil {
 		s.logger.Warn("prune local event store failed", zap.Error(err))
 		return
@@ -336,7 +344,7 @@ func (s *Subscriber) pruneStore() {
 	}
 	// NIP-40: expired events of any kind leave the store on the same pass
 	// (retired run tombstones, expired status records).
-	expired, err := s.store.PruneExpiredEvents(s.now())
+	expired, err := s.store.PruneExpiredEvents(ctx, s.now())
 	if err != nil {
 		s.logger.Warn("prune expired local events failed", zap.Error(err))
 		return

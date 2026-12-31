@@ -488,10 +488,10 @@ func TestSecurityCanonicalRetiredRunIsTombstonedAndExpires(t *testing.T) {
 	require.True(t, isTombstoneTags(held[0].Tags))
 	require.Equal(t, strconv.FormatInt(expiresAt.Unix(), 10), tagValue(held[0].Tags, "expiration"))
 
-	removed, err := daemon.store.PruneExpiredEvents(expiresAt.Add(-time.Minute))
+	removed, err := daemon.store.PruneExpiredEvents(context.Background(), expiresAt.Add(-time.Minute))
 	require.NoError(t, err)
 	require.Zero(t, removed, "the tombstone stays until it expires")
-	removed, err = daemon.store.PruneExpiredEvents(expiresAt)
+	removed, err = daemon.store.PruneExpiredEvents(context.Background(), expiresAt)
 	require.NoError(t, err)
 	require.Equal(t, 1, removed, "the expired tombstone leaves the store")
 }

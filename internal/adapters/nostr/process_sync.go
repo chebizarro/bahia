@@ -109,7 +109,7 @@ func (p *ProcessSync) Run(ctx context.Context, filters []nostr.Filter) error {
 	if retention <= 0 {
 		retention = defaultInboundRegularRetention
 	}
-	prune := func() {
+	prune := func(ctx context.Context) {
 		cutoff := worker.now().Add(-retention)
 		if reconcile.present {
 			if reconcile.floor <= 0 {
@@ -120,7 +120,7 @@ func (p *ProcessSync) Run(ctx context.Context, filters []nostr.Filter) error {
 			}
 		}
 		began := time.Now()
-		removed, err := p.Store.PruneRegularEvents(cutoff)
+		removed, err := p.Store.PruneRegularEventsContext(ctx, cutoff)
 		took := time.Since(began)
 		if err != nil {
 			logger.Warn("prune local event store failed", zap.Duration("took", took), zap.Error(err))
@@ -128,11 +128,7 @@ func (p *ProcessSync) Run(ctx context.Context, filters []nostr.Filter) error {
 			logger.Info("pruned expired regular events from the local event store", zap.Int("removed", removed), zap.Duration("took", took))
 		}
 	}
-	// Catch-up, and with it readiness, starts only after this first prune:
-	// the two lines bracket it, so a slow start shows where the time went.
 	logger.Info("process sync starting", zap.Int("relays", len(urls)))
-	prune()
-	lastPrune := worker.now()
 
 	runCtx, cancel := context.WithCancel(ctx)
 	items := make(chan inboundItem, 256)
@@ -141,6 +137,19 @@ func (p *ProcessSync) Run(ctx context.Context, filters []nostr.Filter) error {
 		cancel()
 		workers.Wait()
 	}()
+	// Pruning is housekeeping and can take minutes on a slow disk (each
+	// removal is a synced write). It runs beside the sync, never in front of
+	// it: catch-up, and with it readiness, does not wait for it, and neither
+	// does the delivery of events. It stops when the sync does.
+	pruneBeside := func() {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			prune(runCtx)
+		}()
+	}
+	pruneBeside()
+	lastPrune := worker.now()
 	if len(reconcile.live) > 0 {
 		// Opened before any catch-up starts, so an event is either stored
 		// before it (and reconciled) or delivered here.
@@ -178,7 +187,7 @@ func (p *ProcessSync) Run(ctx context.Context, filters []nostr.Filter) error {
 					p.RelayCaughtUp(item.relay)
 				}
 				if worker.now().Sub(lastPrune) >= regularRetentionPruneInterval {
-					prune()
+					pruneBeside()
 					lastPrune = worker.now()
 				}
 			case opRelayGone:
