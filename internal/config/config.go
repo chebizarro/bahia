@@ -1422,6 +1422,13 @@ type RuntimeConfig struct {
 	KubeConfig    string          `koanf:"kube_config" secret:"false"`
 	VM            RuntimeVMConfig `koanf:"vm"`
 
+	// KeepImages is how many images of a service's repository that no
+	// container uses stay on the host after a successful deploy of it, as the
+	// way back to an earlier release without a registry. Older unused images
+	// of that repository are removed; images in use never are. A negative
+	// value keeps every image.
+	KeepImages int `koanf:"keep_images" secret:"false"`
+
 	// Environment-targeted fields.
 	Default      RuntimeTargetConfig              `koanf:"default"`
 	Environments map[string]RuntimeTargetConfig   `koanf:"environments"`
@@ -1862,6 +1869,7 @@ func Defaults() *Config {
 		Runtime: RuntimeConfig{
 			Type:         "docker",
 			DockerHost:   "unix:///var/run/docker.sock",
+			KeepImages:   3,
 			Environments: map[string]RuntimeTargetConfig{},
 			Endpoints:    map[string]RuntimeEndpointConfig{},
 		},

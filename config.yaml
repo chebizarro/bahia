@@ -80,6 +80,10 @@ reconcile:
 runtime:
   type: docker
   docker_host: "unix:///var/run/docker.sock"
+  # After a successful deploy, keep this many unused images of the service's
+  # repository on the host and remove its older unused ones. Images a container
+  # uses are never removed. A negative value keeps every image.
+  keep_images: 3
   endpoints: {}
   environments: {}
 

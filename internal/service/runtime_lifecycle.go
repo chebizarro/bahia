@@ -101,10 +101,20 @@ type RuntimeLifecycleService struct {
 	secretValues   SecretValues
 	healthTimeout  time.Duration
 	healthInterval time.Duration
+	// keepImages is how many unused images of a service's repository stay on
+	// the host after a deploy of it; negative keeps them all.
+	keepImages int
 }
 
 // RuntimeLifecycleOption configures runtime lifecycle behavior.
 type RuntimeLifecycleOption func(*RuntimeLifecycleService)
+
+// WithRuntimeLifecycleImageRetention makes a successful deploy remove the
+// images of the deployed service's repository that no container uses, except
+// the keep newest of them. A negative keep removes nothing.
+func WithRuntimeLifecycleImageRetention(keep int) RuntimeLifecycleOption {
+	return func(s *RuntimeLifecycleService) { s.keepImages = keep }
+}
 
 // WithRuntimeLifecycleSecrets merges effective Bahia secrets into direct
 // deploy environment options: repo lists which secrets apply, values
@@ -172,6 +182,7 @@ func NewRuntimeLifecycleService(
 		logger:         logger,
 		healthTimeout:  defaultRuntimeHealthTimeout,
 		healthInterval: defaultRuntimeHealthInterval,
+		keepImages:     -1,
 	}
 	for _, opt := range opts {
 		opt(svc)
@@ -698,7 +709,29 @@ func (s *RuntimeLifecycleService) deployDesiredState(
 	}
 	s.publishAction(ctx, runtimeActionDeployEvent, svc, env, obs, actionData)
 	s.logDeployAction(ctx, injected, svc, env, serviceID, envID, &artifact.ID, start, "success", nil)
+	s.retainImages(ctx, rt, svc, artifact.ImageRepo)
 	return obs, nil
+}
+
+// retainImages removes the deployed service's old images from the host once
+// its deploy has succeeded. It never fails the deploy: the service runs, and
+// an image left behind is only space.
+func (s *RuntimeLifecycleService) retainImages(ctx context.Context, rt runtime.Runtime, svc *domain.Service, repo string) {
+	retainer, ok := rt.(runtime.ImageRetainer)
+	if !ok || s.keepImages < 0 || strings.TrimSpace(repo) == "" {
+		return
+	}
+	done, err := retainer.RetainImages(ctx, repo, s.keepImages)
+	if err != nil {
+		s.logger.Warn("image retention failed", zap.String("service", svc.Name), zap.String("image_repo", repo), zap.Error(err))
+		return
+	}
+	if done.Removed == 0 && len(done.Refused) == 0 {
+		return
+	}
+	s.logger.Info("image retention: removed the service's unused old images",
+		zap.String("service", svc.Name), zap.String("image_repo", repo), zap.Int("kept_unused", s.keepImages),
+		zap.Int("removed", done.Removed), zap.Strings("refused", done.Refused))
 }
 
 func (s *RuntimeLifecycleService) observeDeploymentHealth(

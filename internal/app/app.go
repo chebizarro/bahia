@@ -669,6 +669,7 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 		var runtimeApplyLockOpts []service.RuntimeLifecycleOption
 		runtimeApplyLockOpts = append(runtimeApplyLockOpts, service.WithRuntimeLifecycleSecrets(secretRepo, secretResolver))
 		runtimeApplyLockOpts = append(runtimeApplyLockOpts, service.WithRuntimeLifecycleDeploymentUnits(deploymentUnitRepo))
+		runtimeApplyLockOpts = append(runtimeApplyLockOpts, service.WithRuntimeLifecycleImageRetention(cfg.Runtime.KeepImages))
 		if runtimeApplyLock != nil {
 			runtimeApplyLockOpts = append(runtimeApplyLockOpts, service.WithRuntimeApplyLock(runtimeApplyLock))
 		}

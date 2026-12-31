@@ -152,6 +152,16 @@ runtime:
       docker_host: unix:///var/run/docker.sock
 ```
 
+Every deploy pulls an image, and an image pulled by digest is never "dangling",
+so `docker image prune` does not remove it. After a successful deploy on a
+Compose runtime Bahia therefore removes the unused images of the deployed
+service's repository except the `runtime.keep_images` most recently created
+(default 3), which stay as the way back to an earlier release without a
+registry. An image that any container uses, running or stopped, is never
+removed, nor is one that also carries a reference outside that repository, and
+removal is never forced. Set `runtime.keep_images` to a negative value to keep
+every image.
+
 Docker, Compose, Kubernetes and Podman runtimes are selected from the service
 and environment desired state. Bahia-owned Compose projects render under the
 configured `compose_dir`; generated environment files can contain resolved
