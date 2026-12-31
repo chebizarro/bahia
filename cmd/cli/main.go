@@ -264,6 +264,15 @@ func servicesCommands() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			healthCommand, _ := cmd.Flags().GetString("set-healthcheck-cmd")
+			healthInterval, _ := cmd.Flags().GetString("healthcheck-interval")
+			healthTimeout, _ := cmd.Flags().GetString("healthcheck-timeout")
+			healthStartPeriod, _ := cmd.Flags().GetString("healthcheck-start-period")
+			healthRetries, _ := cmd.Flags().GetInt("healthcheck-retries")
+			adoptedHealthcheck, err := shellHealthcheck(healthCommand, healthInterval, healthTimeout, healthStartPeriod, healthRetries)
+			if err != nil {
+				return err
+			}
 			var repository *client.RepositoryRefRequest
 			if cmd.Flags().Changed("repo-source") || cmd.Flags().Changed("repo-coordinate") || cmd.Flags().Changed("clone-url") || cmd.Flags().Changed("web-url") || cmd.Flags().Changed("ci-provider") || cmd.Flags().Changed("ci-workflow") {
 				repository = &client.RepositoryRefRequest{
@@ -280,6 +289,7 @@ func servicesCommands() *cobra.Command {
 				ID: serviceID, OrgID: orgID, Name: name, RepoURL: repoURL, Repository: repository, ArtifactRepo: artifactRepo,
 				DefaultBranch: defaultBranch, RuntimeType: runtimeType, ManagedRuntimeConfig: managed, IdempotencyKey: idempotencyKey,
 				AdoptedPublicEnvironment: adoptedEnvironment, AdoptedPublicEnvironmentRemove: unsetEnv,
+				AdoptedRestart: optionalChangedStringFlag(cmd, "set-restart"), AdoptedHealthcheck: adoptedHealthcheck,
 			})
 			if err != nil {
 				return err
@@ -303,6 +313,12 @@ func servicesCommands() *cobra.Command {
 	updateCmd.Flags().String("managed-runtime-config-file", "", "Read managed_runtime_config JSON object from this file")
 	updateCmd.Flags().StringArray("set-env", nil, "Adopted service: set a plain environment value, KEY=VALUE (repeatable); applies with the next deployment")
 	updateCmd.Flags().StringArray("unset-env", nil, "Adopted service: remove a plain environment value by KEY (repeatable)")
+	updateCmd.Flags().String("set-restart", "", "Adopted service: restart policy: no, always, unless-stopped or on-failure; applies with the next deployment")
+	updateCmd.Flags().String("set-healthcheck-cmd", "", "Adopted service: health check command, run in the container's shell; applies with the next deployment")
+	updateCmd.Flags().String("healthcheck-interval", "", "With --set-healthcheck-cmd: time between checks, for example 30s")
+	updateCmd.Flags().String("healthcheck-timeout", "", "With --set-healthcheck-cmd: time one check may take, for example 10s")
+	updateCmd.Flags().String("healthcheck-start-period", "", "With --set-healthcheck-cmd: grace time after start, for example 40s")
+	updateCmd.Flags().Int("healthcheck-retries", 0, "With --set-healthcheck-cmd: failures in a row before the container is unhealthy")
 	updateCmd.Flags().String("idempotency-key", "", "Explicit UUIDv7 intent ID for retrying the same signed intent")
 	_ = updateCmd.MarkFlagRequired("service")
 

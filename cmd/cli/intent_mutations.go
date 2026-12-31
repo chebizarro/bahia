@@ -340,6 +340,56 @@ func changeAdoptedEnvironment(svc *domain.Service, set map[string]string, remove
 	return nil
 }
 
+// changeAdoptedSupervision replaces the restart policy and the health check
+// of an adopted service and leaves the rest of what was adopted as it is. A
+// container adopted without either stays down after a crash or a reboot and
+// is replaced by a deployment before anyone knows it serves. The change
+// reaches the container with the service's next deployment.
+func changeAdoptedSupervision(svc *domain.Service, restart *string, healthcheck *domain.HealthcheckConfig) error {
+	if restart == nil && healthcheck == nil {
+		return nil
+	}
+	if svc.RuntimeConfig == nil || svc.RuntimeConfig.Adopted == nil {
+		return fmt.Errorf("service %s is not an adopted service: --set-restart and --set-healthcheck-cmd change what was adopted; a managed service takes both from --managed-runtime-config-file", svc.ID)
+	}
+	if restart != nil {
+		switch *restart {
+		case "no", "always", "unless-stopped", "on-failure":
+		default:
+			return fmt.Errorf("--set-restart %q: want no, always, unless-stopped or on-failure", *restart)
+		}
+		svc.RuntimeConfig.Adopted.Restart = *restart
+	}
+	if healthcheck != nil {
+		svc.RuntimeConfig.Adopted.Healthcheck = healthcheck
+	}
+	return nil
+}
+
+// shellHealthcheck builds the health check of --set-healthcheck-cmd: the
+// command runs in the container's shell, as a Compose string test does.
+// Timings left empty take Docker's defaults.
+func shellHealthcheck(command, interval, timeout, startPeriod string, retries int) (*domain.HealthcheckConfig, error) {
+	if strings.TrimSpace(command) == "" {
+		if interval != "" || timeout != "" || startPeriod != "" || retries != 0 {
+			return nil, fmt.Errorf("--healthcheck-interval, --healthcheck-timeout, --healthcheck-start-period and --healthcheck-retries need --set-healthcheck-cmd")
+		}
+		return nil, nil
+	}
+	for flag, value := range map[string]string{"--healthcheck-interval": interval, "--healthcheck-timeout": timeout, "--healthcheck-start-period": startPeriod} {
+		if value == "" {
+			continue
+		}
+		if d, err := time.ParseDuration(value); err != nil || d <= 0 {
+			return nil, fmt.Errorf("%s %q: want a positive duration such as 30s", flag, value)
+		}
+	}
+	if retries < 0 {
+		return nil, fmt.Errorf("--healthcheck-retries %d: want a positive number", retries)
+	}
+	return &domain.HealthcheckConfig{Test: []string{"CMD-SHELL", command}, Interval: interval, Timeout: timeout, StartPeriod: startPeriod, Retries: retries}, nil
+}
+
 // environmentAssignments reads repeated KEY=VALUE flags. The value is taken
 // as written, including any further "=".
 func environmentAssignments(assignments []string) (map[string]string, error) {
@@ -428,6 +478,9 @@ func runServiceUpdateIntent(cmd *cobra.Command, req client.UpdateServiceNostrReq
 		svc.RuntimeConfig = &domain.ServiceRuntimeConfig{Managed: req.ManagedRuntimeConfig}
 	}
 	if err := changeAdoptedEnvironment(svc, req.AdoptedPublicEnvironment, req.AdoptedPublicEnvironmentRemove); err != nil {
+		return nil, err
+	}
+	if err := changeAdoptedSupervision(svc, req.AdoptedRestart, req.AdoptedHealthcheck); err != nil {
 		return nil, err
 	}
 	org, err := requireIntentOrg(svc.OrgID.String())

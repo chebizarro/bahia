@@ -128,6 +128,13 @@ bahia services stop    --org "$ORG" --service <service-id> --environment <env-id
 
 `--set-env KEY=VALUE` and `--unset-env KEY` (both repeatable) change plain environment values of an **adopted** service and leave everything else that was adopted as it is. The change is recorded on the service and reaches the container with its next deployment (`bahia services deploy`, or the next build its pipeline policy deploys). Values that are secrets are not set this way: use `bahia secrets set`. A managed service takes its environment from `--managed-runtime-config-file`. Importing the same container again with `bahia adopt` replaces the recorded values with the container's.
 
+`--set-restart POLICY` (`no`, `always`, `unless-stopped`, `on-failure`) and `--set-healthcheck-cmd COMMAND` replace the restart policy and the health check of an **adopted** service, for a container that was adopted without them. The command runs in the container's shell; `--healthcheck-interval`, `--healthcheck-timeout`, `--healthcheck-start-period` and `--healthcheck-retries` set its timings and otherwise Docker's defaults apply. Like `--set-env`, both reach the container with the service's next deployment.
+
+```bash
+bahia services update --org "$ORG" --service <service-id> --set-restart unless-stopped \
+  --set-healthcheck-cmd 'curl -f http://127.0.0.1:3337/health' --healthcheck-interval 30s --healthcheck-retries 3
+```
+
 ### app
 
 ```bash

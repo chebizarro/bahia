@@ -88,7 +88,11 @@ type UpdateServiceNostrRequest struct {
 	// leave every other value as it is.
 	AdoptedPublicEnvironment       map[string]string `json:"adopted_public_environment,omitempty"`
 	AdoptedPublicEnvironmentRemove []string          `json:"adopted_public_environment_remove,omitempty"`
-	IdempotencyKey                 string            `json:"idempotency_key,omitempty"`
+	// AdoptedRestart and AdoptedHealthcheck replace the restart policy and the
+	// health check of an adopted service; nil leaves each as it was adopted.
+	AdoptedRestart     *string                   `json:"adopted_restart,omitempty"`
+	AdoptedHealthcheck *domain.HealthcheckConfig `json:"adopted_healthcheck,omitempty"`
+	IdempotencyKey     string                    `json:"idempotency_key,omitempty"`
 }
 
 // ServiceCommandResult is the terminal acknowledgment for signer-first service mutations.

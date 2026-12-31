@@ -64,3 +64,44 @@ func TestEnvironmentAssignments(t *testing.T) {
 	_, err = environmentAssignments([]string{"A=1", "A=2"})
 	require.ErrorContains(t, err, "names A twice")
 }
+
+func TestChangeAdoptedSupervisionReplacesOnlyWhatIsGiven(t *testing.T) {
+	svc := adoptedServiceWith(map[string]string{"PORT": "3337"})
+	svc.RuntimeConfig.Adopted.Restart = "no"
+	unlessStopped := "unless-stopped"
+
+	require.NoError(t, changeAdoptedSupervision(svc, &unlessStopped, nil))
+	require.Equal(t, "unless-stopped", svc.RuntimeConfig.Adopted.Restart)
+	require.Nil(t, svc.RuntimeConfig.Adopted.Healthcheck)
+
+	healthcheck, err := shellHealthcheck("curl -f http://127.0.0.1:3337/health", "30s", "10s", "40s", 3)
+	require.NoError(t, err)
+	require.NoError(t, changeAdoptedSupervision(svc, nil, healthcheck))
+	require.Equal(t, &domain.HealthcheckConfig{Test: []string{"CMD-SHELL", "curl -f http://127.0.0.1:3337/health"},
+		Interval: "30s", Timeout: "10s", StartPeriod: "40s", Retries: 3}, svc.RuntimeConfig.Adopted.Healthcheck)
+	require.Equal(t, "unless-stopped", svc.RuntimeConfig.Adopted.Restart)
+	require.Equal(t, map[string]string{"PORT": "3337"}, svc.RuntimeConfig.Adopted.Environment)
+	require.Equal(t, []string{"/data:/data"}, svc.RuntimeConfig.Adopted.Volumes)
+}
+
+func TestChangeAdoptedSupervisionRefusals(t *testing.T) {
+	sometimes, always := "sometimes", "always"
+	require.ErrorContains(t, changeAdoptedSupervision(adoptedServiceWith(nil), &sometimes, nil), "want no, always, unless-stopped or on-failure")
+	managed := &domain.Service{RuntimeConfig: &domain.ServiceRuntimeConfig{Managed: &domain.ManagedRuntimeConfig{}}}
+	require.ErrorContains(t, changeAdoptedSupervision(managed, &always, nil), "is not an adopted service")
+	require.NoError(t, changeAdoptedSupervision(managed, nil, nil))
+}
+
+func TestShellHealthcheck(t *testing.T) {
+	none, err := shellHealthcheck("", "", "", "", 0)
+	require.NoError(t, err)
+	require.Nil(t, none)
+
+	for name, build := range map[string]func() error{
+		"need --set-healthcheck-cmd": func() error { _, err := shellHealthcheck("", "30s", "", "", 0); return err },
+		"want a positive duration":   func() error { _, err := shellHealthcheck("true", "soon", "", "", 0); return err },
+		"want a positive number":     func() error { _, err := shellHealthcheck("true", "", "", "", -1); return err },
+	} {
+		require.ErrorContains(t, build(), name)
+	}
+}
