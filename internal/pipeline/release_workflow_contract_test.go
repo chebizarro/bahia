@@ -34,10 +34,70 @@ func workflowRunStep(t *testing.T, path, name string) string {
 	return ""
 }
 
+// Both release workflows build the backend image; one reports it for the
+// backend service, the other for the relay sidecar that runs from it.
 func TestReleaseWorkflowEmitsOnlyVerifiedArtifact(t *testing.T) {
-	script := workflowRunStep(t, "../../.gitea/workflows/release.yml", "Build and publish immutable backend artifact")
-	sha := strings.Repeat("a", 40)
 	digest := "sha256:" + strings.Repeat("b", 64)
+	other := "other.example/bahia@sha256:" + strings.Repeat("c", 64)
+	t.Run("backend", func(t *testing.T) {
+		script := workflowRunStep(t, "../../.gitea/workflows/release.yml", "Build and publish immutable backend artifact")
+		assertReleaseStepEmitsOnlyVerifiedArtifact(t, script, digest, "registry.example/bahia@"+digest)
+	})
+	t.Run("relay sidecar", func(t *testing.T) {
+		script := workflowRunStep(t, "../../.gitea/workflows/release-relay.yml", "Build and publish the immutable artifact the relay sidecar runs from")
+		// The image carries another repository's digest first; the artifact
+		// must name this repository's.
+		assertReleaseStepEmitsOnlyVerifiedArtifact(t, script, digest, other+"\n"+"registry.example/bahia@"+digest)
+		t.Run("only another repository's digest", func(t *testing.T) {
+			output, err := runReleaseStep(t, script, digest, other, "", "")
+			if err != nil {
+				t.Fatalf("error=%v output=%s", err, output)
+			}
+			assertArtifactMarker(t, output, "registry.example/bahia", "master-aaaaaaa", digest)
+		})
+	})
+}
+
+// runReleaseStep runs a release workflow's build step against stand-ins for
+// git and docker. inspect is what `docker image inspect` prints for the image;
+// the registry (`docker buildx imagetools`) always answers digest.
+func runReleaseStep(t *testing.T, script, digest, inspect, mode, secret string) (string, error) {
+	t.Helper()
+	sha := strings.Repeat("a", 40)
+	dir := t.TempDir()
+	for name, contents := range map[string]string{
+		// Hive CI checks out a commit and passes its ID as LOOM_CI_REF;
+		// the workflow asks the server for the tip of master.
+		"git": "#!/bin/sh\nif [ \"$1\" = ls-remote ] && [ \"$MODE\" = not-tip ]; then printf 'cccccccccccccccccccccccccccccccccccccccc\\trefs/heads/master\\n'; elif [ \"$MODE\" = wrong-checkout ] && [ \"$2\" != HEAD ]; then echo wrong; else echo \"$SHA\"; fi\n",
+		"docker": `#!/bin/sh
+case "$1 $2" in
+  "version ") [ "$MODE" != no-runtime ] ;;
+  "push "*) [ "$MODE" != push-failed ] ;;
+  "image inspect")
+    case "$MODE" in
+      fallback) exit 1 ;;
+      bad-digest) echo "$IMAGE_REPO@sha256:invalid" ;;
+      *) printf '%s\n' "$INSPECT" ;;
+    esac ;;
+  "buildx imagetools") echo "$DIGEST" ;;
+esac
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(contents), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("bash", "-c", script)
+	cmd.Dir = dir
+	cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin", "SHA=" + sha, "DIGEST=" + digest, "INSPECT=" + inspect, "MODE=" + mode, "IMAGE_REPO=registry.example/bahia", "LOOM_CI_REF=" + sha}
+	if secret != "" {
+		cmd.Env = append(cmd.Env, secret+"=must-not-leak")
+	}
+	output, err := cmd.CombinedOutput()
+	return string(output), err
+}
+
+func assertReleaseStepEmitsOnlyVerifiedArtifact(t *testing.T, script, digest, inspect string) {
 	for _, tc := range []struct {
 		name, mode, secret string
 		success            bool
@@ -53,49 +113,20 @@ func TestReleaseWorkflowEmitsOnlyVerifiedArtifact(t *testing.T) {
 		{name: "result signer secret", secret: "HIVE_CI_NSEC"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			for name, contents := range map[string]string{
-				// Hive CI checks out a commit and passes its ID as LOOM_CI_REF;
-				// the workflow asks the server for the tip of master.
-				"git": "#!/bin/sh\nif [ \"$1\" = ls-remote ] && [ \"$MODE\" = not-tip ]; then printf 'cccccccccccccccccccccccccccccccccccccccc\\trefs/heads/master\\n'; elif [ \"$MODE\" = wrong-checkout ] && [ \"$2\" != HEAD ]; then echo wrong; else echo \"$SHA\"; fi\n",
-				"docker": `#!/bin/sh
-case "$1 $2" in
-  "version ") [ "$MODE" != no-runtime ] ;;
-  "push "*) [ "$MODE" != push-failed ] ;;
-  "image inspect")
-    case "$MODE" in
-      fallback) exit 1 ;;
-      bad-digest) echo repo@sha256:invalid ;;
-      *) echo "repo@$DIGEST" ;;
-    esac ;;
-  "buildx imagetools") echo "$DIGEST" ;;
-esac
-`,
-			} {
-				if err := os.WriteFile(filepath.Join(dir, name), []byte(contents), 0o700); err != nil {
-					t.Fatal(err)
-				}
-			}
-			cmd := exec.Command("bash", "-c", script)
-			cmd.Dir = dir
-			cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin", "SHA=" + sha, "DIGEST=" + digest, "MODE=" + tc.mode, "IMAGE_REPO=registry.example/bahia", "LOOM_CI_REF=" + sha}
-			if tc.secret != "" {
-				cmd.Env = append(cmd.Env, tc.secret+"=must-not-leak")
-			}
-			output, err := cmd.CombinedOutput()
+			output, err := runReleaseStep(t, script, digest, inspect, tc.mode, tc.secret)
 			if (err == nil) != tc.success {
 				t.Fatalf("success=%t error=%v output=%s", tc.success, err, output)
 			}
-			if strings.Contains(string(output), "must-not-leak") {
+			if strings.Contains(output, "must-not-leak") {
 				t.Fatal("workflow leaked a credential")
 			}
 			if !tc.success {
-				if strings.Contains(string(output), "BAHIA_ARTIFACT=") {
+				if strings.Contains(output, "BAHIA_ARTIFACT=") {
 					t.Fatalf("failed build advertised artifact: %s", output)
 				}
 				return
 			}
-			assertArtifactMarker(t, string(output), "registry.example/bahia", "master-aaaaaaa", digest)
+			assertArtifactMarker(t, output, "registry.example/bahia", "master-aaaaaaa", digest)
 		})
 	}
 }
