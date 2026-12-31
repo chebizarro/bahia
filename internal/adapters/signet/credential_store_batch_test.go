@@ -80,37 +80,10 @@ func TestCredentialStoreResolvesInOneRoundTripOnceLabelAndVersionAreKnown(t *tes
 // exhaust the priority burst; a failure returns no value and names the
 // failing request.
 func TestCredentialStoreResolveAllIsPacedAndAllOrNothing(t *testing.T) {
-	relayURL := recipientAuthRelay(t, relayOptions{})
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	vault := startFakeVault(t, ctx, relayURL)
-	client := nostr.Generate()
-	vault.provisioners[client.Public()] = true
-	vault.grants["bahia-vault"] = client.Public()
-	generous := nostrout.PurposeBudget{RatePerMinute: 600_000, Burst: 100_000}
-	admission := nostrout.New(nostrout.Config{
-		Aggregate: generous,
-		PurposeBudgets: map[nostrout.Purpose]nostrout.PurposeBudget{
-			// Room for the reply subscription's NIP-42 AUTH only.
-			nostrout.PurposePriority: {RatePerMinute: 1, Burst: 1},
-			nostrout.PurposeBulk:     {RatePerMinute: 1200, Burst: 1},
-			nostrout.PurposeState:    generous, nostrout.PurposeGeneral: generous, nostrout.PurposeSigner: generous,
-		},
-		RelayWire: generous, RelayWirePriority: generous,
-		MaxActivePublications: 1000, MaxRelayIdentities: 1000, MaxOpaqueWaiters: 1000,
-	})
-	store, err := OpenCredentialStore(ctx, CredentialStoreConfig{SignetPubkey: vault.key.Public(), Relays: []string{relayURL}, ClientKey: client,
-		Owner: "bahia-vault", RequestTimeout: 20 * time.Second, OutboundAdmission: admission}, zap.NewNop())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(store.Close)
+	// Priority has room for the reply subscription's NIP-42 AUTH only.
+	ctx, vault, store := openPacedStore(t, nostrout.PurposeBudget{RatePerMinute: 1, Burst: 1}, 1200, 20*time.Second)
 	scope := secretstore.Scope{OrgID: uuid.New(), ServiceID: uuid.New()}
-	var reqs []secretstore.Request
-	for _, name := range []string{"A", "B", "C"} {
-		id := vault.put("bahia-vault", scope.LabelPrefix()+name, 1, "active", "value-"+name)
-		reqs = append(reqs, secretstore.Request{Ref: ref(id, 1), Scope: scope})
-	}
+	reqs := putCredentials(vault, scope, "A", "B", "C")
 
 	values, err := store.ResolveAll(ctx, reqs)
 	if err != nil {
@@ -225,4 +198,72 @@ func TestCredentialStoreResolveAllOverlapsRepliesOnSharedSession(t *testing.T) {
 	if err := <-result; err != nil {
 		t.Fatal(err)
 	}
+}
+
+// The bulk lane paces a batch's gift wraps, so the later requests of a batch
+// queue for longer than one request timeout before they are sent. The
+// timeout is for Signet's answer, counted from when a relay accepted the
+// request: a service with more secrets than the lane carries in one timeout
+// still gets all of them.
+func TestCredentialStoreResolveAllOutlastsOneRequestTimeoutWhilePaced(t *testing.T) {
+	// The lane carries 200 gift wraps a minute; a request waits 700 ms for
+	// its answer, so the third request onwards is sent after that.
+	ctx, vault, store := openPacedStore(t, generousBudget, 200, 700*time.Millisecond)
+	scope := secretstore.Scope{OrgID: uuid.New(), ServiceID: uuid.New()}
+	names := []string{"A", "B", "C", "D", "E", "F"}
+	reqs := putCredentials(vault, scope, names...)
+
+	values, err := store.ResolveAll(ctx, reqs)
+	if err != nil {
+		t.Fatalf("ResolveAll of %d secrets on a paced lane: %v", len(reqs), err)
+	}
+	defer secretstore.ZeroizeAll(values)
+	for i, name := range names {
+		if got := string(values[i].Bytes()); got != "value-"+name {
+			t.Fatalf("value %d = %q", i, got)
+		}
+	}
+}
+
+var generousBudget = nostrout.PurposeBudget{RatePerMinute: 600_000, Burst: 100_000}
+
+// openPacedStore opens a credential store on a fake vault whose outbound bulk
+// lane carries bulkPerMinute gift wraps a minute, one at a time.
+func openPacedStore(t *testing.T, priority nostrout.PurposeBudget, bulkPerMinute int, requestTimeout time.Duration) (context.Context, *fakeVault, *CredentialStore) {
+	t.Helper()
+	relayURL := recipientAuthRelay(t, relayOptions{})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	t.Cleanup(cancel)
+	vault := startFakeVault(t, ctx, relayURL)
+	client := nostr.Generate()
+	vault.provisioners[client.Public()] = true
+	vault.grants["bahia-vault"] = client.Public()
+	admission := nostrout.New(nostrout.Config{
+		Aggregate: generousBudget,
+		PurposeBudgets: map[nostrout.Purpose]nostrout.PurposeBudget{
+			nostrout.PurposePriority: priority,
+			nostrout.PurposeBulk:     {RatePerMinute: bulkPerMinute, Burst: 1},
+			nostrout.PurposeState:    generousBudget, nostrout.PurposeGeneral: generousBudget, nostrout.PurposeSigner: generousBudget,
+		},
+		RelayWire: generousBudget, RelayWirePriority: generousBudget,
+		MaxActivePublications: 1000, MaxRelayIdentities: 1000, MaxOpaqueWaiters: 1000,
+	})
+	store, err := OpenCredentialStore(ctx, CredentialStoreConfig{SignetPubkey: vault.key.Public(), Relays: []string{relayURL}, ClientKey: client,
+		Owner: "bahia-vault", RequestTimeout: requestTimeout, OutboundAdmission: admission}, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	return ctx, vault, store
+}
+
+// putCredentials stores one active credential "value-<name>" per name in
+// scope and returns the requests that resolve them, in order.
+func putCredentials(vault *fakeVault, scope secretstore.Scope, names ...string) []secretstore.Request {
+	reqs := make([]secretstore.Request, 0, len(names))
+	for _, name := range names {
+		id := vault.put("bahia-vault", scope.LabelPrefix()+name, 1, "active", "value-"+name)
+		reqs = append(reqs, secretstore.Request{Ref: ref(id, 1), Scope: scope})
+	}
+	return reqs
 }

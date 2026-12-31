@@ -416,8 +416,17 @@ func (s *CredentialStore) requireActiveVersion(ctx context.Context, ref domain.S
 // call sends one gift-wrapped JSON-RPC request and waits for its reply.
 func (s *CredentialStore) call(ctx context.Context, method string, params map[string]any, out any) (err error) {
 	defer func() { s.record(err) }()
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	// Inside a declared operation, admission paces each gift wrap on the bulk
+	// lane, so a request queues behind the ones before it for as long as the
+	// lane takes: the operation's own deadline bounds that. The request
+	// timeout then runs from the moment a relay accepted the request, which
+	// is what "Signet did not answer" means. Outside an operation nothing
+	// queues, and the timeout covers the whole round trip.
+	paced := nostrout.OperationFromContext(ctx) != nil
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	unanswered := time.NewTimer(s.timeout)
+	defer unanswered.Stop()
 
 	// A request is only sent once the reply subscription has caught up, so
 	// its reply cannot fall in a gap.
@@ -426,7 +435,7 @@ func (s *CredentialStore) call(ctx context.Context, method string, params map[st
 	s.mu.Unlock()
 	select {
 	case <-ready:
-	case <-ctx.Done():
+	case <-unanswered.C:
 		// The subscription's reason can name relays; it is in LastOutcome
 		// and the log, not in this caller-visible error.
 		return fmt.Errorf("%w: %w", secretstore.ErrUnavailable, errReplySubscriptionDown)
@@ -463,10 +472,14 @@ func (s *CredentialStore) call(ctx context.Context, method string, params map[st
 		results, err := s.pool.PublishWithResults(ctx, gift)
 		published <- s.publishOutcome(method, results, err)
 	}()
+	if paced {
+		// Not sent yet: the wait for the answer starts with the relay's OK.
+		unanswered.Stop()
+	}
 	for {
 		select {
 		case reply := <-replies:
-			if published != nil && nostrout.OperationFromContext(ctx) != nil {
+			if published != nil && paced {
 				// An operation admits one publication at a time: the
 				// next request of the batch waits for this one's OKs.
 				select {
@@ -480,8 +493,13 @@ func (s *CredentialStore) call(ctx context.Context, method string, params map[st
 				return perr
 			}
 			published = nil
-		case <-ctx.Done():
+			if paced {
+				unanswered.Reset(s.timeout)
+			}
+		case <-unanswered.C:
 			return fmt.Errorf("%w: Signet did not answer %s within %s", secretstore.ErrUnavailable, method, s.timeout)
+		case <-ctx.Done():
+			return fmt.Errorf("%w: %s to Signet was abandoned: %w", secretstore.ErrUnavailable, method, context.Cause(ctx))
 		}
 	}
 }
