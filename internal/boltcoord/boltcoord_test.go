@@ -199,6 +199,79 @@ func TestReplaceKeepsOnlyTheLatestVersionWhateverTheD(t *testing.T) {
 	}
 }
 
+// Writing to a coordinate with a long d does not read the author's other
+// events of that kind. It used to read every one of them on every write, and
+// a store with thousands of such records replayed its backlog for minutes.
+func TestReplaceFindsALongDWithoutReadingTheAuthorsOtherEvents(t *testing.T) {
+	backend := openTestBackend(t)
+	st := NewStore(backend, testTagBucket)
+	sk := nostr.Generate()
+	read := 0
+	routed := routedScan(st, backend)
+	counting := func(filter nostr.Filter, limit int) iter.Seq[nostr.Event] {
+		return func(yield func(nostr.Event) bool) {
+			for event := range routed(filter, limit) {
+				read++
+				if !yield(event) {
+					return
+				}
+			}
+		}
+	}
+	long := func(i int) string { return strings.Repeat("d", 110) + fmt.Sprint(i) }
+	for i := range 40 {
+		stored, err := st.Replace(counting, signed(t, sk, 30078, nostr.Timestamp(100+i), nostr.Tags{{"d", long(i)}}, "other"))
+		require.NoError(t, err)
+		require.True(t, stored)
+	}
+
+	read = 0
+	d := long(7)
+	c := NewCoordinate(30078, sk.Public(), d)
+	v2 := signed(t, sk, 30078, 500, nostr.Tags{{"d", d}}, "v2")
+	stale := signed(t, sk, 30078, 50, nostr.Tags{{"d", d}}, "stale")
+	stored, err := st.Replace(counting, v2)
+	require.NoError(t, err)
+	require.True(t, stored)
+	stored, err = st.Replace(counting, stale)
+	require.NoError(t, err)
+	require.False(t, stored, "an older version is not stored")
+	latest, ok := st.LatestVersion(counting, c)
+	require.True(t, ok)
+	require.Equal(t, v2.ID, latest.ID)
+	require.Zero(t, read, "events read through the scan for writes to one long-d coordinate")
+
+	// One version of that coordinate is held, and the other 39 are untouched.
+	require.Equal(t, []nostr.ID{v2.ID}, idsOf(Versions(routed, c, 0, unbounded)))
+	require.Len(t, slices.Collect(routed(nostr.Filter{Kinds: []nostr.Kind{30078}, Authors: []nostr.PubKey{sk.Public()}}, unbounded)), 40)
+}
+
+// Store.Versions answers as the plain function does, for every kind of d.
+func TestStoreVersionsAgreeWithThePlainScan(t *testing.T) {
+	for _, tc := range dCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := openTestBackend(t)
+			st := NewStore(backend, testTagBucket)
+			scan := routedScan(st, backend)
+			sk, other := nostr.Generate(), nostr.Generate()
+			c := NewCoordinate(tc.kind, sk.Public(), tc.d)
+			// Several versions, as a store holds them before it is collapsed,
+			// and the same d under another author and another kind.
+			for i := range 3 {
+				require.NoError(t, st.Save(signed(t, sk, tc.kind, nostr.Timestamp(100+i*10), tc.tags, fmt.Sprint(i))))
+			}
+			require.NoError(t, st.Save(signed(t, other, tc.kind, 300, tc.tags, "another author")))
+			require.NoError(t, st.Save(signed(t, sk, tc.kind+1, 300, tc.tags, "another kind")))
+			for _, q := range []struct {
+				until nostr.Timestamp
+				limit int
+			}{{0, unbounded}, {0, 1}, {115, unbounded}, {99, unbounded}} {
+				require.Equal(t, idsOf(Versions(scan, c, q.until, q.limit)), idsOf(st.Versions(scan, c, q.until, q.limit)), "until %d limit %d", q.until, q.limit)
+			}
+		})
+	}
+}
+
 func TestVersionsHonoursUntilAndLimitForUnindexedD(t *testing.T) {
 	backend := openTestBackend(t)
 	sk := nostr.Generate()

@@ -58,7 +58,7 @@ func (s *Store) MarkUndelivered(ev nostr.Event, detail string, at time.Time) (bo
 	s.shared.saveMu.Lock()
 	defer s.shared.saveMu.Unlock()
 	if ev.Kind.IsReplaceable() || ev.Kind.IsAddressable() {
-		if latest, held := boltcoord.LatestVersion(s.scan, boltcoord.CoordinateOf(ev)); held && newerThan(latest, ev) {
+		if latest, held := s.coords().LatestVersion(s.scan, boltcoord.CoordinateOf(ev)); held && newerThan(latest, ev) {
 			return false, nil
 		}
 	}

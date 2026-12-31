@@ -76,6 +76,45 @@ func (st Store) deleteID(id nostr.ID) error {
 	return nil
 }
 
+// Versions yields the stored versions of c as the package's Versions does,
+// and finds a d longer than TagIndexMaxValue through the store's tag index:
+// one index range, however many events the author has of that kind. The plain
+// function reads every one of them for such a d, on every write to the
+// coordinate. A store that holds thousands of long-d records (build results,
+// state records) spent minutes of each start replaying its backlog that way,
+// under the callers' write lock, while everything else that writes waited.
+//
+// The tag index must be complete (BuildTagIndex has run), as it is for every
+// store written through Store. An absent d tag has no index entry, so an
+// empty d is still matched by the plain function.
+func (st Store) Versions(scan Scan, c Coordinate, until nostr.Timestamp, limit int) iter.Seq[nostr.Event] {
+	if c.dIndexed() || c.D == "" {
+		return Versions(scan, c, until, limit)
+	}
+	return func(yield func(nostr.Event) bool) {
+		emitted := 0
+		for event := range st.tags.events(st.backend, "d", c.D, 0, until) {
+			if event.Kind != c.Kind || event.PubKey != c.Author || event.Tags.GetD() != c.D {
+				continue
+			}
+			if !yield(event) {
+				return
+			}
+			if emitted++; emitted >= limit {
+				return
+			}
+		}
+	}
+}
+
+// LatestVersion returns the newest stored version of c (see Store.Versions).
+func (st Store) LatestVersion(scan Scan, c Coordinate) (nostr.Event, bool) {
+	for event := range st.Versions(scan, c, 0, 1) {
+		return event, true
+	}
+	return nostr.Event{}, false
+}
+
 // Replace stores a replaceable or addressable event if it is newer than every
 // version held for its coordinate (NIP-01: higher created_at, then lower id)
 // and removes the versions it supersedes. It reports false, storing nothing,
@@ -90,7 +129,7 @@ func (st Store) Replace(scan Scan, event nostr.Event) (bool, error) {
 	if !c.dIndexed() {
 		limit = unbounded
 	}
-	current := slices.Collect(Versions(scan, c, 0, limit))
+	current := slices.Collect(st.Versions(scan, c, 0, limit))
 	if len(current) > 0 && !nostr.IsOlder(current[0], event) {
 		return false, nil
 	}
@@ -150,7 +189,7 @@ func (st Store) ApplyDeletion(ctx context.Context, scan Scan, request nostr.Even
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		for target := range Versions(scan, c, request.CreatedAt, unbounded) {
+		for target := range st.Versions(scan, c, request.CreatedAt, unbounded) {
 			add(target)
 		}
 	}
