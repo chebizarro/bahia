@@ -74,17 +74,21 @@ type CreateServiceNostrRequest struct {
 
 // UpdateServiceNostrRequest is the signer-first service/update payload.
 type UpdateServiceNostrRequest struct {
-	ID                       string                       `json:"id"`
-	OrgID                    *string                      `json:"org_id,omitempty"`
-	Name                     *string                      `json:"name,omitempty"`
-	RepoURL                  *string                      `json:"repo_url,omitempty"`
-	Repository               *RepositoryRefRequest        `json:"repository,omitempty"`
-	ArtifactRepo             *string                      `json:"artifact_repo,omitempty"`
-	DefaultBranch            *string                      `json:"default_branch,omitempty"`
-	RuntimeType              *string                      `json:"runtime_type,omitempty"`
-	ManagedRuntimeConfig     *domain.ManagedRuntimeConfig `json:"managed_runtime_config,omitempty"`
-	AdoptedPublicEnvironment map[string]string            `json:"adopted_public_environment,omitempty"`
-	IdempotencyKey           string                       `json:"idempotency_key,omitempty"`
+	ID                   string                       `json:"id"`
+	OrgID                *string                      `json:"org_id,omitempty"`
+	Name                 *string                      `json:"name,omitempty"`
+	RepoURL              *string                      `json:"repo_url,omitempty"`
+	Repository           *RepositoryRefRequest        `json:"repository,omitempty"`
+	ArtifactRepo         *string                      `json:"artifact_repo,omitempty"`
+	DefaultBranch        *string                      `json:"default_branch,omitempty"`
+	RuntimeType          *string                      `json:"runtime_type,omitempty"`
+	ManagedRuntimeConfig *domain.ManagedRuntimeConfig `json:"managed_runtime_config,omitempty"`
+	// AdoptedPublicEnvironment sets plain environment values of an adopted
+	// service; AdoptedPublicEnvironmentRemove names the ones to drop. Both
+	// leave every other value as it is.
+	AdoptedPublicEnvironment       map[string]string `json:"adopted_public_environment,omitempty"`
+	AdoptedPublicEnvironmentRemove []string          `json:"adopted_public_environment_remove,omitempty"`
+	IdempotencyKey                 string            `json:"idempotency_key,omitempty"`
 }
 
 // ServiceCommandResult is the terminal acknowledgment for signer-first service mutations.

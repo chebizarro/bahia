@@ -310,6 +310,56 @@ func runServiceCreateIntent(cmd *cobra.Command, req client.CreateServiceNostrReq
 	return &client.ServiceCommandResult{Status: "created", ServiceID: req.ID, Service: svc}, nil
 }
 
+// changeAdoptedEnvironment sets and removes plain environment values of an
+// adopted service and leaves the rest of what was adopted as it is. The
+// change reaches the container with the service's next deployment.
+func changeAdoptedEnvironment(svc *domain.Service, set map[string]string, remove []string) error {
+	if len(set) == 0 && len(remove) == 0 {
+		return nil
+	}
+	if svc.RuntimeConfig == nil || svc.RuntimeConfig.Adopted == nil {
+		return fmt.Errorf("service %s is not an adopted service: --set-env and --unset-env change what was adopted; a managed service takes its environment from --managed-runtime-config-file", svc.ID)
+	}
+	environment := make(map[string]string, len(svc.RuntimeConfig.Adopted.Environment)+len(set))
+	for key, value := range svc.RuntimeConfig.Adopted.Environment {
+		environment[key] = value
+	}
+	for _, key := range remove {
+		if _, alsoSet := set[key]; alsoSet {
+			return fmt.Errorf("%s is given to both --set-env and --unset-env", key)
+		}
+		if _, present := environment[key]; !present {
+			return fmt.Errorf("--unset-env %s: the service has no plain environment value of that name (a secret is removed with `bahia secrets delete`)", key)
+		}
+		delete(environment, key)
+	}
+	for key, value := range set {
+		environment[key] = value
+	}
+	svc.RuntimeConfig.Adopted.Environment = environment
+	return nil
+}
+
+// environmentAssignments reads repeated KEY=VALUE flags. The value is taken
+// as written, including any further "=".
+func environmentAssignments(assignments []string) (map[string]string, error) {
+	if len(assignments) == 0 {
+		return nil, nil
+	}
+	environment := make(map[string]string, len(assignments))
+	for _, assignment := range assignments {
+		key, value, found := strings.Cut(assignment, "=")
+		if !found || strings.TrimSpace(key) == "" || key != strings.TrimSpace(key) {
+			return nil, fmt.Errorf("--set-env %q: want KEY=VALUE", assignment)
+		}
+		if _, twice := environment[key]; twice {
+			return nil, fmt.Errorf("--set-env names %s twice", key)
+		}
+		environment[key] = value
+	}
+	return environment, nil
+}
+
 func runServiceUpdateIntent(cmd *cobra.Command, req client.UpdateServiceNostrRequest) (*client.ServiceCommandResult, error) {
 	svc, err := canonicalService(cmd, req.ID)
 	if err != nil {
@@ -376,6 +426,9 @@ func runServiceUpdateIntent(cmd *cobra.Command, req client.UpdateServiceNostrReq
 	}
 	if req.ManagedRuntimeConfig != nil {
 		svc.RuntimeConfig = &domain.ServiceRuntimeConfig{Managed: req.ManagedRuntimeConfig}
+	}
+	if err := changeAdoptedEnvironment(svc, req.AdoptedPublicEnvironment, req.AdoptedPublicEnvironmentRemove); err != nil {
+		return nil, err
 	}
 	org, err := requireIntentOrg(svc.OrgID.String())
 	if err != nil {

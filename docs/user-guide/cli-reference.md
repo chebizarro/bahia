@@ -116,6 +116,7 @@ bahia services create --org "$ORG" --name payment-api --artifact-repo ghcr.io/ac
   --repo-source gitea --repo-coordinate acme/payment-api --clone-url https://git.example/acme/payment-api.git \
   --ci-provider hiveci --ci-workflow .hive/ci.yaml --runtime-type compose
 bahia services update --org "$ORG" --service <service-id> --name payment-api-v2
+bahia services update --org "$ORG" --service <service-id> --set-env LOG_LEVEL=debug --unset-env OLD_FLAG   # adopted services
 
 # Direct runtime actions (also `bahia services actions deploy|restart|stop`)
 bahia services deploy  --org "$ORG" --service <service-id> --environment <env-id> [--artifact <artifact-id>]
@@ -124,6 +125,8 @@ bahia services stop    --org "$ORG" --service <service-id> --environment <env-id
 ```
 
 `create` accepts `--id` to pin a client-minted UUID so a retried create is idempotent. Direct actions are `runtime` intents authorized by the `deployments:write` role in the organization; the daemon must have `direct_runtime_actions.enabled`.
+
+`--set-env KEY=VALUE` and `--unset-env KEY` (both repeatable) change plain environment values of an **adopted** service and leave everything else that was adopted as it is. The change is recorded on the service and reaches the container with its next deployment (`bahia services deploy`, or the next build its pipeline policy deploys). Values that are secrets are not set this way: use `bahia secrets set`. A managed service takes its environment from `--managed-runtime-config-file`. Importing the same container again with `bahia adopt` replaces the recorded values with the container's.
 
 ### app
 

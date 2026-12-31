@@ -258,6 +258,12 @@ func servicesCommands() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			setEnv, _ := cmd.Flags().GetStringArray("set-env")
+			unsetEnv, _ := cmd.Flags().GetStringArray("unset-env")
+			adoptedEnvironment, err := environmentAssignments(setEnv)
+			if err != nil {
+				return err
+			}
 			var repository *client.RepositoryRefRequest
 			if cmd.Flags().Changed("repo-source") || cmd.Flags().Changed("repo-coordinate") || cmd.Flags().Changed("clone-url") || cmd.Flags().Changed("web-url") || cmd.Flags().Changed("ci-provider") || cmd.Flags().Changed("ci-workflow") {
 				repository = &client.RepositoryRefRequest{
@@ -273,6 +279,7 @@ func servicesCommands() *cobra.Command {
 			result, err := runServiceUpdateIntent(cmd, client.UpdateServiceNostrRequest{
 				ID: serviceID, OrgID: orgID, Name: name, RepoURL: repoURL, Repository: repository, ArtifactRepo: artifactRepo,
 				DefaultBranch: defaultBranch, RuntimeType: runtimeType, ManagedRuntimeConfig: managed, IdempotencyKey: idempotencyKey,
+				AdoptedPublicEnvironment: adoptedEnvironment, AdoptedPublicEnvironmentRemove: unsetEnv,
 			})
 			if err != nil {
 				return err
@@ -294,6 +301,8 @@ func servicesCommands() *cobra.Command {
 	updateCmd.Flags().String("default-branch", "", "Default branch")
 	updateCmd.Flags().String("runtime-type", "", "Runtime type: docker, compose, kubernetes")
 	updateCmd.Flags().String("managed-runtime-config-file", "", "Read managed_runtime_config JSON object from this file")
+	updateCmd.Flags().StringArray("set-env", nil, "Adopted service: set a plain environment value, KEY=VALUE (repeatable); applies with the next deployment")
+	updateCmd.Flags().StringArray("unset-env", nil, "Adopted service: remove a plain environment value by KEY (repeatable)")
 	updateCmd.Flags().String("idempotency-key", "", "Explicit UUIDv7 intent ID for retrying the same signed intent")
 	_ = updateCmd.MarkFlagRequired("service")
 
