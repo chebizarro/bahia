@@ -67,4 +67,7 @@ export RELAYS_JSON KEYS_JSON WIDGETS_JSON INVENTORY_JSON SERVICE_ID OPERATOR_ROO
 envsubst "\$RELAYS_JSON \$KEYS_JSON \$WIDGETS_JSON \$INVENTORY_JSON \$SERVICE_ID \$OPERATOR_ROOT" > "$TEMP_SCRIPT" <<'TEMPLATE'
 window.__BAHIA_BOOTSTRAP__ = {schema:"bahia.bootstrap.v1",relay_urls:[$RELAYS_JSON],service_pubkeys:[$KEYS_JSON],widget_pubkeys:[$WIDGETS_JSON],service_id:"$SERVICE_ID",operator_root_pubkey:"$OPERATOR_ROOT",accepted_inventory_ids:[$INVENTORY_JSON]};
 TEMPLATE
+# mktemp creates the file for its owner alone. nginx serves it from a worker
+# that is not the owner, and the seed holds nothing private.
+chmod 0644 "$TEMP_SCRIPT"
 mv "$TEMP_SCRIPT" "$SEED_SCRIPT"

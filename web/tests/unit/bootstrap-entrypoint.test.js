@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -39,6 +39,12 @@ describe('web runtime bootstrap entrypoint', () => {
     expect(readFileSync(output, 'utf8')).toContain('relay_urls:["wss://relay.example/nostr","ws://localhost:3334/relay"]');
     expect(readFileSync(output, 'utf8')).toContain(`service_pubkeys:["${'a'.repeat(64)}","${'b'.repeat(64)}"]`);
     expect(readFileSync(output, 'utf8')).not.toContain('old build output');
+  });
+
+  it('leaves the seed readable by the web server worker, which is not its owner', () => {
+    const result = run('wss://relay.example/nostr', 'a'.repeat(64));
+    expect(result.status, result.stderr).toBe(0);
+    expect(statSync(output).mode & 0o777).toBe(0o644);
   });
 
   it('preserves valid delimiter characters and leaves no partial temp file', () => {
