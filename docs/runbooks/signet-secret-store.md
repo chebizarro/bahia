@@ -282,6 +282,17 @@ value into Signet with label `<org-id>/<service-id>/<name>` first, then pass
 a secret (`PASSWORD_MIN_LENGTH`), use `--non-secret-env PASSWORD_MIN_LENGTH`
 instead.
 
+Secret requests of one deployment are sent one at a time on the paced
+outbound lane (five a minute by default), so a service with six secrets
+spends a little over a minute resolving them. The request timeout counts
+from the moment a relay accepted the request, not from when it was queued.
+
+An adopted service keeps every mount of its container, including mounts
+declared in Compose's long form and named volumes; a named volume is used as
+it exists and is never created or removed by Bahia. Deploying one service of
+a Compose project Bahia did not create leaves the project's other containers
+as they are, running or stopped.
+
 | `secret_store_index` (fails readiness) | Cause and fix |
 |---|---|
 | `… another secret already holds this service, environment and name …; rows [...] are blocked` | two secrets share an effective name; the other row is blocked so nothing serves it. Delete one of the two (`bahia secrets delete`); the pass retries and the check passes |

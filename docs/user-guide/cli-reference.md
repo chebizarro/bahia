@@ -85,6 +85,14 @@ fleet-scoped; it does not need `--org`.
 
 Updates carry the record's canonical `updated_at` as `expected_updated_at`; on a stale revision the daemon answers `conflict`, so re-read and retry deliberately.
 
+Three fields decide where a build goes; check each when you write a policy from another one:
+
+- `branch_pattern` must match the repository's branch (`main` is not `master`).
+- `metadata.staging_environment`, when present, is an environment **name** and takes precedence over `environment_id`. Remove it, or set it to the target environment's name. A copied policy that keeps the other service's name sends the build to that service's environment.
+- `service_id` and `environment_id` name the service's own service and environment.
+
+A deployment that never succeeded in an environment leaves the service out of that environment's later deployments; a wrong target is corrected by fixing the policy and deploying again.
+
 Two operations are confidential request/response calls instead of intents: `logs run` (`deployments/run-logs-get`) and secret reveal (`services/secrets-reveal`, used by the web app). `logs run` waits for its reply subscription to reach EOSE before publishing, then republishes the same keyed request up to `--result-retries` times after each timeout so the daemon can replay its cached response.
 
 ## Operator identity recovery
