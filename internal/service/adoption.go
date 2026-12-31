@@ -1557,11 +1557,16 @@ func insertIndexObservation(ctx context.Context, repo repository.RuntimeObservat
 	if repo == nil {
 		return nil
 	}
-	latest, err := repo.GetLatest(ctx, obs.ServiceID, obs.EnvironmentID)
+	// An observation is never rewritten, so one that is in the index already
+	// is left alone, whether or not a later observation has followed it. The
+	// check comes before the insert on purpose: the insert runs inside the
+	// binding's transaction, and a duplicate key there ends the transaction
+	// and with it the rest of the binding's index.
+	indexed, err := repo.GetByID(ctx, obs.ID)
 	if err != nil && !errors.Is(err, repository.ErrNotFound) {
 		return fmt.Errorf("indexing runtime observation: %w", err)
 	}
-	if latest != nil && latest.ID == obs.ID {
+	if indexed != nil {
 		return nil
 	}
 	if err := repo.Create(ctx, &obs); err != nil && !errors.Is(err, repository.ErrAlreadyExists) {

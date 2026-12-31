@@ -1390,7 +1390,19 @@ func (s *RuntimeLifecycleService) logDeployAction(ctx context.Context, injected 
 	if injected == nil {
 		injected = []string{}
 	}
-	s.logRuntimeActionScrubbed(ctx, injected, "deploy", svc, env, serviceID, envID, artifactID, start, result, err)
+	s.logRuntimeActionScrubbed(ctx, injected, "deploy", svc, env, serviceID, envID, artifactID, start, deployLogResult(ctx, result), err)
+}
+
+// deployLogResult names a deploy that ended because its context did (the daemon
+// is stopping, as it does when a deploy replaces the daemon itself)
+// "interrupted": its outcome is not known here, and the next daemon records it
+// when it finds the unfinished run. Calling it "failed" misreports every
+// successful self-replacement.
+func deployLogResult(ctx context.Context, result string) string {
+	if result == "failed" && ctx.Err() != nil {
+		return "interrupted"
+	}
+	return result
 }
 
 // logRuntimeActionScrubbed logs a runtime action. A nil known resolves the

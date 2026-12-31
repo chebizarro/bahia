@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -90,5 +91,58 @@ func TestAdoptedComposeUnitGetsItsOwnDirectoryNotTheHandKeptOne(t *testing.T) {
 	planDeploymentUnit(plain, root, time.Now())
 	if plain.unit.RuntimeType != domain.RuntimeTypeDocker || plain.unit.ComposeDir != "" {
 		t.Fatalf("docker unit: type %q directory %q", plain.unit.RuntimeType, plain.unit.ComposeDir)
+	}
+}
+
+// The index rebuild at every start writes each adoption's canonical observation
+// inside the binding's transaction. Once the reconciler has recorded a later
+// observation the canonical one is no longer the latest, and inserting it again
+// is a duplicate key that ends the transaction and the rest of that binding's
+// index. An observation already in the index is not inserted again.
+func TestIndexedObservationIsNotInsertedAgainOnceALaterOneFollows(t *testing.T) {
+	serviceID, envID := uuid.New(), uuid.New()
+	canonical := domain.RuntimeObservation{ID: uuid.New(), ServiceID: serviceID, EnvironmentID: envID, ObservedAt: time.Now().Add(-time.Hour)}
+	later := domain.RuntimeObservation{ID: uuid.New(), ServiceID: serviceID, EnvironmentID: envID, ObservedAt: time.Now()}
+	repo := &countingObsRepo{mockObsRepo: newMockObsRepo()}
+	repo.observations[canonical.ID] = &canonical
+	repo.observations[later.ID] = &later
+
+	if err := insertIndexObservation(context.Background(), repo, canonical); err != nil {
+		t.Fatal(err)
+	}
+	if repo.creates != 0 {
+		t.Fatalf("an observation already in the index was inserted %d more time(s)", repo.creates)
+	}
+
+	fresh := domain.RuntimeObservation{ID: uuid.New(), ServiceID: serviceID, EnvironmentID: envID, ObservedAt: time.Now()}
+	if err := insertIndexObservation(context.Background(), repo, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if repo.creates != 1 || repo.observations[fresh.ID] == nil {
+		t.Fatalf("a new observation was not indexed (creates=%d)", repo.creates)
+	}
+}
+
+type countingObsRepo struct {
+	*mockObsRepo
+	creates int
+}
+
+func (r *countingObsRepo) Create(ctx context.Context, obs *domain.RuntimeObservation) error {
+	r.creates++
+	return r.mockObsRepo.Create(ctx, obs)
+}
+
+func TestADeployEndedByTheDaemonStoppingIsLoggedInterruptedNotFailed(t *testing.T) {
+	stopped, stop := context.WithCancel(context.Background())
+	stop()
+	if got := deployLogResult(stopped, "failed"); got != "interrupted" {
+		t.Fatalf("result %q, want interrupted", got)
+	}
+	if got := deployLogResult(context.Background(), "failed"); got != "failed" {
+		t.Fatalf("a failure while running is %q, want failed", got)
+	}
+	if got := deployLogResult(stopped, "success"); got != "success" {
+		t.Fatalf("a success is %q", got)
 	}
 }
