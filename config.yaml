@@ -91,6 +91,9 @@ adoption:
   enabled: false
   allow_raw_docker_hosts: false
   allow_compose_takeover: false
+  # Each adopted Compose unit renders into its own directory under this one.
+  # It must persist across daemon restarts (a mounted volume in a container).
+  compose_root: "./data/managed"
   allowed_pubkeys: []
 
 direct_runtime_actions:

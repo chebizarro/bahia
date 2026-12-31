@@ -39,12 +39,17 @@ by the direct runtime path. Do not set an adopted service's unit to
 `auto_apply`: that mode is served only by the canonical auto-apply executor,
 which refuses adopted runtime configuration, so nothing would ever be deployed.
 A Compose unit's `compose_dir` is a directory on the daemon's own filesystem
-where Bahia writes the files it renders. When the daemon runs in a container,
-point it at a persistent directory inside that container (for example under
-`/var/lib/bahia/managed/`), never at the directory that holds a Compose file
-you maintain by hand. Give each adopted unit a directory of its own, even when
-several units belong to the same Compose project: the project is named in the
-files Bahia renders, not by the directory.
+where Bahia writes the files it renders, and Bahia owns it. Adoption gives each
+unit it creates a directory of its own,
+`<adoption.compose_root>/<environment id>/<unit key>`, never the directory the
+workload was started from: that one holds a Compose file you maintain by hand,
+and a render would replace it. Several units of the same Compose project each
+get their own directory: the project is named in the files Bahia renders, not by
+the directory. Set `adoption.compose_root` (default `./data/managed`) to a
+directory that persists; when the daemon runs in a container that means a path
+on a mounted volume (for example `/var/lib/bahia/managed`), or the rendered
+files are lost each time the daemon's container is replaced and the daemon can
+no longer observe the unit until its next deploy.
 
 Keep `--service-id`, `--environment-id`, and `--idempotency-key` fixed for every
 retry, including after a timeout or interrupted publish. An interrupted import

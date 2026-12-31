@@ -1498,6 +1498,7 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 		adoptionOptions := []service.AdoptionServiceOption{
 			service.WithAdoptionRuntimeConfig(cfg.Runtime, cfg.Adoption.AllowRawDockerHosts),
 			service.WithAdoptionComposeTakeoverPolicy(cfg.Adoption.AllowComposeTakeover),
+			service.WithAdoptionComposeRoot(cfg.Adoption.ComposeRoot),
 
 			service.WithAdoptionOrganizations(orgRepo),
 		}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"sort"
@@ -172,6 +173,7 @@ type AdoptionService struct {
 	runtimeCfg           config.RuntimeConfig
 	allowRawDockerHosts  bool
 	allowComposeTakeover bool
+	composeRoot          string
 	now                  func() time.Time
 }
 
@@ -194,6 +196,12 @@ func WithAdoptionRuntimeConfig(runtimeCfg config.RuntimeConfig, allowRawDockerHo
 		s.runtimeCfg = runtimeCfg
 		s.allowRawDockerHosts = allowRawDockerHosts
 	}
+}
+
+// WithAdoptionComposeRoot names the directory under which each adopted Compose
+// unit gets a directory of its own for the files Bahia renders.
+func WithAdoptionComposeRoot(root string) AdoptionServiceOption {
+	return func(s *AdoptionService) { s.composeRoot = strings.TrimSpace(root) }
 }
 
 // WithAdoptionComposeTakeoverPolicy controls whether Compose-origin containers
@@ -839,7 +847,7 @@ func (s *AdoptionService) planCandidate(ctx context.Context, requestID string, o
 	if err := planService(plan, known, requestID, selection.ServiceID, serviceName, now); err != nil {
 		return nil, err
 	}
-	planDeploymentUnit(plan, now)
+	planDeploymentUnit(plan, s.composeRoot, now)
 	if err := s.planBuild(ctx, plan, now); err != nil {
 		return nil, err
 	}
@@ -1165,7 +1173,15 @@ func planService(plan *adoptionPlan, known *knownServices, requestID string, req
 // auto_apply would hand the service to the canonical auto-apply executor,
 // which refuses every adopted runtime configuration, so an adopted service
 // placed in an auto_apply unit could never be deployed.
-func planDeploymentUnit(plan *adoptionPlan, now time.Time) {
+//
+// A Compose unit's directory is where Bahia writes the files it renders, and
+// Bahia owns it. It is therefore never the directory the workload was started
+// from: that one holds a Compose file somebody keeps by hand, which a render
+// would replace, and when the daemon runs in a container that path is not in
+// it at all, so the rendered files would not outlive the daemon. The unit gets
+// a directory of its own under composeRoot, apart from every other
+// environment's and unit's.
+func planDeploymentUnit(plan *adoptionPlan, composeRoot string, now time.Time) {
 	key := normalizeResourceName(plan.svc.Name)
 	for _, unit := range plan.envUnits {
 		if unit.Key == key {
@@ -1177,9 +1193,7 @@ func planDeploymentUnit(plan *adoptionPlan, now time.Time) {
 	composeDir := ""
 	if isComposeOrigin(plan.discovered) {
 		runtimeType = domain.RuntimeTypeCompose
-		if plan.discovered.Compose != nil {
-			composeDir = strings.TrimSpace(plan.discovered.Compose.WorkingDir)
-		}
+		composeDir = filepath.Join(composeRoot, plan.env.ID.String(), key)
 	}
 	unit := domain.DeploymentUnit{
 		ID:            adoptionEntityID("deployment-unit", plan.env.ID.String(), key),

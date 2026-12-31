@@ -1,10 +1,13 @@
 package service
 
 import (
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/openagentsinc/bahia/internal/adapters/runtime"
 	"github.com/openagentsinc/bahia/internal/domain"
 )
 
@@ -13,7 +16,7 @@ import (
 func TestAdoptionPlansAnObserveOnlyUnitAndKeepsAnExistingOne(t *testing.T) {
 	envID := uuid.New()
 	plan := &adoptionPlan{env: domain.Environment{ID: envID}, svc: domain.Service{Name: "web"}}
-	planDeploymentUnit(plan, time.Now())
+	planDeploymentUnit(plan, "", time.Now())
 	if plan.unit.ReconcileMode != domain.ReconcileModeObserveOnly {
 		t.Fatalf("new adopted unit has reconcile mode %q, want observe_only", plan.unit.ReconcileMode)
 	}
@@ -23,7 +26,7 @@ func TestAdoptionPlansAnObserveOnlyUnitAndKeepsAnExistingOne(t *testing.T) {
 
 	kept := domain.DeploymentUnit{ID: uuid.New(), EnvironmentID: envID, Key: "web", ReconcileMode: domain.ReconcileModeApprovalRequired}
 	plan = &adoptionPlan{env: domain.Environment{ID: envID}, svc: domain.Service{Name: "web"}, envUnits: []domain.DeploymentUnit{kept}}
-	planDeploymentUnit(plan, time.Now())
+	planDeploymentUnit(plan, "", time.Now())
 	if plan.unit.ID != kept.ID || plan.unit.ReconcileMode != domain.ReconcileModeApprovalRequired || len(plan.envUnits) != 1 {
 		t.Fatalf("existing unit was not kept as it is: %+v", plan.unit)
 	}
@@ -35,7 +38,7 @@ func TestAdoptionPlansAnObserveOnlyUnitAndKeepsAnExistingOne(t *testing.T) {
 func TestAdoptionMakesTheUnitTheDefaultOfAnEnvironmentItCreates(t *testing.T) {
 	envID := uuid.New()
 	created := &adoptionPlan{newEnvironment: true, env: domain.Environment{ID: envID, Name: "edge", Targeting: domain.EnvironmentTargeting{DefaultUnitKey: domain.DefaultDeploymentUnitKey}}, svc: domain.Service{Name: "web"}}
-	planDeploymentUnit(created, time.Now())
+	planDeploymentUnit(created, "", time.Now())
 	if created.env.Targeting.DefaultUnitKey != created.unit.Key || created.unit.Key != "web" {
 		t.Fatalf("default unit key %q, unit key %q", created.env.Targeting.DefaultUnitKey, created.unit.Key)
 	}
@@ -45,8 +48,47 @@ func TestAdoptionMakesTheUnitTheDefaultOfAnEnvironmentItCreates(t *testing.T) {
 	}
 
 	existing := &adoptionPlan{env: domain.Environment{ID: envID, Targeting: domain.EnvironmentTargeting{DefaultUnitKey: "api"}}, svc: domain.Service{Name: "web"}}
-	planDeploymentUnit(existing, time.Now())
+	planDeploymentUnit(existing, "", time.Now())
 	if existing.env.Targeting.DefaultUnitKey != "api" {
 		t.Fatalf("an existing environment's default unit key was changed to %q", existing.env.Targeting.DefaultUnitKey)
+	}
+}
+
+// Bahia writes the files it renders into a Compose unit's directory and owns
+// it. The directory the workload was started from holds a Compose file kept by
+// hand, and is not even present inside a daemon that runs in a container, so
+// an adopted unit never takes it: each gets its own under the adoption root.
+func TestAdoptedComposeUnitGetsItsOwnDirectoryNotTheHandKeptOne(t *testing.T) {
+	const handKept = "/srv/data/bahia-controlplane"
+	root := filepath.Join("/var/lib/bahia", "managed")
+	compose := runtime.DiscoveredContainer{SourceRuntime: "compose", Compose: &domain.ComposeMetadata{WorkingDir: handKept}}
+
+	relay := &adoptionPlan{env: domain.Environment{ID: uuid.New()}, svc: domain.Service{Name: "bahia-relay"}, discovered: compose}
+	planDeploymentUnit(relay, root, time.Now())
+	if relay.unit.RuntimeType != domain.RuntimeTypeCompose {
+		t.Fatalf("runtime type %q, want compose", relay.unit.RuntimeType)
+	}
+	if want := filepath.Join(root, relay.env.ID.String(), "bahia-relay"); relay.unit.ComposeDir != want {
+		t.Fatalf("compose directory %q, want %q", relay.unit.ComposeDir, want)
+	}
+	if strings.HasPrefix(relay.unit.ComposeDir, handKept) {
+		t.Fatalf("the unit took the hand-kept directory: %q", relay.unit.ComposeDir)
+	}
+
+	// The same service name in another environment, and another service of
+	// the same hand-kept project, each get a different directory.
+	staging := &adoptionPlan{env: domain.Environment{ID: uuid.New()}, svc: domain.Service{Name: "bahia-relay"}, discovered: compose}
+	planDeploymentUnit(staging, root, time.Now())
+	web := &adoptionPlan{env: relay.env, svc: domain.Service{Name: "web"}, discovered: compose}
+	planDeploymentUnit(web, root, time.Now())
+	if staging.unit.ComposeDir == relay.unit.ComposeDir || web.unit.ComposeDir == relay.unit.ComposeDir {
+		t.Fatalf("units share a directory: %q %q %q", relay.unit.ComposeDir, staging.unit.ComposeDir, web.unit.ComposeDir)
+	}
+
+	// A container that Compose did not start needs no directory.
+	plain := &adoptionPlan{env: domain.Environment{ID: uuid.New()}, svc: domain.Service{Name: "api"}, discovered: runtime.DiscoveredContainer{SourceRuntime: "docker"}}
+	planDeploymentUnit(plain, root, time.Now())
+	if plain.unit.RuntimeType != domain.RuntimeTypeDocker || plain.unit.ComposeDir != "" {
+		t.Fatalf("docker unit: type %q directory %q", plain.unit.RuntimeType, plain.unit.ComposeDir)
 	}
 }

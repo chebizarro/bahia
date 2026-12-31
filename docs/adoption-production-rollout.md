@@ -20,6 +20,7 @@ adoption:
   allowed_pubkeys:
     - <64-hex-operator-pubkey>
   allow_compose_takeover: false
+  compose_root: /var/lib/bahia/managed   # persistent; adopted Compose units render under it
 runtime:
   endpoints:
     prod-docker:

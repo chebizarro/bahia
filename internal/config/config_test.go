@@ -2567,6 +2567,21 @@ func TestPrivilegedRouteConfigValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("adoption has a compose root and requires one", func(t *testing.T) {
+		cfg := Defaults()
+		if cfg.Adoption.ComposeRoot == "" {
+			t.Fatal("no default adoption.compose_root")
+		}
+		cfg.Auth.Enabled = true
+		cfg.Adoption.Enabled = true
+		cfg.Adoption.AllowedPubkeys = []string{strings.Repeat("ab", 32)}
+		cfg.Adoption.ComposeRoot = "  "
+		err := cfg.validate()
+		if err == nil || !strings.Contains(err.Error(), "adoption.compose_root") {
+			t.Fatalf("validate error = %v, want compose root requirement", err)
+		}
+	})
+
 	t.Run("adoption requires allowlist", func(t *testing.T) {
 		cfg := Defaults()
 		cfg.Auth.Enabled = true

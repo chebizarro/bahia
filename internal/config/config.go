@@ -1476,6 +1476,10 @@ type AdoptionConfig struct {
 	Enabled              bool `koanf:"enabled" secret:"false"`
 	AllowRawDockerHosts  bool `koanf:"allow_raw_docker_hosts" secret:"false"`
 	AllowComposeTakeover bool `koanf:"allow_compose_takeover" secret:"false"`
+	// ComposeRoot is the directory on the daemon's own filesystem under which
+	// each adopted Compose unit gets a directory for the files Bahia renders.
+	// It must persist across restarts of the daemon.
+	ComposeRoot          string `koanf:"compose_root" secret:"false"`
 	OperatorAccessConfig `koanf:",squash"`
 }
 
@@ -1935,7 +1939,8 @@ func Defaults() *Config {
 			Enabled: false,
 		},
 		Adoption: AdoptionConfig{
-			Enabled: false,
+			Enabled:     false,
+			ComposeRoot: "./data/managed",
 		},
 		DirectRuntime: DirectRuntimeConfig{
 			Enabled: false,
@@ -2317,7 +2322,11 @@ func (c *Config) validate() error {
 		return err
 	}
 
+	c.Adoption.ComposeRoot = strings.TrimSpace(c.Adoption.ComposeRoot)
 	if c.Adoption.Enabled {
+		if c.Adoption.ComposeRoot == "" {
+			return fmt.Errorf("config validation failed: adoption.compose_root must not be empty when adoption.enabled=true")
+		}
 		if !c.Auth.Enabled {
 			return fmt.Errorf("config validation failed: auth.enabled=true is required when adoption.enabled=true")
 		}
