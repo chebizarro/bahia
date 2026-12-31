@@ -504,7 +504,7 @@ func (s *RuntimeLifecycleService) deployDesiredState(
 		s.logDeployAction(ctx, injected, svc, env, serviceID, envID, &artifact.ID, start, "failed", err)
 		return nil, err
 	}
-	plan, err := NewEnvironmentPlanAssembler(EnvironmentPlanAssemblerDeps{
+	planDeps := EnvironmentPlanAssemblerDeps{
 		StateLoader: s.state,
 		StateWriter: s.state,
 		Services:    s.services,
@@ -512,7 +512,12 @@ func (s *RuntimeLifecycleService) deployDesiredState(
 		Secrets:     secretListerOrEmpty{s.secrets},
 		Units:       s.units,
 		Builder:     builder,
-	}).Assemble(ctx, envID, serviceID, targetSpec)
+		Logger:      s.logger,
+	}
+	if s.registry != nil {
+		planDeps.Intents = s.registry
+	}
+	plan, err := NewEnvironmentPlanAssembler(planDeps).Assemble(ctx, envID, serviceID, targetSpec)
 	if err != nil {
 		s.logDeployAction(ctx, injected, svc, env, serviceID, envID, &artifact.ID, start, "failed", err)
 		return nil, fmt.Errorf("assembling desired environment plan: %w", err)

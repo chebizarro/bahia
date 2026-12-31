@@ -36,6 +36,11 @@ type artifactLoader interface {
 	GetByID(ctx context.Context, id uuid.UUID) (*domain.Artifact, error)
 }
 
+// intentLoader loads a deployment intent by ID.
+type intentLoader interface {
+	GetDeploymentIntent(ctx context.Context, id uuid.UUID) (*domain.DeploymentIntent, error)
+}
+
 // secretLister loads effective secrets for a service+environment pair.
 type secretLister interface {
 	ListEffective(ctx context.Context, serviceID, envID uuid.UUID) ([]domain.ServiceSecret, error)
@@ -63,7 +68,9 @@ type deploymentUnitLister interface {
 //     then persisted opportunistically so future renders find them.
 //
 // Deleted or tombstoned services (whose Service record no longer exists in
-// the repository) are silently excluded from the plan.
+// the repository) are silently excluded from the plan. So is a sibling that
+// was never deployed here: one whose only deployment to this environment
+// failed or was rejected (see neverDeployedHere).
 type EnvironmentPlanAssembler struct {
 	stateLoader envServiceStateLoader
 	stateWriter envServiceStateWriter
@@ -71,6 +78,7 @@ type EnvironmentPlanAssembler struct {
 	artifacts   artifactLoader
 	secrets     secretLister
 	units       deploymentUnitLister
+	intents     intentLoader
 	builder     *DesiredStateBuilder
 	logger      *zap.Logger
 }
@@ -85,8 +93,11 @@ type EnvironmentPlanAssemblerDeps struct {
 	Artifacts   artifactLoader
 	Secrets     secretLister
 	Units       deploymentUnitLister
-	Builder     *DesiredStateBuilder
-	Logger      *zap.Logger
+	// Intents lets the assembler tell a sibling that runs here from one
+	// whose first deployment here failed. Optional.
+	Intents intentLoader
+	Builder *DesiredStateBuilder
+	Logger  *zap.Logger
 }
 
 // NewEnvironmentPlanAssembler creates a new assembler.
@@ -102,6 +113,7 @@ func NewEnvironmentPlanAssembler(deps EnvironmentPlanAssemblerDeps) *Environment
 		artifacts:   deps.Artifacts,
 		secrets:     deps.Secrets,
 		units:       deps.Units,
+		intents:     deps.Intents,
 		builder:     deps.Builder,
 		logger:      logger,
 	}
@@ -169,6 +181,16 @@ func (a *EnvironmentPlanAssembler) Assemble(
 			continue
 		}
 
+		never, err := a.neverDeployedHere(ctx, &state)
+		if err != nil {
+			return nil, err
+		}
+		if never {
+			a.logger.Info("leaving a service that was never deployed here out of the environment plan",
+				zap.Any("service_id", state.ServiceID), zap.Any("environment_id", envID), zap.Any("failed_intent_id", state.DesiredIntentID))
+			continue
+		}
+
 		// Prefer stored desired state when available.
 		if state.DesiredRuntimeState != nil {
 			spec := *state.DesiredRuntimeState
@@ -214,6 +236,27 @@ func (a *EnvironmentPlanAssembler) Assemble(
 	plan.ComputeRevisionHash()
 
 	return plan, nil
+}
+
+// neverDeployedHere reports whether a sibling's state row is only the trace of
+// a first deployment to this environment that did not happen: no run ever
+// succeeded here and the intent the row points at failed or was rejected.
+// Creating an intent writes the row before anything is applied, so without
+// this a deployment aimed at the wrong environment, or one that failed, would
+// be carried out later by the deployment of every other service there. An
+// adopted service has a row without an intent and stays in the plan.
+func (a *EnvironmentPlanAssembler) neverDeployedHere(ctx context.Context, state *domain.EnvironmentServiceState) (bool, error) {
+	if a.intents == nil || state.LastSuccessfulRunID != nil || state.DesiredIntentID == nil {
+		return false, nil
+	}
+	intent, err := a.intents.GetDeploymentIntent(ctx, *state.DesiredIntentID)
+	if err != nil {
+		return false, fmt.Errorf("loading the desired intent of service %s: %w", state.ServiceID, err)
+	}
+	if intent == nil {
+		return false, nil
+	}
+	return intent.Status == domain.IntentStatusFailed || intent.Status == domain.IntentStatusRejected, nil
 }
 
 // hydrateLegacySibling reconstructs a DesiredServiceSpec for a sibling that
