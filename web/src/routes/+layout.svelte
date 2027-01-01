@@ -10,7 +10,8 @@
   import AssistantChat from '$lib/components/assistant/AssistantChat.svelte';
   import { currentRouteDocsRef } from '$lib/components/nav-model.js';
   import { bootstrapControlplane, disconnectControlplane } from '$lib/stores';
-  import { boot, getEventStore, getServicePubkey, prefetchRelayLimits, shutdown } from '$lib/nostr/boot.js';
+  import { boot, getEventStore, getPool, getRelayUrls, getServicePubkey, prefetchRelayLimits, shutdown } from '$lib/nostr/boot.js';
+  import { deploymentProfileRelayUrls, followSessionProfile, profileReadRelayUrls } from '$lib/nostr/profile.js';
   import { resumeIntentClient, stopIntentClient } from '$lib/nostr/intent-client.svelte.js';
   import { startRoleDerivation, stopRoleDerivation } from '$lib/stores/auth-roles.svelte.js';
   import { initServiceStoreBinding, teardownServiceStoreBinding } from '$lib/stores/collections/services.svelte.js';
@@ -178,6 +179,18 @@
       if (getEventStore()) reportBootstrapError('intent', 'Pending intents could not be resumed. Check signer access and reload before submitting another change.', error);
     });
     return stopIntentClient;
+  });
+
+  // The operator's name and picture are their own kind 0, read where their
+  // signer says they read and on the relays the deployment names.
+  $effect(() => {
+    const pubkey = authState.status === 'authenticated' ? authState.pubkey : '';
+    if (!bootSettled || !pubkey) return;
+    return untrack(() => followSessionProfile({
+      pool: getPool(),
+      pubkey,
+      relays: [...profileReadRelayUrls(authState.relays), ...deploymentProfileRelayUrls(), ...getRelayUrls()]
+    }));
   });
 
   $effect(() => {

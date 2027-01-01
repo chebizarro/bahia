@@ -10,6 +10,9 @@ OPERATOR_ROOT=${PUBLIC_BAHIA_OPERATOR_ROOT_PUBKEY:-}
 INVENTORY_IDS=${PUBLIC_BAHIA_ACCEPTED_INVENTORY_IDS:-}
 # Optional: publishers trusted for ops widgets (kind 30318). Unset denies all.
 WIDGET_PUBKEYS=${PUBLIC_WHEELHOUSE_ALLOWED_PUBKEYS:-}
+# Optional: relays asked for the signed-in operator's own profile (kind 0),
+# besides the ones their signer names. Unset asks only those.
+PROFILE_RELAYS=${PUBLIC_BAHIA_PROFILE_RELAYS:-}
 
 if [ -z "$BOOT_RELAYS" ] || [ -z "$SERVICE_PUBKEYS" ]; then
   echo 'bahia-web bootstrap env missing: PUBLIC_BAHIA_BOOTSTRAP_RELAYS and PUBLIC_BAHIA_SERVICE_PUBKEYS must be set' >&2
@@ -61,11 +64,12 @@ RELAYS_JSON=$(seed_array "$BOOT_RELAYS" relay)
 KEYS_JSON=$(seed_array "$SERVICE_PUBKEYS" "service pubkey")
 WIDGETS_JSON=$(seed_array "$WIDGET_PUBKEYS" "widget pubkey")
 INVENTORY_JSON=$(seed_array "$INVENTORY_IDS" "inventory event id")
+PROFILE_JSON=$(seed_array "$PROFILE_RELAYS" relay)
 TEMP_SCRIPT=$(mktemp "${SEED_SCRIPT}.XXXXXX")
 trap 'rm -f "$TEMP_SCRIPT"' EXIT
-export RELAYS_JSON KEYS_JSON WIDGETS_JSON INVENTORY_JSON SERVICE_ID OPERATOR_ROOT
-envsubst "\$RELAYS_JSON \$KEYS_JSON \$WIDGETS_JSON \$INVENTORY_JSON \$SERVICE_ID \$OPERATOR_ROOT" > "$TEMP_SCRIPT" <<'TEMPLATE'
-window.__BAHIA_BOOTSTRAP__ = {schema:"bahia.bootstrap.v1",relay_urls:[$RELAYS_JSON],service_pubkeys:[$KEYS_JSON],widget_pubkeys:[$WIDGETS_JSON],service_id:"$SERVICE_ID",operator_root_pubkey:"$OPERATOR_ROOT",accepted_inventory_ids:[$INVENTORY_JSON]};
+export RELAYS_JSON KEYS_JSON WIDGETS_JSON INVENTORY_JSON PROFILE_JSON SERVICE_ID OPERATOR_ROOT
+envsubst "\$RELAYS_JSON \$KEYS_JSON \$WIDGETS_JSON \$INVENTORY_JSON \$PROFILE_JSON \$SERVICE_ID \$OPERATOR_ROOT" > "$TEMP_SCRIPT" <<'TEMPLATE'
+window.__BAHIA_BOOTSTRAP__ = {schema:"bahia.bootstrap.v1",relay_urls:[$RELAYS_JSON],service_pubkeys:[$KEYS_JSON],widget_pubkeys:[$WIDGETS_JSON],service_id:"$SERVICE_ID",operator_root_pubkey:"$OPERATOR_ROOT",accepted_inventory_ids:[$INVENTORY_JSON],profile_relay_urls:[$PROFILE_JSON]};
 TEMPLATE
 # mktemp creates the file for its owner alone. nginx serves it from a worker
 # that is not the owner, and the seed holds nothing private.

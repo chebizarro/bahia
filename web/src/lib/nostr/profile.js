@@ -1,6 +1,6 @@
 import { authState, signWithAuth, updateAuthProfile } from '$lib/stores/auth.js';
 import { nostr } from './subscriptions.js';
-import { normalizeRelayUrl, uniqueRelays } from './pool-utils.js';
+import { normalizeRelayUrl, toWebSocketUrl, uniqueRelays } from './pool-utils.js';
 
 export const NOSTR_PROFILE_KIND = 0;
 
@@ -116,6 +116,61 @@ export function profileWriteRelayUrls(relays = {}) {
       .filter(([url, config]) => typeof url === 'string' && /^wss?:\/\//i.test(url) && config?.write !== false)
       .map(([url]) => normalizeRelayUrl(url))
   );
+}
+
+export function profileReadRelayUrls(relays = {}) {
+  return uniqueRelays(
+    relayEntries(relays)
+      .filter(([url, config]) => typeof url === 'string' && /^wss?:\/\//i.test(url) && config?.read !== false)
+      .map(([url]) => normalizeRelayUrl(url))
+  );
+}
+
+/**
+ * Relays the deployment names for reading an operator's profile, for a signer
+ * that names none of its own. An injected seed is authoritative, as for the
+ * bootstrap relays; build-time variables are a local-development fallback.
+ */
+export function deploymentProfileRelayUrls() {
+  const seeded = typeof window !== 'undefined' && window.__BAHIA_BOOTSTRAP__ !== undefined;
+  const env = import.meta.env || {};
+  const value = seeded ? window.__BAHIA_BOOTSTRAP__?.profile_relay_urls
+    : String(env.PUBLIC_BAHIA_PROFILE_RELAYS || env.VITE_BAHIA_PROFILE_RELAYS || '').split(',');
+  return profileReadRelayUrls((Array.isArray(value) ? value : []).map((url) => String(url).trim()).filter(Boolean));
+}
+
+/**
+ * Keeps the session's profile in step with the operator's own kind 0.
+ *
+ * The deployment's relay holds fleet state, not people's profiles, so the
+ * place to ask is wherever the operator's signer says they read, and the
+ * relays the deployment names for the purpose. The newest
+ * event wins, whichever relay delivers it and in whatever order.
+ *
+ * @param {object} options
+ * @param {{ subscribe: Function }} options.pool
+ * @param {string} options.pubkey
+ * @param {string[]} options.relays
+ * @param {(metadata: object) => void} [options.onProfile]
+ * @returns {() => void} stop following
+ */
+export function followSessionProfile({ pool, pubkey, relays, onProfile = updateAuthProfile }) {
+  const urls = uniqueRelays((relays || []).map(toWebSocketUrl).filter(Boolean));
+  if (!pool || !pubkey || urls.length === 0) return () => {};
+  let newest = 0;
+  const handle = pool.subscribe({
+    relays: urls,
+    filters: [{ kinds: [NOSTR_PROFILE_KIND], authors: [pubkey], limit: 1 }],
+    onEvent(event) {
+      if (event?.kind !== NOSTR_PROFILE_KIND || event.pubkey !== pubkey || !(event.created_at > newest)) return;
+      let metadata;
+      try { metadata = JSON.parse(event.content); } catch { return; }
+      if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return;
+      newest = event.created_at;
+      onProfile(metadata);
+    }
+  });
+  return () => handle?.unsubscribe();
 }
 
 function publishAccepted(result) {

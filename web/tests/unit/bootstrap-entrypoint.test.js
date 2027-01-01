@@ -18,6 +18,7 @@ function run(relays, pubkeys, widgets, trust = {}) {
       PUBLIC_BAHIA_BOOTSTRAP_RELAYS: relays,
       PUBLIC_BAHIA_SERVICE_PUBKEYS: pubkeys,
       ...(widgets !== undefined ? { PUBLIC_WHEELHOUSE_ALLOWED_PUBKEYS: widgets } : {}),
+      ...(trust.profileRelays !== undefined ? { PUBLIC_BAHIA_PROFILE_RELAYS: trust.profileRelays } : {}),
       ...(trust.serviceID ? { PUBLIC_BAHIA_SERVICE_ID: trust.serviceID } : {}),
       ...(trust.root ? { PUBLIC_BAHIA_OPERATOR_ROOT_PUBKEY: trust.root } : {}),
       ...(trust.inventoryIDs ? { PUBLIC_BAHIA_ACCEPTED_INVENTORY_IDS: trust.inventoryIDs } : {})
@@ -39,6 +40,16 @@ describe('web runtime bootstrap entrypoint', () => {
     expect(readFileSync(output, 'utf8')).toContain('relay_urls:["wss://relay.example/nostr","ws://localhost:3334/relay"]');
     expect(readFileSync(output, 'utf8')).toContain(`service_pubkeys:["${'a'.repeat(64)}","${'b'.repeat(64)}"]`);
     expect(readFileSync(output, 'utf8')).not.toContain('old build output');
+  });
+
+  it('names profile relays only when the deployment sets them, and validates them as relays', () => {
+    expect(run('wss://relay.example', 'a'.repeat(64)).status).toBe(0);
+    expect(readFileSync(output, 'utf8')).toContain('profile_relay_urls:[]');
+    expect(run('wss://relay.example', 'a'.repeat(64), undefined, { profileRelays: 'wss://people.example, wss://more.example/x' }).status).toBe(0);
+    expect(readFileSync(output, 'utf8')).toContain('profile_relay_urls:["wss://people.example","wss://more.example/x"]');
+    const bad = run('wss://relay.example', 'a'.repeat(64), undefined, { profileRelays: 'https://people.example' });
+    expect(bad.status).not.toBe(0);
+    expect(bad.stderr).toContain('invalid relay URL');
   });
 
   it('leaves the seed readable by the web server worker, which is not its owner', () => {

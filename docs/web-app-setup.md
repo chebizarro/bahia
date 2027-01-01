@@ -47,7 +47,7 @@ environment and renders `/bahia-bootstrap.js` with an explicit `envsubst`
 allowlist into a same-directory temporary file, then atomically renames
 that file. The result (`window.__BAHIA_BOOTSTRAP__ =
 {schema:"bahia.bootstrap.v1", relay_urls, service_pubkeys, widget_pubkeys,
-service_id, operator_root_pubkey, accepted_inventory_ids}`)
+service_id, operator_root_pubkey, accepted_inventory_ids, profile_relay_urls}`)
 is served with `no-store` and loaded before the app. Startup fails if a value is missing or malformed, so a bad restart
 never leaves a partial seed. Rotating a trust root is a container restart,
 not a rebuild.
@@ -60,6 +60,7 @@ not a rebuild.
 | `PUBLIC_BAHIA_OPERATOR_ROOT_PUBKEY` | Independent 64-hex operator root; never the service key (set with the service ID) |
 | `PUBLIC_BAHIA_ACCEPTED_INVENTORY_IDS` | Optional comma-separated full accepted event-ID artifact; the browser verifies its signed digest and count before old-key replay |
 | `PUBLIC_WHEELHOUSE_ALLOWED_PUBKEYS` | Optional comma-separated 64-hex pubkeys allowed to publish ops widgets (kind `30318`); unset denies all widgets |
+| `PUBLIC_BAHIA_PROFILE_RELAYS` | Optional comma-separated relay URLs asked for the signed-in operator's own profile (kind `0`), besides the relays their signer names; unset asks only those and the bootstrap relays |
 | `PUBLIC_BAHIA_WEB_BASE_VERSION`, `PUBLIC_BAHIA_GIT_COMMIT`, `PUBLIC_BAHIA_WEB_VERSION` | Build-time version metadata shown under Settings → Build information |
 
 `docker-compose.yml` forwards the three runtime variables from the shell

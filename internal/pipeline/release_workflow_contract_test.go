@@ -236,11 +236,11 @@ func TestWebBootstrapEntrypoint(t *testing.T) {
 		{name: "trust epoch missing root", relays: "wss://relay.example", keys: key, serviceID: "deployment-a"},
 		{name: "operator root equals service key", relays: "wss://relay.example", keys: key, serviceID: "deployment-a", root: key},
 		{name: "runtime seed", relays: "wss://relay.example/path?a=1&b=2,ws://localhost:3334/relay", keys: key,
-			want: `window.__BAHIA_BOOTSTRAP__ = {schema:"bahia.bootstrap.v1",relay_urls:["wss://relay.example/path?a=1&b=2","ws://localhost:3334/relay"],service_pubkeys:["` + key + `"],widget_pubkeys:[],service_id:"",operator_root_pubkey:"",accepted_inventory_ids:[]};` + "\n"},
+			want: `window.__BAHIA_BOOTSTRAP__ = {schema:"bahia.bootstrap.v1",relay_urls:["wss://relay.example/path?a=1&b=2","ws://localhost:3334/relay"],service_pubkeys:["` + key + `"],widget_pubkeys:[],service_id:"",operator_root_pubkey:"",accepted_inventory_ids:[],profile_relay_urls:[]};` + "\n"},
 		{name: "runtime seed with widget publishers", relays: "wss://relay.example", keys: key, widgets: widget,
-			want: `window.__BAHIA_BOOTSTRAP__ = {schema:"bahia.bootstrap.v1",relay_urls:["wss://relay.example"],service_pubkeys:["` + key + `"],widget_pubkeys:["` + widget + `"],service_id:"",operator_root_pubkey:"",accepted_inventory_ids:[]};` + "\n"},
+			want: `window.__BAHIA_BOOTSTRAP__ = {schema:"bahia.bootstrap.v1",relay_urls:["wss://relay.example"],service_pubkeys:["` + key + `"],widget_pubkeys:["` + widget + `"],service_id:"",operator_root_pubkey:"",accepted_inventory_ids:[],profile_relay_urls:[]};` + "\n"},
 		{name: "runtime trust epoch seed", relays: "wss://relay.example", keys: key, serviceID: "deployment-a", root: widget, inventory: strings.Repeat("a", 64),
-			want: `window.__BAHIA_BOOTSTRAP__ = {schema:"bahia.bootstrap.v1",relay_urls:["wss://relay.example"],service_pubkeys:["` + key + `"],widget_pubkeys:[],service_id:"deployment-a",operator_root_pubkey:"` + widget + `",accepted_inventory_ids:["` + strings.Repeat("a", 64) + `"]};` + "\n"},
+			want: `window.__BAHIA_BOOTSTRAP__ = {schema:"bahia.bootstrap.v1",relay_urls:["wss://relay.example"],service_pubkeys:["` + key + `"],widget_pubkeys:[],service_id:"deployment-a",operator_root_pubkey:"` + widget + `",accepted_inventory_ids:["` + strings.Repeat("a", 64) + `"],profile_relay_urls:[]};` + "\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "bahia-bootstrap.js")

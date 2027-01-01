@@ -77,6 +77,17 @@ describe('store-first controlplane bootstrap', () => {
     });
   });
 
+  it('does not report a dropped connection as a refused protected read', async () => {
+    await controlplane.bootstrapControlplane();
+    bridge.handlers.onEose('wss://relay.example', 'protected');
+    bridge.handlers.onClosed('relay disconnected', 'wss://relay.example', { disconnected: true }, 'protected');
+    expect(controlplane.controlplaneConnection).toMatchObject({
+      protectedReadsReady: true, protectedReadError: null
+    });
+    bridge.handlers.onClosed('restricted: not admitted', 'wss://relay.example', {}, 'protected');
+    expect(controlplane.controlplaneConnection.protectedReadError).toBe('wss://relay.example: restricted: not admitted');
+  });
+
   it('tears down and can bootstrap again after disconnect', async () => {
     await controlplane.bootstrapControlplane();
     controlplane.disconnectControlplane();

@@ -102,6 +102,10 @@ export async function bootstrapControlplane({ force = false } = {}) {
         },
         onClosed: (reason, relay, _meta, scope) => {
           if (scope === 'protected') {
+            // A dropped connection is not a refusal. The socket reopens and
+            // replays the REQ, and the relay refuses then if it is going to;
+            // connection state is reported on its own (observeConnections).
+            if (_meta?.disconnected) return;
             // `restricted:` — authenticated but not admitted by the sidecar's
             // read policy; `auth-required:` only surfaces once AUTH failed.
             controlplaneConnection.protectedReadsReady = false;
