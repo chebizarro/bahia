@@ -244,11 +244,11 @@ func (e *SDKComposeExecutor) Ps(ctx context.Context, composeDir, serviceName str
 	if err != nil {
 		return nil, fmt.Errorf("compose sdk ps: %w", err)
 	}
-	project, err := e.loadProject(ctx, composeDir, nil)
+	projectName, _, err := e.projectServices(ctx, composeDir)
 	if err != nil {
-		return nil, fmt.Errorf("compose sdk ps: load project: %w", err)
+		return nil, fmt.Errorf("compose sdk ps: %w", err)
 	}
-	containers, err := svc.Ps(ctx, project.Name, api.PsOptions{Project: project, Services: []string{serviceName}})
+	containers, err := svc.Ps(ctx, projectName, api.PsOptions{Services: []string{serviceName}})
 	if err != nil {
 		return nil, fmt.Errorf("compose sdk ps: %w", err)
 	}
@@ -336,19 +336,44 @@ func (e *SDKComposeExecutor) DeployService(ctx context.Context, composeDir, serv
 	return nil
 }
 
+// projectServices returns the name of the project in composeDir and its
+// Compose services, each with its container name ("" when Compose names it).
+// For a unit Bahia applies, both come from the record of the unit's last apply
+// (render-state.json), so the unit's containers are found without reading a
+// Compose file. A record written before it named the services, and a project
+// Bahia has not applied, are read from the Compose files.
+func (e *SDKComposeExecutor) projectServices(ctx context.Context, composeDir string) (string, map[string]string, error) {
+	record, err := LoadRenderMetadata(composeDir)
+	if err != nil {
+		return "", nil, err
+	}
+	if record != nil && record.ProjectName != "" && len(record.ComposeServices) > 0 {
+		return record.ProjectName, record.ComposeServices, nil
+	}
+	project, err := e.loadProject(ctx, composeDir, nil)
+	if err != nil {
+		return "", nil, fmt.Errorf("load project: %w", err)
+	}
+	services := make(map[string]string, len(project.Services))
+	for name, service := range project.Services {
+		services[name] = service.ContainerName
+	}
+	return project.Name, services, nil
+}
+
 // composeServiceForTarget returns the project service a target name means: a
 // service of that name, or else the one service whose container_name it is.
 // An adopted container keeps its own name while Bahia recreates it under the
 // Compose service name it was adopted with ("bahia-web" in service "web").
 // Looked up by the container's name alone such a service was never found, so
 // it was recorded as stopped and drifted while it ran.
-func composeServiceForTarget(project *types.Project, target string) string {
-	if _, ok := project.Services[target]; ok {
+func composeServiceForTarget(services map[string]string, target string) string {
+	if _, ok := services[target]; ok {
 		return target
 	}
 	match := ""
-	for name, service := range project.Services {
-		if service.ContainerName != target {
+	for name, containerName := range services {
+		if containerName != target {
 			continue
 		}
 		if match != "" {
@@ -372,15 +397,15 @@ func (e *SDKComposeExecutor) RemoveService(ctx context.Context, composeDir, serv
 	if err != nil {
 		return fmt.Errorf("compose sdk rm: %w", err)
 	}
-	project, err := e.loadProject(ctx, composeDir, nil)
+	projectName, services, err := e.projectServices(ctx, composeDir)
 	if err != nil {
-		return fmt.Errorf("compose sdk rm: load project: %w", err)
+		return fmt.Errorf("compose sdk rm: %w", err)
 	}
-	if _, ok := project.Services[serviceName]; !ok {
-		return fmt.Errorf("compose sdk rm: service %q is not in project %q", serviceName, project.Name)
+	if _, ok := services[serviceName]; !ok {
+		return fmt.Errorf("compose sdk rm: service %q is not in project %q", serviceName, projectName)
 	}
 	if err := composeApplies.apply(func() error {
-		return svc.Remove(ctx, project.Name, api.RemoveOptions{Project: project, Stop: true, Force: true, Services: []string{serviceName}})
+		return svc.Remove(ctx, projectName, api.RemoveOptions{Stop: true, Force: true, Services: []string{serviceName}})
 	}); err != nil {
 		return fmt.Errorf("compose sdk rm: %w", err)
 	}

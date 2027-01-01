@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/docker/docker/api/types/container"
 	dockerclient "github.com/docker/docker/client"
 	"github.com/docker/go-connections/tlsconfig"
 	"github.com/google/uuid"
@@ -315,6 +316,17 @@ func (r *ComposeRuntime) RestartInstance(ctx context.Context, key domain.Managed
 	if containerID == "" {
 		return fmt.Errorf("no compose container found for target %s", serviceName)
 	}
+	if r.ExecutionMode() == ExecutionModeSDK {
+		docker, err := r.getDockerClient()
+		if err != nil {
+			return err
+		}
+		// No timeout of our own: the container's stop grace period applies.
+		if err := docker.ContainerRestart(ctx, containerID, container.StopOptions{}); err != nil {
+			return fmt.Errorf("docker restart: %w", err)
+		}
+		return nil
+	}
 	_, stderr, err := r.runCommandStdout(ctx, nil, r.composeArgs("restart", "--", serviceName)...)
 	if err != nil {
 		return fmt.Errorf("compose restart: %w: %s", err, domain.SanitizeEvidence(stderr))
@@ -335,6 +347,17 @@ func (r *ComposeRuntime) StopInstance(ctx context.Context, key domain.ManagedIns
 	if containerID == "" {
 		return fmt.Errorf("no compose container found for target %s", serviceName)
 	}
+	if r.ExecutionMode() == ExecutionModeSDK {
+		docker, err := r.getDockerClient()
+		if err != nil {
+			return err
+		}
+		// No timeout of our own: the container's stop grace period applies.
+		if err := docker.ContainerStop(ctx, containerID, container.StopOptions{}); err != nil {
+			return fmt.Errorf("docker stop: %w", err)
+		}
+		return nil
+	}
 	_, stderr, err := r.runCommandStdout(ctx, nil, r.composeArgs("stop", "--", serviceName)...)
 	if err != nil {
 		return fmt.Errorf("compose stop: %w: %s", err, domain.SanitizeEvidence(stderr))
@@ -346,11 +369,11 @@ func (r *ComposeRuntime) StopInstance(ctx context.Context, key domain.ManagedIns
 // (see composeServiceForTarget). A project that cannot be loaded leaves the
 // name as it is, and the lookup that follows reports the failure.
 func (r *ComposeRuntime) serviceForTarget(ctx context.Context, target string) string {
-	project, err := r.composeSDK().loadProject(ctx, r.projectDir, nil)
+	_, services, err := r.composeSDK().projectServices(ctx, r.projectDir)
 	if err != nil {
 		return target
 	}
-	return composeServiceForTarget(project, target)
+	return composeServiceForTarget(services, target)
 }
 
 func (r *ComposeRuntime) composeContainerID(ctx context.Context, serviceName string) (string, error) {
@@ -487,6 +510,20 @@ func (r *ComposeRuntime) Undeploy(ctx context.Context, serviceName string) error
 
 // StreamLogs streams Compose service logs.
 func (r *ComposeRuntime) StreamLogs(ctx context.Context, serviceName string, opts LogOptions) (<-chan LogEntry, error) {
+	if r.ExecutionMode() == ExecutionModeSDK {
+		containerID, err := r.composeContainerID(ctx, serviceName)
+		if err != nil {
+			return nil, err
+		}
+		if containerID == "" {
+			return nil, fmt.Errorf("no compose container found for target %s", serviceName)
+		}
+		observer, err := r.dockerHealthObserver()
+		if err != nil {
+			return nil, err
+		}
+		return observer.streamContainerLogs(ctx, containerID, opts)
+	}
 	logArgs := []string{"logs", "--no-log-prefix"}
 	if opts.Follow {
 		logArgs = append(logArgs, "-f")

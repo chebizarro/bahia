@@ -1,19 +1,16 @@
 package runtime
 
-import (
-	"testing"
-
-	"github.com/compose-spec/compose-go/v2/types"
-)
+import "testing"
 
 func TestComposeServiceForTarget(t *testing.T) {
-	project := &types.Project{Services: types.Services{
-		"web":          {Name: "web", ContainerName: "bahia-web"},
-		"khatru-relay": {Name: "khatru-relay", ContainerName: "khatru-relay"},
-		"a":            {Name: "a", ContainerName: "shared"},
-		"b":            {Name: "b", ContainerName: "shared"},
-		"plain":        {Name: "plain"},
-	}}
+	// Compose service -> container name.
+	project := map[string]string{
+		"web":          "bahia-web",
+		"khatru-relay": "khatru-relay",
+		"a":            "shared",
+		"b":            "shared",
+		"plain":        "",
+	}
 	for target, want := range map[string]string{
 		"web":          "web",          // a service name is itself
 		"bahia-web":    "web",          // an adopted container's own name

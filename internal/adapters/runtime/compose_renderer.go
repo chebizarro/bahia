@@ -50,6 +50,12 @@ type RenderMetadata struct {
 	NetworksDeclared  []string  `json:"networks_declared,omitempty"`
 	VolumesDeclared   []string  `json:"volumes_declared,omitempty"`
 
+	// ComposeServices maps each Compose service of the project to its
+	// container name ("" when Compose names the container). With ProjectName
+	// it is what Bahia needs to find the unit's containers again: there is no
+	// Compose file to read it from.
+	ComposeServices map[string]string `json:"compose_services,omitempty"`
+
 	// ServiceHashes maps service keys to their DesiredHash values at render time.
 	// Used by fragment eligibility to determine which services changed.
 	ServiceHashes map[string]string `json:"service_hashes,omitempty"`
@@ -130,6 +136,11 @@ func (r *ComposeRenderer) RenderDeploymentUnitPlan(ctx context.Context, environm
 	}
 	contentHash := fmt.Sprintf("sha256:%x", sha256.Sum256(composeYAML))
 
+	composeServices := make(map[string]string, len(plan.Services))
+	for _, svc := range plan.Services {
+		composeServices[composeServiceName(svc)] = svc.StableServiceKey
+	}
+
 	// Populate service hash and dependency maps for fragment eligibility.
 	serviceHashes := make(map[string]string, len(plan.Services))
 	serviceDependsOn := make(map[string][]string)
@@ -158,6 +169,7 @@ func (r *ComposeRenderer) RenderDeploymentUnitPlan(ctx context.Context, environm
 		ContentHash:       contentHash,
 		NetworksDeclared:  networks,
 		VolumesDeclared:   volumes,
+		ComposeServices:   composeServices,
 		ServiceHashes:     serviceHashes,
 		ServiceDependsOn:  serviceDependsOn,
 	}

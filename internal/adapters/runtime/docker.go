@@ -734,7 +734,11 @@ func (o *DockerObserver) StreamLogs(ctx context.Context, serviceName string, opt
 	if len(containers) == 0 {
 		return nil, fmt.Errorf("no container found for service %s", serviceName)
 	}
+	return o.streamContainerLogs(ctx, containers[0].ID, opts)
+}
 
+// streamContainerLogs streams the logs of one container.
+func (o *DockerObserver) streamContainerLogs(ctx context.Context, containerID string, opts LogOptions) (<-chan LogEntry, error) {
 	tail := "100"
 	if opts.Tail > 0 {
 		tail = fmt.Sprintf("%d", opts.Tail)
@@ -746,7 +750,7 @@ func (o *DockerObserver) StreamLogs(ctx context.Context, serviceName string, opt
 	}
 
 	url := fmt.Sprintf("%s/v1.44/containers/%s/logs?stdout=true&stderr=true&tail=%s&follow=%s&timestamps=true",
-		o.host, containers[0].ID, tail, follow)
+		o.host, containerID, tail, follow)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
