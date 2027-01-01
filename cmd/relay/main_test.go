@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -378,5 +379,31 @@ func TestNewSidecarWiresExternalMirrorTransport(t *testing.T) {
 	}
 	if err := runtime.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSoulFactoryKeysTheDaemonTrustsMayReadTheRelay(t *testing.T) {
+	operator, controller := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	openclaw, metiq := strings.Repeat("c", 64), strings.Repeat("d", 64)
+	cfg := enabledConfig("aa")
+	cfg.Nostr.Sidecar.ReadAuthAllowedPubkeys = []string{operator}
+	cfg.SoulFactory.SoulFactoryPubkey = controller
+	cfg.SoulFactory.RuntimePubkeys = map[string][]string{"openclaw": {openclaw}, "metiq": {metiq}}
+
+	var handed config.NostrConfig
+	ledger := &signerLedger{}
+	supervisor := newTestSupervisor(t, ledger, func(_ context.Context, nostrCfg config.NostrConfig, signer nostr.Signer, _ *zap.Logger) (sidecarRuntime, error) {
+		handed = nostrCfg
+		return &supervisorTestRuntime{started: make(chan struct{}), signer: signer}, nil
+	})
+	if _, _, err := supervisor.prepare(cfg); err != nil {
+		t.Fatalf("prepare() error = %v", err)
+	}
+	if want := []string{operator, controller, metiq, openclaw}; !slices.Equal(handed.Sidecar.ReadAuthAllowedPubkeys, want) {
+		t.Fatalf("relay readers = %v, want %v", handed.Sidecar.ReadAuthAllowedPubkeys, want)
+	}
+	// The loaded configuration is not changed by deriving the readers.
+	if !slices.Equal(cfg.Nostr.Sidecar.ReadAuthAllowedPubkeys, []string{operator}) {
+		t.Fatalf("configuration was modified: %v", cfg.Nostr.Sidecar.ReadAuthAllowedPubkeys)
 	}
 }

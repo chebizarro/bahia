@@ -7,8 +7,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 
 	"fiatjaf.com/nostr"
@@ -120,6 +122,23 @@ type runtimeSupervisor struct {
 	signer        *serviceSigner
 }
 
+// withSoulFactoryReaders returns the relay settings with the SoulFactory
+// controller key and every pinned runtime key added to the readers. The
+// daemon sends these keys their control requests over this relay and trusts
+// what they sign; a runtime that may not read here never hears a request.
+func withSoulFactoryReaders(cfg *config.Config) config.NostrConfig {
+	nostrCfg := cfg.Nostr
+	readers := slices.Clone(nostrCfg.Sidecar.ReadAuthAllowedPubkeys)
+	if controller := cfg.SoulFactory.SoulFactoryPubkey; controller != "" {
+		readers = append(readers, controller)
+	}
+	for _, target := range slices.Sorted(maps.Keys(cfg.SoulFactory.RuntimePubkeys)) {
+		readers = append(readers, cfg.SoulFactory.RuntimePubkeys[target]...)
+	}
+	nostrCfg.Sidecar.ReadAuthAllowedPubkeys = readers
+	return nostrCfg
+}
+
 // prepare builds the runtime for cfg without disturbing the active one. It
 // reuses the open signer when cfg leaves the service signer unchanged and
 // opens a new one otherwise; a new signer is closed here if the runtime
@@ -155,7 +174,7 @@ func (s *runtimeSupervisor) prepare(cfg *config.Config) (sidecarRuntime, *servic
 		}
 		signer = opened
 	}
-	runtime, err := s.factory(s.rootCtx, cfg.Nostr, signer.keyer, s.logger)
+	runtime, err := s.factory(s.rootCtx, withSoulFactoryReaders(cfg), signer.keyer, s.logger)
 	if err != nil {
 		s.discard(signer)
 		return nil, nil, err
