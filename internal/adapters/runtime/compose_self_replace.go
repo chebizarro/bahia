@@ -3,9 +3,11 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -107,7 +109,10 @@ func (e *SDKComposeExecutor) ownContainerIn(ctx context.Context, project *types.
 // process, and the caller then does the up in-process. A nil error with
 // handled true means the helper succeeded and this process is still alive:
 // nothing of its own needed replacing.
-func (e *SDKComposeExecutor) upThroughHelper(ctx context.Context, svc api.Compose, project *types.Project, pullPolicy string, upArgs ...string) (handled bool, err error) {
+//
+// The helper gets the apply itself, rendered project and secrets included, on
+// its standard input: nothing is written to disk for it to read.
+func (e *SDKComposeExecutor) upThroughHelper(ctx context.Context, svc api.Compose, project *types.Project, in composeApply) (handled bool, err error) {
 	own, err := e.ownContainerIn(ctx, project)
 	if err != nil || own == nil {
 		return err != nil, err
@@ -122,7 +127,7 @@ func (e *SDKComposeExecutor) upThroughHelper(ctx context.Context, svc api.Compos
 	if domain.IsRecoveredDeploymentRun(ctx) {
 		return true, e.notResumed(ctx, "bahia-self-replace-"+project.Name)
 	}
-	if pullPolicy == "" {
+	if in.PullPolicy == "" {
 		applyComposePullPolicy(project, "missing")
 	}
 	if err := svc.Pull(ctx, project, api.PullOptions{Quiet: true}); err != nil {
@@ -141,27 +146,48 @@ func (e *SDKComposeExecutor) upThroughHelper(ctx context.Context, svc api.Compos
 		return true, err
 	}
 	// The helper finds every image present, so it never needs credentials.
-	args := append([]string{ComposeUpCommand, "-pull-policy", "missing", "-own-container", own.ID}, upArgs...)
+	in.PullPolicy = "missing"
+	order, err := json.Marshal(in)
+	if err != nil {
+		return true, fmt.Errorf("compose self replace: encode the apply for the helper: %w", err)
+	}
+	args := []string{ComposeUpCommand, "-own-container", own.ID}
 	if host := strings.TrimSpace(e.runtime.dockerHost); host != "" {
 		args = append(args, "-docker-host", host)
 	}
 	created, err := docker.ContainerCreate(ctx,
 		&container.Config{
-			Image:      own.Image,
-			Entrypoint: []string{"bahia-server"},
-			Cmd:        args,
-			User:       own.Config.User,
-			Labels:     map[string]string{selfReplaceLabel: project.Name},
+			Image:       own.Image,
+			Entrypoint:  []string{"bahia-server"},
+			Cmd:         args,
+			User:        own.Config.User,
+			Labels:      map[string]string{selfReplaceLabel: project.Name},
+			OpenStdin:   true,
+			StdinOnce:   true,
+			AttachStdin: true,
 		},
 		&container.HostConfig{VolumesFrom: []string{own.ID}, GroupAdd: own.HostConfig.GroupAdd},
 		nil, nil, name)
 	if err != nil {
 		return true, fmt.Errorf("compose self replace: create helper: %w", err)
 	}
+	stdin, err := docker.ContainerAttach(ctx, created.ID, container.AttachOptions{Stream: true, Stdin: true})
+	if err != nil {
+		// Nothing was started and this daemon is untouched; leave no helper behind.
+		return true, errors.Join(fmt.Errorf("compose self replace: attach to helper: %w", err),
+			docker.ContainerRemove(ctx, created.ID, container.RemoveOptions{Force: true}))
+	}
+	defer stdin.Close()
 	e.logger.Info("compose apply: project includes this daemon, running up in a helper container",
 		zap.String("project", project.Name), zap.String("helper", name), zap.String("own_container", own.ID))
 	if err := docker.ContainerStart(ctx, created.ID, container.StartOptions{}); err != nil {
 		return true, fmt.Errorf("compose self replace: start helper: %w", err)
+	}
+	if _, err := stdin.Conn.Write(order); err != nil {
+		return true, fmt.Errorf("compose self replace: hand the apply to the helper: %w", err)
+	}
+	if err := stdin.CloseWrite(); err != nil {
+		return true, fmt.Errorf("compose self replace: end the helper's input: %w", err)
 	}
 
 	statusCh, errCh := docker.ContainerWait(ctx, created.ID, container.WaitConditionNotRunning)
@@ -246,32 +272,29 @@ func (e *SDKComposeExecutor) containerLogTail(ctx context.Context, id, lines str
 	return strings.TrimSpace(out.String())
 }
 
-// RunComposeUp is the helper's side: it parses the arguments after
-// ComposeUpCommand and runs that up in this process. With -service it brings
-// up one service from its fragment; without, the whole project.
-func RunComposeUp(ctx context.Context, args []string, logger *zap.Logger) error {
+// RunComposeUp is the helper's side: it reads the apply from input (see
+// upThroughHelper) and runs it in this process.
+func RunComposeUp(ctx context.Context, args []string, input io.Reader, logger *zap.Logger) error {
 	flags := flag.NewFlagSet(ComposeUpCommand, flag.ContinueOnError)
-	composeDir := flags.String("compose-dir", "", "directory holding the rendered Compose project")
-	fragment := flags.String("fragment", "", "service fragment file")
-	service := flags.String("service", "", "Compose service to bring up")
-	removeOrphans := flags.Bool("remove-orphans", false, "remove containers of services no longer in the project")
-	pullPolicy := flags.String("pull-policy", "", "Compose pull policy")
 	dockerHost := flags.String("docker-host", "", "Docker endpoint")
 	ownContainer := flags.String("own-container", "", "container of the daemon that asked; if the up replaces it and the new one is not good, it is restored")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if *composeDir == "" || (*fragment == "") != (*service == "") {
-		return fmt.Errorf("%s: -compose-dir is required, and -fragment and -service go together", ComposeUpCommand)
+	order, err := io.ReadAll(input)
+	if err != nil {
+		return fmt.Errorf("%s: read the apply: %w", ComposeUpCommand, err)
 	}
-	executor := NewSDKComposeExecutor(NewComposeRuntimeWithDockerHost(*composeDir, *dockerHost, logger), logger)
+	var in composeApply
+	if err := json.Unmarshal(order, &in); err != nil {
+		return fmt.Errorf("%s: decode the apply: %w", ComposeUpCommand, err)
+	}
+	if strings.TrimSpace(in.WorkingDir) == "" || len(in.ComposeYAML) == 0 {
+		return fmt.Errorf("%s: the apply names no working directory or project", ComposeUpCommand)
+	}
+	executor := NewSDKComposeExecutor(NewComposeRuntimeWithDockerHost(in.WorkingDir, *dockerHost, logger), logger)
 	defer func() { _ = executor.Close() }()
-	run := func() error {
-		if *service != "" {
-			return executor.upService(ctx, *composeDir, *fragment, *service, *pullPolicy, false)
-		}
-		return executor.up(ctx, *composeDir, *pullPolicy, *removeOrphans, false)
-	}
+	run := func() error { return executor.applyRendered(ctx, in, false) }
 	if *ownContainer == "" {
 		return run()
 	}
@@ -283,7 +306,7 @@ func RunComposeUp(ctx context.Context, args []string, logger *zap.Logger) error 
 	if err != nil {
 		return fmt.Errorf("%s: inspect the daemon's container before the up: %w", ComposeUpCommand, err)
 	}
-	executor.keepPreviousDaemonLog(ctx, *composeDir, previous, time.Now())
+	executor.keepPreviousDaemonLog(ctx, in.WorkingDir, previous, time.Now())
 	since := time.Now().Add(-time.Second)
 	return executor.confirmOrRestoreOwn(ctx, previous, since, run())
 }

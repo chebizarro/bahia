@@ -433,12 +433,12 @@ func (e *SDKComposeExecutor) Validate(ctx context.Context, staged *StagedFiles) 
 // Up converges the full project, the in-process equivalent of
 // `docker compose up -d [--remove-orphans] [--pull <policy>]`.
 func (e *SDKComposeExecutor) Up(ctx context.Context, composeDir string, pullPolicy string, removeOrphans bool) (string, string, error) {
-	return "", "", e.up(ctx, composeDir, pullPolicy, removeOrphans, true)
+	return "", "", e.up(ctx, composeDir, pullPolicy, removeOrphans)
 }
 
-// up brings the whole project up. With viaHelper, a project that includes
-// this process's own container is brought up from a helper container.
-func (e *SDKComposeExecutor) up(ctx context.Context, composeDir, pullPolicy string, removeOrphans, viaHelper bool) error {
+// up brings the whole project up from its files, in this process. The applier
+// no longer comes here in SDK mode (see applyInMemory).
+func (e *SDKComposeExecutor) up(ctx context.Context, composeDir, pullPolicy string, removeOrphans bool) error {
 	svc, err := e.service()
 	if err != nil {
 		return err
@@ -452,16 +452,6 @@ func (e *SDKComposeExecutor) up(ctx context.Context, composeDir, pullPolicy stri
 	}
 	pullPolicy = normalizeComposePullPolicy(pullPolicy)
 	applyComposePullPolicy(project, pullPolicy)
-
-	if viaHelper {
-		helperArgs := []string{"-compose-dir", composeDir}
-		if removeOrphans {
-			helperArgs = append(helperArgs, "-remove-orphans")
-		}
-		if handled, err := e.upThroughHelper(ctx, svc, project, pullPolicy, helperArgs...); handled {
-			return err
-		}
-	}
 
 	e.logger.Info("compose desired-state apply: running up (sdk)",
 		zap.String("compose_dir", composeDir),
@@ -506,12 +496,12 @@ func (e *SDKComposeExecutor) ValidateWithFragment(ctx context.Context, composeDi
 // The --no-deps selection mirrors the upstream CLI exactly:
 // project.WithSelectedServices(services, types.IgnoreDependencies).
 func (e *SDKComposeExecutor) UpService(ctx context.Context, composeDir string, fragmentFile string, serviceKey string, pullPolicy string) (string, string, error) {
-	return "", "", e.upService(ctx, composeDir, fragmentFile, serviceKey, pullPolicy, true)
+	return "", "", e.upService(ctx, composeDir, fragmentFile, serviceKey, pullPolicy)
 }
 
-// upService brings one service up. With viaHelper, a service whose running
-// container is this process's own is brought up from a helper container.
-func (e *SDKComposeExecutor) upService(ctx context.Context, composeDir, fragmentFile, serviceKey, pullPolicy string, viaHelper bool) error {
+// upService brings one service up from its fragment file, in this process. The
+// applier no longer comes here in SDK mode (see applyInMemory).
+func (e *SDKComposeExecutor) upService(ctx context.Context, composeDir, fragmentFile, serviceKey, pullPolicy string) error {
 	svc, err := e.service()
 	if err != nil {
 		return err
@@ -530,12 +520,6 @@ func (e *SDKComposeExecutor) upService(ctx context.Context, composeDir, fragment
 
 	pullPolicy = normalizeComposePullPolicy(pullPolicy)
 	applyComposePullPolicy(project, pullPolicy)
-
-	if viaHelper {
-		if handled, err := e.upThroughHelper(ctx, svc, project, pullPolicy, "-compose-dir", composeDir, "-fragment", fragmentFile, "-service", serviceKey); handled {
-			return err
-		}
-	}
 
 	e.logger.Info("compose fragment apply: running up service (sdk)",
 		zap.String("compose_dir", composeDir),

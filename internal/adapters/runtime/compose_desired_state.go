@@ -38,8 +38,11 @@ type ComposeDesiredStateApplier struct {
 	renderer *ComposeRenderer
 	staging  *ComposeStagingManager
 	runner   CommandRunner
+	// executor runs the Compose CLI over rendered files (execution_mode=cli).
 	executor ComposeExecutor
-	logger   *zap.Logger
+	// sdk applies from memory (execution_mode=sdk); nil in CLI mode.
+	sdk    *SDKComposeExecutor
+	logger *zap.Logger
 
 	// fragmentEligibilityFn is the function used to check fragment eligibility.
 	// When nil the production CheckFragmentEligibility is used.
@@ -62,12 +65,14 @@ type ComposeDesiredStateApplier struct {
 // embedded Compose SDK) from the runtime's configured execution mode.
 func NewComposeDesiredStateApplier(rt *ComposeRuntime, logger *zap.Logger) *ComposeDesiredStateApplier {
 	runner := &execCommandRunner{}
+	executor, sdk := newComposeExecutor(rt, runner, logger)
 	return &ComposeDesiredStateApplier{
 		runtime:  rt,
 		renderer: NewComposeRenderer(),
 		staging:  NewComposeStagingManager(logger),
 		runner:   runner,
-		executor: newComposeExecutor(rt, runner, logger),
+		executor: executor,
+		sdk:      sdk,
 		logger:   logger,
 	}
 }
@@ -75,22 +80,24 @@ func NewComposeDesiredStateApplier(rt *ComposeRuntime, logger *zap.Logger) *Comp
 // newComposeExecutor selects the Compose executor for the runtime's
 // configured execution mode: the embedded Compose v5 SDK for
 // execution_mode=sdk, the CLI compatibility path otherwise.
-func newComposeExecutor(rt *ComposeRuntime, runner CommandRunner, logger *zap.Logger) ComposeExecutor {
+func newComposeExecutor(rt *ComposeRuntime, runner CommandRunner, logger *zap.Logger) (ComposeExecutor, *SDKComposeExecutor) {
 	if rt != nil && rt.ExecutionMode() == ExecutionModeSDK {
-		return rt.composeSDK()
+		return nil, rt.composeSDK()
 	}
-	return NewCLIComposeExecutor(rt, runner, logger)
+	return NewCLIComposeExecutor(rt, runner, logger), nil
 }
 
 // NewComposeDesiredStateApplierWithRunner creates an applier with a custom
 // CommandRunner, useful for testing without Docker.
 func NewComposeDesiredStateApplierWithRunner(rt *ComposeRuntime, runner CommandRunner, logger *zap.Logger) *ComposeDesiredStateApplier {
+	executor, sdk := newComposeExecutor(rt, runner, logger)
 	return &ComposeDesiredStateApplier{
 		runtime:  rt,
 		renderer: NewComposeRenderer(),
 		staging:  NewComposeStagingManagerWithRunner(logger, runner),
 		runner:   runner,
-		executor: newComposeExecutor(rt, runner, logger),
+		executor: executor,
+		sdk:      sdk,
 		logger:   logger,
 	}
 }
@@ -100,7 +107,9 @@ func NewComposeDesiredStateApplierWithRunner(rt *ComposeRuntime, runner CommandR
 // ---------------------------------------------------------------------------
 
 // ApplyDesiredState converges the Compose project to match the desired
-// environment plan. The flow is:
+// environment plan. With execution_mode=sdk the unit is rendered and applied
+// in memory and no Compose file is written (see applyInMemory). With
+// execution_mode=cli the Compose CLI needs files to read, and the flow is:
 //
 //  1. Validate ownership of the unit-owned compose directory.
 //  2. Select and render the target deployment unit into canonical Compose YAML.
@@ -124,7 +133,6 @@ func (a *ComposeDesiredStateApplier) ApplyDesiredState(ctx context.Context, req 
 	}
 
 	composeDir := a.runtime.projectDir
-	executionMode := a.executor.ExecutionMode()
 
 	// Step 1: Validate ownership.
 	if err := a.runtime.ValidateOwnership(ComposeOwnershipConfig{}); err != nil {
@@ -143,6 +151,11 @@ func (a *ComposeDesiredStateApplier) ApplyDesiredState(ctx context.Context, req 
 	if err != nil {
 		return nil, fmt.Errorf("compose desired-state apply: unit selection failed: %w", err)
 	}
+
+	if a.sdk != nil {
+		return a.applyInMemory(ctx, req, unitPlan)
+	}
+	executionMode := a.executor.ExecutionMode()
 
 	// Step 2a: Try the fragment apply optimisation (service-scoped overlay).
 	// Returns (result, nil) on success, (nil, nil) to fall through, or (nil, err)

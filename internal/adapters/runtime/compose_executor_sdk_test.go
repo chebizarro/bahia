@@ -180,8 +180,8 @@ func TestComposeRuntimeSDKRetireClosesExecutor(t *testing.T) {
 	dir := t.TempDir()
 	r := &ComposeRuntime{projectDir: dir, executionMode: ExecutionModeSDK, logger: zap.NewNop()}
 	applier := NewComposeDesiredStateApplier(r, zap.NewNop())
-	executor, ok := applier.executor.(*SDKComposeExecutor)
-	if !ok || r.sdkExecutor != executor {
+	executor := applier.sdk
+	if executor == nil || r.sdkExecutor != executor || applier.executor != nil {
 		t.Fatal("desired-state applier must share the runtime-owned SDK executor")
 	}
 	executor.newService = func() (api.Compose, error) { return &fakeComposeService{}, nil }
@@ -630,13 +630,13 @@ func TestNewComposeExecutor_SelectsByExecutionMode(t *testing.T) {
 	runner := &execCommandRunner{}
 
 	cliRT := NewComposeRuntime(t.TempDir(), logger)
-	if _, ok := newComposeExecutor(cliRT, runner, logger).(*CLIComposeExecutor); !ok {
-		t.Error("default execution mode must select CLIComposeExecutor")
+	if files, memory := newComposeExecutor(cliRT, runner, logger); memory != nil || files == nil {
+		t.Error("default execution mode must apply from files through the CLI")
 	}
 
 	sdkRT := NewComposeRuntime(t.TempDir(), logger)
 	sdkRT.executionMode = ExecutionModeSDK
-	if _, ok := newComposeExecutor(sdkRT, runner, logger).(*SDKComposeExecutor); !ok {
-		t.Error("sdk execution mode must select SDKComposeExecutor")
+	if files, memory := newComposeExecutor(sdkRT, runner, logger); memory == nil || files != nil {
+		t.Error("sdk execution mode must apply from memory through the SDK")
 	}
 }

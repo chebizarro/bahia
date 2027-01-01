@@ -44,19 +44,11 @@ func TestComposeServiceReplacesItsOwnContainerThroughAHelper(t *testing.T) {
 
 	project := fmt.Sprintf("bahia-self-%d", time.Now().UnixNano())
 	containerName := project + "-daemon"
-	recipe := "name: " + project + "\nservices:\n  daemon:\n    image: alpine:3.20\n    container_name: " + containerName +
-		"\n    command: [\"sh\", \"-c\", \"echo the-previous-daemon-said-this; exec sleep 600\"]\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n      - " +
+	// The rendered project, whole each time: nothing of it is on disk.
+	base := "name: " + project + "\nservices:\n  daemon:\n    image: alpine:3.20\n    container_name: " + containerName +
+		"\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n      - " +
 		managed + ":" + managed + "\n      - " + bin + ":/usr/local/bin/bahia-server:ro\n"
-	if err := os.WriteFile(filepath.Join(managed, composeFileName), []byte(recipe), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	fragment := filepath.Join(managed, "daemon.yml")
-	writeFragment := func(seconds string) {
-		t.Helper()
-		if err := os.WriteFile(fragment, []byte("services:\n  daemon:\n    command: [\"sleep\", \""+seconds+"\"]\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
+	sleeping := func(seconds string) string { return "    command: [\"sleep\", \"" + seconds + "\"]\n" }
 	docker := func(args ...string) string {
 		t.Helper()
 		out, err := exec.Command("docker", args...).CombinedOutput()
@@ -76,15 +68,19 @@ func TestComposeServiceReplacesItsOwnContainerThroughAHelper(t *testing.T) {
 	core, logs := observer.New(zap.InfoLevel)
 	executor := NewSDKComposeExecutor(NewComposeRuntime(managed, zap.NewNop()), zap.New(core))
 	t.Cleanup(func() { _ = executor.Close() })
-	if _, _, err := executor.Up(ctx, managed, "", false); err != nil {
+	// up applies the project with the daemon service defined as given: the
+	// one service when service is named, the whole project otherwise.
+	up := func(ctx context.Context, service, definition string) error {
+		return executor.applyRendered(ctx, composeApply{WorkingDir: managed, ComposeYAML: []byte(base + definition), Service: service}, true)
+	}
+	if err := up(ctx, "", "    command: [\"sh\", \"-c\", \"echo the-previous-daemon-said-this; exec sleep 600\"]\n"); err != nil {
 		t.Fatalf("project up: %v", err)
 	}
 	original := docker("inspect", "--format", "{{.Id}}", containerName)
 	// This test process stands in for the daemon running in that container.
 	executor.ownContainerID = func() string { return docker("inspect", "--format", "{{.Id}}", containerName) }
 
-	writeFragment("601")
-	if _, _, err := executor.UpService(ctx, managed, fragment, "daemon", ""); err != nil {
+	if err := up(ctx, "daemon", sleeping("601")); err != nil {
 		t.Fatalf("up of the own service: %v", err)
 	}
 	replaced := docker("inspect", "--format", "{{.Id}} {{.State.Running}} {{join .Config.Cmd \" \"}}", containerName)
@@ -102,24 +98,24 @@ func TestComposeServiceReplacesItsOwnContainerThroughAHelper(t *testing.T) {
 	if body, err := os.ReadFile(kept[0]); err != nil || !strings.Contains(string(body), "the-previous-daemon-said-this") {
 		t.Fatalf("kept log = %q, %v; want the replaced container's output", body, err)
 	}
+	// The helper was handed the project on its standard input: the kept log
+	// is all the swap left in the directory.
+	if entries, err := os.ReadDir(managed); err != nil || len(entries) != 1 || entries[0].Name() != ".bahia" {
+		t.Fatalf("the unit's directory holds %v, %v; want only .bahia", entries, err)
+	}
+	if entries, err := os.ReadDir(filepath.Join(managed, ".bahia")); err != nil || len(entries) != 1 || entries[0].Name() != "self-deploy" {
+		t.Fatalf(".bahia holds %v, %v; want only the kept logs", entries, err)
+	}
 
-	if _, _, err := executor.UpService(ctx, managed, fragment, "daemon", ""); err != nil {
+	if err := up(ctx, "daemon", sleeping("601")); err != nil {
 		t.Fatalf("second up of the own service: %v", err)
 	}
 	if again := docker("inspect", "--format", "{{.Id}} {{.State.Running}} {{join .Config.Cmd \" \"}}", containerName); again != replaced {
 		t.Fatalf("an up with nothing to change gave %q, want %q", again, replaced)
 	}
 
-	// A whole-project up takes the same road: the first apply of a unit, and
-	// the fall-back after a failed service up, are whole-project ups.
-	recipe = strings.Replace(recipe, `["sh", "-c", "echo the-previous-daemon-said-this; exec sleep 600"]`, `["sleep", "602"]`, 1)
-	if err := os.WriteFile(filepath.Join(managed, composeFileName), []byte(recipe), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(fragment); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := executor.Up(ctx, managed, "", false); err != nil {
+	// A whole-unit up takes the same road: the first apply of a unit is one.
+	if err := up(ctx, "", sleeping("602")); err != nil {
 		t.Fatalf("project up that includes the own service: %v", err)
 	}
 	if whole := docker("inspect", "--format", "{{.Id}} {{.State.Running}} {{join .Config.Cmd \" \"}}", containerName); strings.HasPrefix(whole, strings.Fields(replaced)[0]) || !strings.HasSuffix(whole, " true sleep 602") {
@@ -132,8 +128,7 @@ func TestComposeServiceReplacesItsOwnContainerThroughAHelper(t *testing.T) {
 	// A helper that is still running is in the middle of a swap. A second up
 	// waits for it; it does not remove it.
 	docker("run", "-d", "--name", helperName, "alpine:3.20", "sh", "-c", "sleep 4; touch /finished; sleep 1")
-	writeFragment("603")
-	if _, _, err := executor.UpService(ctx, managed, fragment, "daemon", ""); err != nil {
+	if err := up(ctx, "daemon", sleeping("603")); err != nil {
 		t.Fatalf("up while another helper was running: %v", err)
 	}
 	if waited := logs.FilterMessageSnippet("already bringing this project up").Len(); waited != 1 {
@@ -145,53 +140,39 @@ func TestComposeServiceReplacesItsOwnContainerThroughAHelper(t *testing.T) {
 
 	// A daemon that already is the desired container is not replaced again,
 	// and a run found unfinished at start never replaces the daemon at all.
-	writeHashed := func(seconds, hash string) {
-		t.Helper()
-		body := "services:\n  daemon:\n    command: [\"sleep\", \"" + seconds + "\"]\n    labels:\n      bahia.desired_hash: " + hash + "\n"
-		if err := os.WriteFile(fragment, []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
+	hashed := func(seconds, hash string) string {
+		return sleeping(seconds) + "    labels:\n      bahia.desired_hash: " + hash + "\n"
 	}
 	helperRuns := func() int { return logs.FilterMessageSnippet("running up in a helper container").Len() }
-	writeHashed("605", "hash-a")
-	if _, _, err := executor.UpService(ctx, managed, fragment, "daemon", ""); err != nil {
+	if err := up(ctx, "daemon", hashed("605", "hash-a")); err != nil {
 		t.Fatalf("up to hash-a: %v", err)
 	}
 	swapped, runs := docker("inspect", "--format", "{{.Id}}", containerName), helperRuns()
 	recovered := domain.WithRecoveredDeploymentRun(ctx)
 	for _, c := range []context.Context{ctx, recovered} {
-		if _, _, err := executor.UpService(c, managed, fragment, "daemon", ""); err != nil {
+		if err := up(c, "daemon", hashed("605", "hash-a")); err != nil {
 			t.Fatalf("up when already the desired container: %v", err)
 		}
 	}
 	if helperRuns() != runs || docker("inspect", "--format", "{{.Id}}", containerName) != swapped {
 		t.Fatal("a daemon that already was the desired container was sent through the helper again")
 	}
-	writeHashed("606", "hash-b")
-	if _, _, err := executor.UpService(recovered, managed, fragment, "daemon", ""); !errors.Is(err, ErrSelfDeployNotResumed) {
+	if err := up(recovered, "daemon", hashed("606", "hash-b")); !errors.Is(err, ErrSelfDeployNotResumed) {
 		t.Fatalf("recovered run that would replace the daemon = %v, want it refused", err)
 	}
-	if _, _, err := executor.Up(recovered, managed, "", false); err != nil && !errors.Is(err, ErrSelfDeployNotResumed) {
-		t.Fatalf("recovered whole-project up = %v", err)
+	if err := up(recovered, "", hashed("606", "hash-b")); !errors.Is(err, ErrSelfDeployNotResumed) {
+		t.Fatalf("recovered whole-unit up that would replace the daemon = %v, want it refused", err)
 	}
 	if helperRuns() != runs || docker("inspect", "--format", "{{.Id}}", containerName) != swapped {
 		t.Fatal("a recovered run replaced the daemon")
 	}
-	writeFragment("607")
 
 	// The helper waits for Docker's verdict on the new container. One that
 	// Docker reports healthy stays.
-	writeBody := func(service string) {
-		t.Helper()
-		if err := os.WriteFile(fragment, []byte("services:\n  daemon:\n"+service), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
 	state := func() string {
 		return docker("inspect", "--format", "{{.State.Running}} {{join .Config.Cmd \" \"}}", containerName)
 	}
-	writeBody("    command: [\"sleep\", \"608\"]\n    healthcheck:\n      test: [\"CMD\", \"true\"]\n      interval: 1s\n")
-	if _, _, err := executor.UpService(ctx, managed, fragment, "daemon", ""); err != nil {
+	if err := up(ctx, "daemon", sleeping("608")+"    healthcheck:\n      test: [\"CMD\", \"true\"]\n      interval: 1s\n"); err != nil {
 		t.Fatalf("up to a definition with a passing health check: %v", err)
 	}
 	if health := docker("inspect", "--format", "{{.State.Health.Status}}", containerName); health != "healthy" {
@@ -202,10 +183,9 @@ func TestComposeServiceReplacesItsOwnContainerThroughAHelper(t *testing.T) {
 	// previous container is put back as it was.
 	for want, bad := range map[string]string{
 		"exited with code 3":     "    command: [\"sh\", \"-c\", \"exit 3\"]\n    restart: \"no\"\n",
-		"its health check fails": "    command: [\"sleep\", \"609\"]\n    healthcheck:\n      test: [\"CMD\", \"false\"]\n      interval: 1s\n      retries: 2\n",
+		"its health check fails": sleeping("609") + "    healthcheck:\n      test: [\"CMD\", \"false\"]\n      interval: 1s\n      retries: 2\n",
 	} {
-		writeBody(bad)
-		_, _, err := executor.UpService(ctx, managed, fragment, "daemon", "")
+		err := up(ctx, "daemon", bad)
 		if err == nil || !strings.Contains(err.Error(), "the previous container was restored") {
 			t.Fatalf("up to a definition that does not come up (%s) = %v, want the previous container restored", want, err)
 		}
@@ -221,17 +201,14 @@ func TestComposeServiceReplacesItsOwnContainerThroughAHelper(t *testing.T) {
 		}
 		// The restored daemon finds the run unfinished: it is refused, with
 		// the helper's reason.
-		_, _, err = executor.UpService(recovered, managed, fragment, "daemon", "")
+		err = up(recovered, "daemon", bad)
 		if !errors.Is(err, ErrSelfDeployNotResumed) || !strings.Contains(err.Error(), "the last self-deploy failed") {
 			t.Fatalf("recovered run after a restore = %v, want it refused with the helper's reason", err)
 		}
 	}
 
 	// A helper that fails reports why.
-	if err := os.WriteFile(fragment, []byte("services:\n  daemon:\n    image: alpine:3.20\n    container_name: "+containerName+"\n    network_mode: \"container:does-not-exist-"+project+"\"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_, _, err = executor.UpService(ctx, managed, fragment, "daemon", "")
+	err = up(ctx, "daemon", sleeping("610")+"    network_mode: \"container:does-not-exist-"+project+"\"\n")
 	if err == nil || !strings.Contains(err.Error(), "helper exited") {
 		t.Fatalf("up with a definition that cannot start = %v, want the helper's failure", err)
 	}

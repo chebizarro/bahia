@@ -24,7 +24,7 @@ func main() {
 		os.Exit(1)
 	}
 	if len(os.Args) > 1 && os.Args[1] == runtime.ComposeUpCommand {
-		if err := runtime.RunComposeUp(context.Background(), os.Args[2:], logger); err != nil {
+		if err := runtime.RunComposeUp(context.Background(), os.Args[2:], os.Stdin, logger); err != nil {
 			logger.Error(fmt.Sprintf("%s: %v", runtime.ComposeUpCommand, err))
 			os.Exit(1)
 		}
