@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/khatru"
@@ -61,8 +60,9 @@ type readAuthPolicy struct {
 	extraReadersMu sync.RWMutex
 	extraReaders   map[string]bool
 
-	// deniedReaders counts refusals of signed-in keys since start.
-	deniedReaders atomic.Uint64
+	// denied counts the refusals of each signed-in key since start.
+	deniedMu sync.Mutex
+	denied   map[string]uint64
 }
 
 // withAuthorizedOperatorsAsReaders returns the sidecar settings with the
@@ -355,12 +355,45 @@ func (r *readAuthPolicy) checkReadAuth(ctx context.Context, filter nostr.Filter)
 		// sees as "denied" and reports; it was not in the log at all. (An
 		// unauthenticated REQ is the first half of every NIP-42 exchange and
 		// is not logged.)
-		r.logger.Warn("read auth refused a signed-in key that is not a reader",
-			zap.String("pubkey", authedPubkey.Hex()),
-			zap.Int("filter_kinds", len(filter.Kinds)),
-			zap.Uint64("refusals", r.deniedReaders.Add(1)))
+		//
+		// A client that is refused asks again, some of them every second:
+		// the first version of this line was written 2586 times in fifteen
+		// minutes for one key. A key's refusals are logged at the 1st, 10th,
+		// 100th and so on, with the count.
+		if count, say := r.noteDeniedReader(authedPubkey.Hex()); say {
+			r.logger.Warn("read auth refused a signed-in key that is not a reader",
+				zap.String("pubkey", authedPubkey.Hex()),
+				zap.String("remote_ip", khatru.GetIP(ctx)),
+				zap.Int("filter_kinds", len(filter.Kinds)),
+				zap.Uint64("refusals_of_this_key", count))
+		}
 	}
 	return true, reason
+}
+
+// maxDeniedReaders bounds the keys whose refusals are counted. Any key can
+// authenticate, so the set is not left to grow: when it is full it starts
+// again, and a key still being refused is logged once more.
+const maxDeniedReaders = 1024
+
+// noteDeniedReader counts one refusal of key and says whether to log it: at
+// the 1st, 10th, 100th, ... refusal.
+func (r *readAuthPolicy) noteDeniedReader(key string) (uint64, bool) {
+	r.deniedMu.Lock()
+	defer r.deniedMu.Unlock()
+	if r.denied == nil || (len(r.denied) >= maxDeniedReaders && r.denied[key] == 0) {
+		r.denied = make(map[string]uint64)
+	}
+	r.denied[key]++
+	count := r.denied[key]
+	for n := count; ; n /= 10 {
+		if n == 1 {
+			return count, true
+		}
+		if n%10 != 0 {
+			return count, false
+		}
+	}
 }
 
 // isAllowedReader reports whether pubkey is permitted to read protected kinds.

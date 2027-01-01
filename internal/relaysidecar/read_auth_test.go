@@ -351,19 +351,29 @@ func TestReadAuthEnforce_LogsOnlyTheSignedInKeyItRefuses(t *testing.T) {
 		t.Fatalf("%d lines logged for an unauthenticated REQ and a reader, want none", n)
 	}
 
+	// A refused client asks again, often every second. Its refusals are
+	// logged at the 1st, 10th and 100th, not each time.
 	stranger := nostr.Generate()
-	for range 2 {
+	for range 150 {
 		if reject, _ := server.readAuth.checkReadAuth(khatru.ForceSetAuthed(context.Background(), stranger.Public()), filter); !reject {
 			t.Fatal("a signed-in key that is not a reader was not refused")
 		}
 	}
 	entries := logs.All()
-	if len(entries) != 2 {
-		t.Fatalf("%d lines logged for two refusals of a signed-in key, want 2", len(entries))
+	if len(entries) != 3 {
+		t.Fatalf("%d lines logged for 150 refusals of one signed-in key, want 3 (the 1st, 10th and 100th)", len(entries))
 	}
-	fields := entries[1].ContextMap()
-	if fields["pubkey"] != stranger.Public().Hex() || fields["refusals"] != uint64(2) {
-		t.Fatalf("logged fields = %v, want the whole key and the running count", fields)
+	for i, want := range []uint64{1, 10, 100} {
+		fields := entries[i].ContextMap()
+		if fields["pubkey"] != stranger.Public().Hex() || fields["refusals_of_this_key"] != want {
+			t.Fatalf("line %d fields = %v, want the whole key and the count %d", i, fields, want)
+		}
+	}
+	// Another key is counted on its own.
+	other := nostr.Generate()
+	server.readAuth.checkReadAuth(khatru.ForceSetAuthed(context.Background(), other.Public()), filter)
+	if last := logs.All()[logs.Len()-1].ContextMap(); logs.Len() != 4 || last["pubkey"] != other.Public().Hex() || last["refusals_of_this_key"] != uint64(1) {
+		t.Fatalf("a second key's first refusal was not logged on its own: %d lines, last %v", logs.Len(), last)
 	}
 }
 
