@@ -508,7 +508,9 @@ func (s *Store) PruneRegularEvents(cutoff time.Time) (int, error) {
 }
 
 // PruneRegularEventsContext is PruneRegularEvents that stops, returning what
-// it removed so far, when ctx ends.
+// it removed so far, when ctx ends. That holds for its read of the store as
+// well as for the removals: the read covers every stored event, and a daemon
+// that is stopping must not wait for it.
 //
 // One prune runs per store at a time. Every handle of a store would remove
 // the same events, and each removal is its own synced write: on a slow disk a
@@ -528,6 +530,9 @@ func (s *Store) PruneRegularEventsContext(ctx context.Context, cutoff time.Time)
 	}
 	var expired []nostr.ID
 	for ev := range s.QueryEvents(nostr.Filter{Until: until - 1}) {
+		if ctx.Err() != nil {
+			return 0, nil
+		}
 		if ev.Kind.IsRegular() && ev.Kind != nostr.KindDeletion && !assistantCheckpointEvent(ev) {
 			expired = append(expired, ev.ID)
 		}

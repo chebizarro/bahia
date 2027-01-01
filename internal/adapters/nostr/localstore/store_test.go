@@ -270,3 +270,42 @@ func TestPruneRegularEventsRunsOnceAtATimeAndStopsWithItsContext(t *testing.T) {
 		t.Fatalf("prune = %d, %v; want all 6 removed, and the flag released by the earlier calls", removed, err)
 	}
 }
+
+// endsAtCheck is a context that ends at its nth check.
+type endsAtCheck struct {
+	context.Context
+	left int
+}
+
+func (c *endsAtCheck) Err() error {
+	if c.left--; c.left <= 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+// A prune whose context ends while it is still reading the store stops there:
+// it has removed nothing, and it does not go on to read the rest.
+func TestPruneRegularEventsStopsReadingWhenItsContextEnds(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "events.bolt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	for i := 0; i < 6; i++ {
+		ev := nostr.Event{Kind: 1, CreatedAt: nostr.Timestamp(100 + i), Content: "old"}
+		ev.ID[0], ev.ID[20] = byte(i+1), byte(i+1)
+		if _, err := store.SaveEvent(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ending := &endsAtCheck{Context: context.Background(), left: 3}
+	removed, err := store.PruneRegularEventsContext(ending, time.Unix(1000, 0))
+	if err != nil || removed != 0 {
+		t.Fatalf("prune whose context ended at its third check = %d, %v; want it to stop while reading, with nothing removed", removed, err)
+	}
+	if kept := len(slices.Collect(store.QueryEvents(nostr.Filter{}))); kept != 6 {
+		t.Fatalf("the store holds %d events after the stopped prune, want all 6", kept)
+	}
+}
