@@ -70,17 +70,31 @@ func NegentropySyncWithOptions(
 	// fill our local vector and build the NEG-OPEN before dialing, so the
 	// frame handler below never sees a session that is still being set up
 	// (Bahia patch).
+	//
+	// Reading the local set can take long on a large store, and nothing else
+	// in it looks at the context: a session cancelled meanwhile stops at the
+	// next event instead of reading the whole set first (Bahia patch, see
+	// BAHIA_PATCHES.md).
 	var usedSource nostr.Querier
-	if source != nil {
-		for evt := range source.QueryEvents(filter) {
+	fill := func(local nostr.Querier) error {
+		for evt := range local.QueryEvents(filter) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			vec.Insert(evt.CreatedAt, evt.ID)
+		}
+		return ctx.Err()
+	}
+	if source != nil {
+		if err := fill(source); err != nil {
+			return err
 		}
 		usedSource = source
 	}
 	if target != nil {
 		if targetSource, ok := target.(nostr.Querier); ok && targetSource != usedSource {
-			for evt := range targetSource.QueryEvents(filter) {
-				vec.Insert(evt.CreatedAt, evt.ID)
+			if err := fill(targetSource); err != nil {
+				return err
 			}
 		}
 	}

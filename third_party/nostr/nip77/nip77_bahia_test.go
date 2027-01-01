@@ -2,6 +2,8 @@ package nip77_test
 
 import (
 	"context"
+	"errors"
+	"iter"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
@@ -204,4 +206,35 @@ func TestNegentropySyncWithOptionsAuthenticates(t *testing.T) {
 			t.Fatalf("NEG-OPEN count = %d, want no re-open without a signer", got)
 		}
 	})
+}
+
+// endlessStore yields events until its consumer stops asking, and counts them.
+type endlessStore struct{ yielded int }
+
+func (s *endlessStore) QueryEvents(nostr.Filter) iter.Seq[nostr.Event] {
+	return func(yield func(nostr.Event) bool) {
+		for s.yielded < 100_000 {
+			s.yielded++
+			if !yield(nostr.Event{CreatedAt: nostr.Timestamp(s.yielded)}) {
+				return
+			}
+		}
+	}
+}
+
+// TestNegentropySyncStopsReadingTheLocalSetWhenCancelled (Bahia patch, see
+// BAHIA_PATCHES.md): a session reads the whole local set before it dials.
+// Without the patch a cancelled session read all of it first; a daemon being
+// stopped sat in that read until its stop allowance ran out.
+func TestNegentropySyncStopsReadingTheLocalSetWhenCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	store := &endlessStore{}
+	err := nip77.NegentropySync(ctx, "ws://127.0.0.1:1", nostr.Filter{}, store, nil, func(context.Context, nip77.Direction) {})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("NegentropySync = %v, want the cancellation", err)
+	}
+	if store.yielded != 1 {
+		t.Fatalf("read %d events of the local set after the cancellation, want it to stop at the first", store.yielded)
+	}
 }

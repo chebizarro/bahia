@@ -177,6 +177,21 @@ Callers must still pass a `handle` that returns when its context ends:
 Test: `nip77/nip77_bahia_test.go` (in-process khatru relay, completed and
 NEG-ERR sessions).
 
+## nip77: a cancelled session stops reading the local set
+
+`NegentropySync` reads the whole local set into its vector before it dials,
+and that loop never looked at the context. On a large store the read takes
+many seconds. A daemon told to stop while a session was in it kept reading:
+in production the Nostr subscriber outlived the 15 s stop allowance on every
+self-deploy ("background runners did not stop", stack in
+`localstore.pagedQuery` under `NegentropySyncWithOptions`).
+
+- `nip77/nip77.go`: the fill loops return the context's error at the next
+  event once it is cancelled.
+
+Test: `nip77/nip77_bahia_test.go`
+(`TestNegentropySyncStopsReadingTheLocalSetWhenCancelled`).
+
 ## NIP-77 authenticated sessions (bahia-irsry.47)
 
 `nip77.NegentropySync` dialed with fixed options, so its connection had no
