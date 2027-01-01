@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/khatru"
@@ -59,6 +60,9 @@ type readAuthPolicy struct {
 	// beyond the admin and intent-author sets. Populated from config at init.
 	extraReadersMu sync.RWMutex
 	extraReaders   map[string]bool
+
+	// deniedReaders counts refusals of signed-in keys since start.
+	deniedReaders atomic.Uint64
 }
 
 // withAuthorizedOperatorsAsReaders returns the sidecar settings with the
@@ -346,6 +350,16 @@ func (r *readAuthPolicy) checkReadAuth(ctx context.Context, filter nostr.Filter)
 	// enforce mode. Khatru issues the NIP-42 challenge itself for every
 	// "auth-required:" refusal (REQ, COUNT and NEG-OPEN), so the policy only
 	// returns the reason.
+	if isAuthed {
+		// A signed-in key that is not a reader is the one refusal a person
+		// sees as "denied" and reports; it was not in the log at all. (An
+		// unauthenticated REQ is the first half of every NIP-42 exchange and
+		// is not logged.)
+		r.logger.Warn("read auth refused a signed-in key that is not a reader",
+			zap.String("pubkey", authedPubkey.Hex()),
+			zap.Int("filter_kinds", len(filter.Kinds)),
+			zap.Uint64("refusals", r.deniedReaders.Add(1)))
+	}
 	return true, reason
 }
 

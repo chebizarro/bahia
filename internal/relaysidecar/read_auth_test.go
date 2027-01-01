@@ -3,6 +3,7 @@ package relaysidecar
 import (
 	"context"
 	"encoding/json"
+	"go.uber.org/zap/zaptest/observer"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -328,6 +329,42 @@ func TestReadAuthEnforce_UnauthorizedAuthenticatedPubkey_Rejected(t *testing.T) 
 	reject, reason := server.readAuth.checkReadAuth(ctx, filter)
 	assert.True(t, reject, "non-allowed authenticated pubkey should be rejected")
 	assert.Contains(t, reason, "restricted")
+}
+
+// The refusal a person reports as "denied" (signed in, not a reader) leaves a
+// line naming the key. The first, unauthenticated half of every NIP-42
+// exchange leaves none, and neither does a reader.
+func TestReadAuthEnforce_LogsOnlyTheSignedInKeyItRefuses(t *testing.T) {
+	server, _, allowedReader := testSidecarForReadAuth(t, config.ReadAuthModeEnforce)
+	defer closeSidecarTest(t, server)
+	core, logs := observer.New(zap.WarnLevel)
+	server.readAuth.logger = zap.New(core)
+	filter := nostr.Filter{Kinds: []nostr.Kind{30900}}
+
+	if reject, _ := server.readAuth.checkReadAuth(context.Background(), filter); !reject {
+		t.Fatal("an unauthenticated protected REQ was not refused")
+	}
+	if reject, _ := server.readAuth.checkReadAuth(khatru.ForceSetAuthed(context.Background(), allowedReader.Public()), filter); reject {
+		t.Fatal("a reader was refused")
+	}
+	if n := logs.Len(); n != 0 {
+		t.Fatalf("%d lines logged for an unauthenticated REQ and a reader, want none", n)
+	}
+
+	stranger := nostr.Generate()
+	for range 2 {
+		if reject, _ := server.readAuth.checkReadAuth(khatru.ForceSetAuthed(context.Background(), stranger.Public()), filter); !reject {
+			t.Fatal("a signed-in key that is not a reader was not refused")
+		}
+	}
+	entries := logs.All()
+	if len(entries) != 2 {
+		t.Fatalf("%d lines logged for two refusals of a signed-in key, want 2", len(entries))
+	}
+	fields := entries[1].ContextMap()
+	if fields["pubkey"] != stranger.Public().Hex() || fields["refusals"] != uint64(2) {
+		t.Fatalf("logged fields = %v, want the whole key and the running count", fields)
+	}
 }
 
 func TestReadAuthEnforce_IntentAuthor_Succeeds(t *testing.T) {
