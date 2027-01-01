@@ -17,12 +17,12 @@
 FROM golang:1.26-bookworm@sha256:d9c68c2c51161e12fd77e4c6320687c9cd86e1af1e3ad6e6cd63ff970641453c AS nak
 RUN GOBIN=/out go install github.com/fiatjaf/nak@v0.19.7
 
-FROM debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587 AS signet
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS signet
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake ninja-build pkg-config python3-pip git \
     libglib2.0-dev libjson-glib-dev libjansson-dev libssl-dev libsqlite3-dev libsqlcipher-dev \
     libsodium-dev libmicrohttpd-dev libsecp256k1-dev libcurl4-openssl-dev libwebsockets-dev \
-    libnsync-dev libgit2-dev ca-certificates \
+    libnsync-dev libgit2-dev libyaml-dev ca-certificates \
   && rm -rf /var/lib/apt/lists/* \
   && pip3 install --no-cache-dir --break-system-packages "cmake>=3.30,<3.31"
 COPY --from=nostrc . /src
@@ -35,10 +35,10 @@ RUN cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=
   && cp /build/signet/signetd /build/signet/signetctl /out/ \
   && ldd /out/signetd /out/signetctl | awk '$3 ~ "^/build/" {print $3}' | sort -u | xargs -r cp -L -t /out/lib/
 
-FROM debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libglib2.0-0 libjson-glib-1.0-0 libjansson4 libssl3 libsqlite3-0 libsqlcipher0 libsodium23 \
-    libmicrohttpd12 libsecp256k1-1 libnsync1 libwebsockets17 libcurl4 libcap2 ca-certificates python3 \
+    libglib2.0-0t64 libjson-glib-1.0-0 libjansson4 libssl3t64 libsqlite3-0 libsqlcipher1 libsodium23 \
+    libmicrohttpd12t64 libsecp256k1-2 libnsync1t64 libwebsockets19t64 libcurl4t64 libcap2 ca-certificates python3 \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd -r signet && useradd -r -g signet -d /data -s /usr/sbin/nologin signet
 COPY --from=signet /out/signetd /out/signetctl /usr/local/bin/

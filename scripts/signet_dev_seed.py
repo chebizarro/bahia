@@ -141,18 +141,18 @@ def serve(args):
     config = state / "signet.conf"
     config.write_text(signet_config(state, relay_url, bunker_pk, provisioner_pk))
     (state / "policies.toml").touch()
-    # signetd reads its keys from the key directory.
+    # Signet reads a key file only when its caller owns it and nothing else
+    # links to it. signetd runs as args.user and gets its own copies beside
+    # its store; signetctl runs as this process's user and reads the
+    # originals under keys/ (with the system key files and the requester key).
     for name in ("db", "bunker", "provisioner"):
         target = state / f"{name}.key"
         target.unlink(missing_ok=True)
-        os.link(keys / f"{name}.key", target)
-    # signetd runs as args.user and owns its store and the keys it reads;
-    # signetctl runs as this process's user and reads only files it owns
-    # (the system key files and the requester key stay with it).
+        ensure_key(target, (keys / f"{name}.key").read_text())
     user = pwd.getpwnam(args.user)
     for path in [state, config, state / "policies.toml", *(state / f"{name}.key" for name in ("db", "bunker", "provisioner"))]:
         os.chown(path, user.pw_uid, user.pw_gid)
-    env = signet_env(state)
+    daemon_env, env = signet_env(state), signet_env(keys)
 
     processes = []
 
@@ -167,7 +167,7 @@ def serve(args):
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     processes.append(relay)
     wait_tcp(args.relay_port, relay, "private relay")
-    signetd = subprocess.Popen(["signetd", "-c", str(config)], env=env, user=args.user)
+    signetd = subprocess.Popen(["signetd", "-c", str(config)], env=daemon_env, user=args.user)
     processes.append(signetd)
     wait_management("signetctl", config, env, signetd)
 
