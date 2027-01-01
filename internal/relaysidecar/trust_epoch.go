@@ -28,8 +28,7 @@ func (s sidecarEpochSource) Head(ctx context.Context, serviceID, root string) (*
 	if err != nil {
 		return nil, false, err
 	}
-	filter := nostr.Filter{Kinds: []nostr.Kind{nostr.Kind(kinds.CASControlState)},
-		Authors: []nostr.PubKey{pubkey}, Tags: nostr.TagMap{"d": []string{"trust-epoch:" + serviceID}}}
+	filter := trustepoch.HeadFilter(pubkey, serviceID)
 	var head *nostr.Event
 	for event := range s.store.Query(ctx, filter, 0) {
 		if head == nil || event.CreatedAt > head.CreatedAt ||

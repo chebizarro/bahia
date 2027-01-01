@@ -8,7 +8,6 @@ import (
 
 	"fiatjaf.com/nostr"
 	"github.com/openagentsinc/bahia/internal/adapters/nostr/localstore"
-	"github.com/openagentsinc/bahia/internal/kinds"
 	"github.com/openagentsinc/bahia/internal/trustepoch"
 	"github.com/openagentsinc/bahia/pkg/client"
 	"github.com/spf13/cobra"
@@ -44,8 +43,7 @@ func resolveCLITrustedPubkey(cmd *cobra.Command, legacy, storePath string, pool 
 	}
 	ctx, cancel := context.WithTimeout(cmd.Context(), timeout)
 	defer cancel()
-	filter := nostr.Filter{Kinds: []nostr.Kind{nostr.Kind(kinds.CASControlState)},
-		Authors: []nostr.PubKey{operator}, Tags: nostr.TagMap{"d": []string{"trust-epoch:" + serviceID}}}
+	filter := trustepoch.HeadFilter(operator, serviceID)
 	sub, err := pool.SubscribeAllWithEOSE(ctx, []nostr.Filter{filter})
 	if err != nil {
 		return "", fmt.Errorf("subscribe to trust epoch: %w", err)

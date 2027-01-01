@@ -14,6 +14,7 @@ import (
 	"fiatjaf.com/nostr/khatru"
 	"github.com/openagentsinc/bahia/internal/config"
 	"github.com/openagentsinc/bahia/internal/kinds"
+	"github.com/openagentsinc/bahia/internal/trustepoch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -571,4 +572,19 @@ type configStatusPublisher func(ctx context.Context, ev nostr.Event) (int, error
 
 func (f configStatusPublisher) Publish(ctx context.Context, ev nostr.Event) (int, error) {
 	return f(ctx, ev)
+}
+
+// The daemon reads its trust epoch before it has a signer, so it cannot
+// answer an AUTH challenge: the query every reader uses must be one this
+// relay serves anonymously. Asking by coordinate alone is not.
+func TestTrustEpochHeadQueryNeedsNoAuth(t *testing.T) {
+	operator := nostr.Generate().Public()
+	if filterNeedsAuth(trustepoch.HeadFilter(operator, "bahia")) {
+		t.Fatal("the trust-epoch query needs AUTH; a daemon starting up can never read it")
+	}
+	byCoordinateOnly := nostr.Filter{Kinds: []nostr.Kind{nostr.Kind(kinds.CASControlState)},
+		Authors: []nostr.PubKey{operator}, Tags: nostr.TagMap{"d": []string{"trust-epoch:bahia"}}}
+	if !filterNeedsAuth(byCoordinateOnly) {
+		t.Fatal("a cp-state query that names no public topic is served without AUTH")
+	}
 }

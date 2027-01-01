@@ -99,6 +99,19 @@ const (
 	PreEpochAccepted Decision = "pre-epoch-accepted"
 )
 
+// HeadFilter is the query for a service's trust-epoch record. It names the
+// record's topic as well as its coordinate: the topic is what a relay that
+// protects fleet state goes by to serve this one record to a reader that has
+// not authenticated, and the daemon reads it before it has a signer to
+// authenticate with.
+func HeadFilter(operatorRoot nostr.PubKey, serviceID string) nostr.Filter {
+	return nostr.Filter{
+		Kinds:   []nostr.Kind{nostr.Kind(kinds.CASControlState)},
+		Authors: []nostr.PubKey{operatorRoot},
+		Tags:    nostr.TagMap{"d": []string{"trust-epoch:" + serviceID}, "t": []string{Topic}},
+	}
+}
+
 func validHex64(value string) bool {
 	if len(value) != 64 || strings.ToLower(value) != value {
 		return false

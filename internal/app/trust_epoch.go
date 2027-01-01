@@ -73,8 +73,7 @@ func syncTrustEpochHead(ctx context.Context, relays []string, serviceID, root st
 	pool := nostrAdapter.NewRelayPool(relays, logger, nostrAdapter.WithOutboundAdmission(admission))
 	pool.Connect(queryCtx)
 	defer pool.Close()
-	filter := nostr.Filter{Kinds: []nostr.Kind{nostr.Kind(kinds.CASControlState)},
-		Authors: []nostr.PubKey{operator}, Tags: nostr.TagMap{"d": []string{"trust-epoch:" + serviceID}}}
+	filter := trustepoch.HeadFilter(operator, serviceID)
 	sub, err := pool.SubscribeAllWithEOSE(queryCtx, []nostr.Filter{filter})
 	if err != nil {
 		return fmt.Errorf("subscribe operator trust epoch: %w", err)

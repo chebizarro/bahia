@@ -27,7 +27,7 @@ jobs:
   release:
     runs-on: ubuntu-latest
     env:
-      IMAGE_REPO: harbor.sharegap.net/cascadia/bahia
+      IMAGE_REPO: harbor.sharegap.net/cascadia/bahia-relay
     steps:
       - name: Build and publish the immutable artifact the relay sidecar runs from
         run: |

@@ -473,7 +473,7 @@ func (s *Server) handleNIP86(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read NIP-86 request body", http.StatusBadRequest)
 		return
 	}
-	authEvent, err := validateNIP98Authorization(r.Header.Get("Authorization"), s.cfg.PublicURL, body, s.policy.now())
+	authEvent, err := validateNIP98Authorization(r.Header.Get("Authorization"), s.addressedURL(r), body, s.policy.now())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return

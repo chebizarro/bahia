@@ -340,6 +340,10 @@ func (s *Server) Handler() http.Handler {
 			s.handleNIP86(w, r)
 			return
 		}
+		if addressed := s.addressedURL(r); addressed != s.cfg.PublicURL {
+			s.relay.WithServiceURL(addressed).ServeHTTP(w, r)
+			return
+		}
 		s.relay.ServeHTTP(w, r)
 	})
 	mux := http.NewServeMux()
@@ -408,6 +412,23 @@ func (s *Server) serveReady(w http.ResponseWriter, _ *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(response)
+}
+
+// addressedURL is the URL a request was sent to, and so the URL its NIP-42 or
+// NIP-98 signature must name. The sidecar has two addresses: the public one
+// browsers and operators dial, and the backend one the daemon dials on the
+// container network. A request whose Host is the backend address's host is
+// the daemon's; every other request came in by the public address.
+func (s *Server) addressedURL(r *http.Request) string {
+	backend := strings.TrimSpace(s.cfg.BackendURL)
+	if backend == "" || backend == s.cfg.PublicURL {
+		return s.cfg.PublicURL
+	}
+	parsed, err := url.Parse(backend)
+	if err != nil || parsed.Host == "" || !strings.EqualFold(parsed.Host, r.Host) {
+		return s.cfg.PublicURL
+	}
+	return backend
 }
 
 func sidecarPublicPath(rawURL string) string {

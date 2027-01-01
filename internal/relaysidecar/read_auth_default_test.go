@@ -98,16 +98,47 @@ func countOutcome(c *rawRelayClient, subID string, filter nostr.Filter) (count u
 func authenticate(c *rawRelayClient, challenge string, key nostr.SecretKey) {
 	c.t.Helper()
 	require.NotEmpty(c.t, challenge, "relay must issue an AUTH challenge before the client can authenticate")
-	auth := nip42.CreateUnsignedAuthEvent(challenge, key.Public(), "ws://localhost:3334")
+	ok, reason := authenticateAs(c, challenge, key, "ws://localhost:3334")
+	require.Truef(c.t, ok, "AUTH refused: %s", reason)
+}
+
+// authenticateAs answers the challenge naming relayURL and reports the
+// relay's verdict.
+func authenticateAs(c *rawRelayClient, challenge string, key nostr.SecretKey, relayURL string) (bool, string) {
+	c.t.Helper()
+	auth := nip42.CreateUnsignedAuthEvent(challenge, key.Public(), relayURL)
 	require.NoError(c.t, auth.Sign(key))
 	c.send("AUTH", auth)
 	for {
 		frame := c.next()
 		if frame.label == "OK" && frame.subID == auth.ID.Hex() {
-			require.Truef(c.t, frame.ok, "AUTH refused: %s", frame.reason)
-			return
+			return frame.ok, frame.reason
 		}
 	}
+}
+
+// TestDaemonAuthenticatesByTheBackendAddress: the daemon dials the sidecar on
+// the container network, so the AUTH event it signs names the backend
+// address. The sidecar accepts that name on a connection made to that
+// address, and only there: the same connection still refuses a third name.
+func TestDaemonAuthenticatesByTheBackendAddress(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	serviceKey, _, _, relayURL, server := startDefaultReadAuthSidecar(t)
+	backend := "ws://" + strings.TrimPrefix(relayURL, "http://")
+	server.cfg.BackendURL = backend
+
+	c := dialRawRelay(t, ctx, relayURL)
+	_, closed, challenge := reqOutcome(c, "probe", protectedFilter())
+	require.True(t, strings.HasPrefix(closed, "auth-required:"), closed)
+	ok, reason := authenticateAs(c, challenge, serviceKey, "ws://elsewhere:3334")
+	require.False(t, ok, "a name that is neither of the sidecar's addresses is refused")
+	require.NotEmpty(t, reason)
+	ok, reason = authenticateAs(c, challenge, serviceKey, backend)
+	require.Truef(t, ok, "AUTH naming the backend address refused: %s", reason)
+	events, closed, _ := reqOutcome(c, "daemon", protectedFilter())
+	require.Empty(t, closed)
+	require.Equal(t, 1, events)
 }
 
 // TestReadAuthDefaultEnforcesOverWebsocket: on the
