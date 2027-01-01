@@ -4698,6 +4698,28 @@ func validateSidecarWebsocketURL(raw string, allowInsecureDev bool) error {
 	}
 }
 
+// isContainerNetworkName reports a host that only a container network's own
+// resolver can answer: one label, no dots, not an address. The daemon reaches
+// a sidecar in the same Compose network by such a name (ws://relay:3334), and
+// that traffic never leaves the host's private bridge.
+func isContainerNetworkName(host string) bool {
+	host = strings.TrimSpace(host)
+	return host != "" && !strings.ContainsAny(host, ".:") && net.ParseIP(host) == nil
+}
+
+// validateSidecarBackendURL is validateSidecarWebsocketURL for the address the
+// daemon dials: plaintext is also allowed to a container network name.
+func validateSidecarBackendURL(raw string, allowInsecureDev bool) error {
+	err := validateSidecarWebsocketURL(raw, allowInsecureDev)
+	if err == nil {
+		return nil
+	}
+	if parsed, parseErr := url.Parse(strings.TrimSpace(raw)); parseErr == nil && parsed.Scheme == "ws" && isContainerNetworkName(parsed.Hostname()) {
+		return nil
+	}
+	return fmt.Errorf("%w (a one-label container network name is also allowed)", err)
+}
+
 func (c *Config) validateRelaySidecar() error {
 	sidecar := &c.Nostr.Sidecar
 	sidecar.AckPrivateKeyFile = strings.TrimSpace(sidecar.AckPrivateKeyFile)
@@ -4722,7 +4744,7 @@ func (c *Config) validateRelaySidecar() error {
 	if err := validateSidecarWebsocketURL(sidecar.PublicURL, c.DevMode); err != nil {
 		return fmt.Errorf("config validation failed: nostr.sidecar.public_url: %w", err)
 	}
-	if err := validateSidecarWebsocketURL(sidecar.BackendURL, c.DevMode); err != nil {
+	if err := validateSidecarBackendURL(sidecar.BackendURL, c.DevMode); err != nil {
 		return fmt.Errorf("config validation failed: nostr.sidecar.backend_url: %w", err)
 	}
 	listenHost, _, err := net.SplitHostPort(strings.TrimSpace(sidecar.ListenAddr))

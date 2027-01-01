@@ -72,6 +72,9 @@ nostr:
   and is advertised through discovery. In Docker Compose both point at the
   explicit `/relay` mount (`ws://relay:3334/relay` from the daemon,
   `ws://localhost:3334/relay` or the nginx `/relay` proxy from browsers).
+  Outside `dev_mode` a plaintext `ws://` address must be loopback, except
+  that `backend_url` may name the sidecar by its one-label container network
+  name (`ws://bahia-relay:3334/relay`); `public_url` must then be `wss://`.
 - `sidecar.enabled`, `public_url`, `backend_url`, `max_query_limit`,
   `nostr.contextvm_relays` and `reconcile.enabled` are owned by the mounted
   YAML file. Their environment variables (`BAHIA_NOSTR__SIDECAR__ENABLED`,

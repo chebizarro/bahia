@@ -2503,6 +2503,32 @@ func TestRelaySidecarValidation(t *testing.T) {
 		}
 	})
 
+	// Production Compose: the sidecar listens on every interface of its
+	// container, browsers reach it over TLS, and the daemon dials it by its
+	// name on the shared container network.
+	t.Run("accepts a container network name for the daemon's address", func(t *testing.T) {
+		cfg := Defaults()
+		cfg.Nostr.Sidecar.Enabled = true
+		cfg.Nostr.Sidecar.ListenAddr = "0.0.0.0:3334"
+		cfg.Nostr.Sidecar.PublicURL = "wss://bahia.example/relay"
+		cfg.Nostr.Sidecar.BackendURL = "ws://bahia-relay:3334/relay"
+		if err := cfg.validate(); err != nil {
+			t.Fatalf("validate error = %v", err)
+		}
+		for _, routable := range []string{"ws://relay.example:3334", "ws://192.168.40.104:3334", "ws://[fd00::1]:3334"} {
+			cfg.Nostr.Sidecar.BackendURL = routable
+			if err := cfg.validate(); err == nil || !strings.Contains(err.Error(), "nostr.sidecar.backend_url") {
+				t.Fatalf("%s: validate error = %v, want refusal", routable, err)
+			}
+		}
+		// Browsers never get a plaintext address that is not loopback.
+		cfg.Nostr.Sidecar.BackendURL = "ws://bahia-relay:3334/relay"
+		cfg.Nostr.Sidecar.PublicURL = "ws://bahia-relay:3334/relay"
+		if err := cfg.validate(); err == nil || !strings.Contains(err.Error(), "nostr.sidecar.public_url") {
+			t.Fatalf("validate error = %v, want public_url refusal", err)
+		}
+	})
+
 	t.Run("rejects legacy wildcard plaintext sidecar", func(t *testing.T) {
 		cfg := Defaults()
 		cfg.Nostr.Sidecar.Enabled = true
