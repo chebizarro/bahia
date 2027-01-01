@@ -700,9 +700,13 @@ func (r *Reactor) handleProvisioningRequest(ctx context.Context, event *nostr.Ev
 		run.Error = err.Error()
 		now := time.Now()
 		run.CompletedAt = &now
+		// A governed run reports its own failure once its saga exists. A
+		// request refused before that is reported here, or the requester
+		// would wait for a result that never comes.
 		var missing *service.MissingRegistryRepositoryError
+		var refused *requestRefusedError
 		_, governed := r.provisioner.(interface{ ownsTerminalFailureProjection() })
-		if !governed || errors.As(err, &missing) {
+		if !governed || errors.As(err, &missing) || errors.As(err, &refused) {
 			if publishErr := r.publishError(ctx, event, string(run.CurrentStep), err.Error(), run.ID.String()); publishErr != nil {
 				logger.Error("failed to publish provisioning error", zap.Error(publishErr))
 

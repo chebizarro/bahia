@@ -95,6 +95,20 @@ func startOperatorFixture(t *testing.T) (*ProductionGovernedProvisioner, *Reacto
 	return provisioner, reactor, event, dir, generator
 }
 
+// A request the governed path turns away before starting a saga, here one
+// that names no runtime as the CLI's does, is answered with an error result.
+func TestRequestRefusedBeforeTheSagaIsAnswered(t *testing.T) {
+	_, reactor, first, _, _ := startOperatorFixture(t)
+	event := buildProvisioningEvent(t, first.PubKey.Hex(), "no-runtime", nostr.Tags{{"method", soulFactoryLegacyProvisionMethod}}, `{"agent_id":"no-runtime","brief":"Provision without naming a runtime"}`)
+	reactor.handleProvisioningRequest(t.Context(), event)
+	require.Equal(t, domain.ProvisioningStatusFailed, reactor.GetRun(event.ID.Hex()).Status)
+	result, err := reactor.findProvisioningResultFn(t.Context(), event.ID.Hex())
+	require.NoError(t, err)
+	require.NotNil(t, result, "the requester was told nothing")
+	require.Equal(t, "error", findTag(result, "status"))
+	require.Contains(t, result.Content, "runtime")
+}
+
 func TestNormalProvisioningPopulatesSagaMetricsAndStuckAlert(t *testing.T) {
 	p, _, event, dir, _ := startOperatorFixture(t)
 	store, err := saga.NewFileStore(filepath.Join(dir, "sagas"))

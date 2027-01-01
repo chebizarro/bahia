@@ -35,6 +35,13 @@ func (s *productionStateStore) lockRequest(ctx context.Context, requestID string
 	return func() { _ = unix.Flock(int(file.Fd()), unix.LOCK_UN); _ = file.Close() }, nil
 }
 
+// requestRefusedError is a provisioning request turned away before its saga
+// began.
+type requestRefusedError struct{ err error }
+
+func (e *requestRefusedError) Error() string { return e.err.Error() }
+func (e *requestRefusedError) Unwrap() error { return e.err }
+
 func (p *ProductionGovernedProvisioner) prepareRequest(ctx context.Context, req *domain.ProvisioningRequest, run *domain.ProvisioningRun) (*productionProvisioningState, error) {
 	if req.EventID != run.RequestID || req.Requester != run.RequesterPubkey {
 		return nil, fmt.Errorf("%w: provisioning request correlation differs", saga.ErrConflict)
@@ -48,15 +55,17 @@ func (p *ProductionGovernedProvisioner) prepareRequest(ctx context.Context, req 
 			return nil, fmt.Errorf("%w: persisted provisioning input differs", saga.ErrConflict)
 		}
 	} else {
+		// A request refused here has no saga, so nothing durable will ever
+		// report it: the error is marked for the reactor to tell the requester.
 		resolved, err := p.full.resolveProvisioningSpec(ctx, req)
 		if err != nil {
-			return nil, err
+			return nil, &requestRefusedError{err}
 		}
 		if resolved.Runtime.Target != domain.RuntimeTargetOpenClaw && resolved.Runtime.Target != domain.RuntimeTargetMetiq && resolved.Runtime.Target != domain.RuntimeTargetFleetWorker {
-			return nil, fmt.Errorf("governed provisioning requires openclaw, metiq or fleet-worker runtime, got %q", resolved.Runtime.Target)
+			return nil, &requestRefusedError{fmt.Errorf("governed provisioning requires openclaw, metiq or fleet-worker runtime, got %q", resolved.Runtime.Target)}
 		}
 		if _, err := uuid.Parse(strings.TrimSpace(resolved.Runtime.RuntimeReleaseID)); err != nil {
-			return nil, fmt.Errorf("governed provisioning requires a valid verified runtime_release_id: %w", err)
+			return nil, &requestRefusedError{fmt.Errorf("governed provisioning requires a valid verified runtime_release_id: %w", err)}
 		}
 		if state == nil {
 			state = &productionProvisioningState{RequestID: run.RequestID, RunID: run.ID.String(), AgentID: resolved.AgentID, SpecHash: resolved.SpecHash, Runtime: resolved.Runtime.Target}
