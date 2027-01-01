@@ -2962,6 +2962,9 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 			hivePolicyHydrator.ObserveEntity(ev, servicePubkey)
 		}),
 		nostrAdapter.WithHandler(nostrProcessor.Handle),
+		// Operator intents are the intent subscriber's: this subscriber's
+		// kind-30900 filter matches them too, and both write to one store.
+		nostrAdapter.WithEventsLeftTo(nostrAdapter.IsOperatorIntent),
 		nostrAdapter.WithObserver(telemetryProvider.ObserveNostrEvent),
 		nostrAdapter.WithIngestionObserver(telemetryProvider),
 		nostrAdapter.WithAuthorizedAuthorScopes(controlPlaneSubscriberAuthorScopes(cfg, servicePubkey, assistantIdentity)),

@@ -108,6 +108,8 @@ type Subscriber struct {
 	now                    func() time.Time
 	ingestionObservers     []IngestionObserver
 	newRelayBackoff        func() *Backoff
+	// leftToOthers: see WithEventsLeftTo.
+	leftToOthers func(*nostr.Event) bool
 	// trace, when set by tests, sees every consumed item after it is applied.
 	trace func(inboundItem)
 
@@ -149,6 +151,35 @@ func WithLoomStatusRelays(relays []string) SubscriberOption {
 	return func(s *Subscriber) {
 		s.loomRelays = normalizeRelayURLs(relays)
 	}
+}
+
+// WithEventsLeftTo names events that match this subscriber's filters but
+// belong to another consumer of the same local store. The subscriber neither
+// stores nor handles them.
+//
+// An event is stored before it is handed to a consumer, and a consumer is
+// handed only what its own delivery stored. Two consumers of one store whose
+// filters overlap therefore race for every event both receive, and the loser
+// never sees it. The daemon's subscriber asks for kind 30900 from everyone;
+// the intent subscriber asks for the operators' kind 30900 intents. When the
+// daemon's subscriber stored an intent first, the intent was never processed
+// and nothing said so.
+func WithEventsLeftTo(owned func(*nostr.Event) bool) SubscriberOption {
+	return func(s *Subscriber) { s.leftToOthers = owned }
+}
+
+// IsOperatorIntent reports whether ev is an operator intent: a control-state
+// event carrying the intent topic. The intent subscriber owns these.
+func IsOperatorIntent(ev *nostr.Event) bool {
+	if ev == nil || ev.Kind != nostr.Kind(KindCASControlState) {
+		return false
+	}
+	for _, tag := range ev.Tags {
+		if len(tag) >= 2 && tag[0] == "t" && tag[1] == kinds.IntentTopic {
+			return true
+		}
+	}
+	return false
 }
 
 // WithHandler adds a callback invoked for each received event.
@@ -359,6 +390,9 @@ const (
 	ingestDuplicate
 	// ingestNew: stored for the first time.
 	ingestNew
+	// ingestLeft: another consumer of the store owns it (WithEventsLeftTo);
+	// neither stored nor handled here.
+	ingestLeft
 )
 
 // handleEvent stores a delivered event and dispatches it. The local store is
@@ -390,6 +424,9 @@ func (s *Subscriber) handleEvent(ctx context.Context, ev *nostr.Event) ingestOut
 			zap.Int("kind", eventKindInt(ev)),
 		)
 		return ingestRejected
+	}
+	if s.leftToOthers != nil && s.leftToOthers(ev) {
+		return ingestLeft
 	}
 	ctx = telemetry.ExtractTraceContext(ctx, ev.Tags)
 
