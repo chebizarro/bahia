@@ -3,12 +3,14 @@
 package runtime
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"github.com/google/uuid"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -70,7 +72,11 @@ func TestComposeAdoptedServiceIsRecreatedInPlace(t *testing.T) {
 	defer cancel()
 	owner := NewSDKComposeExecutor(NewComposeRuntime(handKept, zap.NewNop()), zap.NewNop())
 	t.Cleanup(func() { _ = owner.Close() })
-	if _, _, err := owner.Up(ctx, handKept, "", false); err != nil {
+	kept, err := owner.LoadProjectFiles(ctx, filepath.Join(handKept, composeFileName))
+	if err != nil {
+		t.Fatalf("hand-kept project: %v", err)
+	}
+	if err := owner.ApplyProject(ctx, kept, "web", "sibling"); err != nil {
 		t.Fatalf("hand-kept project up: %v", err)
 	}
 	originalWeb, originalSibling := inspect(containerName, "{{.Id}}"), siblingID()
@@ -78,7 +84,9 @@ func TestComposeAdoptedServiceIsRecreatedInPlace(t *testing.T) {
 		t.Fatal("sibling is not running")
 	}
 
-	render := func(ext *domain.ComposeExtension) {
+	bahia := NewSDKComposeExecutor(NewComposeRuntime(managed, zap.NewNop()), zap.NewNop())
+	t.Cleanup(func() { _ = bahia.Close() })
+	render := func(ext *domain.ComposeExtension) *RenderResult {
 		t.Helper()
 		plan := &domain.DesiredEnvironmentPlan{Services: []domain.DesiredServiceSpec{{
 			SchemaVersion: domain.DesiredStateSchemaVersion, StableServiceKey: containerName,
@@ -92,15 +100,12 @@ func TestComposeAdoptedServiceIsRecreatedInPlace(t *testing.T) {
 		if err != nil {
 			t.Fatalf("render: %v", err)
 		}
-		if err := os.WriteFile(filepath.Join(managed, composeFileName), result.ComposeYAML, 0o644); err != nil {
-			t.Fatal(err)
-		}
+		return result
 	}
-	bahia := NewSDKComposeExecutor(NewComposeRuntime(managed, zap.NewNop()), zap.NewNop())
-	t.Cleanup(func() { _ = bahia.Close() })
-
-	render(&domain.ComposeExtension{ProjectName: project})
-	_, _, err := bahia.Up(ctx, managed, "", false)
+	up := func(result *RenderResult) error {
+		return bahia.applyRendered(ctx, composeApply{WorkingDir: managed, ComposeYAML: result.ComposeYAML}, false)
+	}
+	err = up(render(&domain.ComposeExtension{ProjectName: project}))
 	if err == nil || !strings.Contains(err.Error(), "already in use") {
 		t.Fatalf("up under the stable service key = %v, want the container-name conflict", err)
 	}
@@ -108,9 +113,30 @@ func TestComposeAdoptedServiceIsRecreatedInPlace(t *testing.T) {
 		t.Fatalf("after the refused up the adopted container is %q, want it untouched and running", got)
 	}
 
-	render(&domain.ComposeExtension{ProjectName: project, ServiceName: "web"})
-	if _, _, err := bahia.Up(ctx, managed, "", false); err != nil {
+	adopted := render(&domain.ComposeExtension{ProjectName: project, ServiceName: "web"})
+	// The up does not wait for the health check. Docker's own event says when
+	// it first passes; asked for from before the up, it cannot be missed.
+	healthy := exec.CommandContext(ctx, "docker", "events", "--since", strconv.FormatInt(time.Now().Unix(), 10),
+		"--filter", "container="+containerName, "--filter", "event=health_status: healthy", "--format", "{{.Action}}")
+	passed, err := healthy.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := healthy.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = healthy.Process.Kill(); _ = healthy.Wait() })
+	if err := up(adopted); err != nil {
 		t.Fatalf("up under the adopted service name: %v", err)
+	}
+	if line, err := bufio.NewReader(passed).ReadString('\n'); err != nil {
+		t.Fatalf("waiting for the recreated container's health check: %q, %v", line, err)
+	}
+	if err := recordComposeApply(managed, &adopted.Metadata); err != nil {
+		t.Fatal(err)
+	}
+	if left := filesUnder(t, managed); len(left) != 1 || left[0] != filepath.Join(".bahia", "render-state.json") {
+		t.Fatalf("Bahia's directory holds %v, want only the record of the apply", left)
 	}
 	if got := inspect(containerName, "{{.State.Running}}"); got != "true" {
 		t.Fatalf("recreated container running = %s", got)
@@ -141,7 +167,8 @@ func TestComposeAdoptedServiceIsRecreatedInPlace(t *testing.T) {
 	// under the container name the adoption recorded as its target: the
 	// reconciler observes by that target, and a service it cannot find is
 	// recorded as stopped and drifted.
-	observer := NewComposeRuntime(managed, zap.NewNop())
+	observer := &ComposeRuntime{projectDir: managed, executionMode: ExecutionModeSDK, logger: zap.NewNop()}
+	t.Cleanup(func() { _ = observer.Close() })
 	byTarget, err := observer.Observe(ctx, uuid.New(), uuid.New(), containerName)
 	if err != nil {
 		t.Fatalf("observe by container name: %v", err)

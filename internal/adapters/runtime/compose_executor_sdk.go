@@ -23,15 +23,15 @@ import (
 // Compose v5 Go SDK (github.com/docker/compose/v5). All operations talk to the
 // Docker-compatible Engine API directly — no docker compose CLI shell-out.
 //
-// Semantics mirror the CLIComposeExecutor command lines:
+// A unit Bahia applies is rendered and handed to the SDK in memory
+// (applyRendered, compose_inmemory.go); no Compose file is kept for it. The
+// operations below serve that and the projects that are kept in Compose files:
 //
-//   - Validate            ≙ docker compose -f <staged> config -q
-//   - Up                  ≙ docker compose up -d [--remove-orphans] [--pull <policy>]
-//   - ValidateWithFragment ≙ docker compose -f <main> -f <fragment> config -q
-//   - UpService           ≙ docker compose -f <main> -f <fragment> up -d --no-deps [--pull <policy>] <svc>
+//   - applyRendered       a rendered unit, whole or one service, from memory
 //   - Ps                  ≙ docker compose ps --format json <svc>
-//   - DeployService       ≙ docker compose pull <svc>; docker compose up -d --force-recreate --no-deps <svc>
 //   - RemoveService       ≙ docker compose rm -s -f <svc>
+//   - DeployService       ≙ docker compose pull <svc>; docker compose up -d --force-recreate --no-deps <svc>
+//   - LoadProjectFiles / ApplyProject   an explicit set of Compose files (the edge deployer)
 //
 // The SDK returns rich Go errors instead of process stdout/stderr, so the
 // stdout/stderr return values are always empty strings.
@@ -339,9 +339,8 @@ func (e *SDKComposeExecutor) DeployService(ctx context.Context, composeDir, serv
 // projectServices returns the name of the project in composeDir and its
 // Compose services, each with its container name ("" when Compose names it).
 // For a unit Bahia applies, both come from the record of the unit's last apply
-// (render-state.json), so the unit's containers are found without reading a
-// Compose file. A record written before it named the services, and a project
-// Bahia has not applied, are read from the Compose files.
+// (render-state.json): Bahia keeps no Compose file for it. A project Bahia has
+// not applied is read from its own Compose files.
 func (e *SDKComposeExecutor) projectServices(ctx context.Context, composeDir string) (string, map[string]string, error) {
 	record, err := LoadRenderMetadata(composeDir)
 	if err != nil {
@@ -412,140 +411,6 @@ func (e *SDKComposeExecutor) RemoveService(ctx context.Context, composeDir, serv
 	return nil
 }
 
-// Validate loads the staged project through the SDK, the in-process
-// equivalent of `docker compose -f <staged> config -q`.
-func (e *SDKComposeExecutor) Validate(ctx context.Context, staged *StagedFiles) (string, string, error) {
-	if staged == nil {
-		return "", "", fmt.Errorf("compose executor staged files is nil")
-	}
-	e.logger.Info("compose desired-state apply: validating staged project (sdk)",
-		zap.String("compose_dir", staged.ComposeDir),
-		zap.String("staging_dir", staged.StagingDir),
-		zap.String("compose_file", staged.ComposeFile),
-	)
-	if _, err := e.loadProject(ctx, staged.StagingDir, []string{staged.ComposeFile}); err != nil {
-		return "", "", fmt.Errorf("compose sdk config: %w", err)
-	}
-	staged.Validated = true
-	return "", "", nil
-}
-
-// Up converges the full project, the in-process equivalent of
-// `docker compose up -d [--remove-orphans] [--pull <policy>]`.
-func (e *SDKComposeExecutor) Up(ctx context.Context, composeDir string, pullPolicy string, removeOrphans bool) (string, string, error) {
-	return "", "", e.up(ctx, composeDir, pullPolicy, removeOrphans)
-}
-
-// up brings the whole project up from its files, in this process. The applier
-// no longer comes here in SDK mode (see applyInMemory).
-func (e *SDKComposeExecutor) up(ctx context.Context, composeDir, pullPolicy string, removeOrphans bool) error {
-	svc, err := e.service()
-	if err != nil {
-		return err
-	}
-	// No explicit config paths: use Compose default project discovery in the
-	// working directory (docker-compose.yml plus any override files), matching
-	// the CLI executor's `docker compose up` invocation, which also omits -f.
-	project, err := e.loadProject(ctx, composeDir, nil)
-	if err != nil {
-		return fmt.Errorf("compose sdk up: load project: %w", err)
-	}
-	pullPolicy = normalizeComposePullPolicy(pullPolicy)
-	applyComposePullPolicy(project, pullPolicy)
-
-	e.logger.Info("compose desired-state apply: running up (sdk)",
-		zap.String("compose_dir", composeDir),
-		zap.String("project", project.Name),
-		zap.String("pull_policy", pullPolicy),
-	)
-
-	if err := composeApplies.apply(func() error {
-		return svc.Up(ctx, project, api.UpOptions{
-			Create: api.CreateOptions{
-				RemoveOrphans: removeOrphans,
-				QuietPull:     true,
-			},
-			Start: startOnly(project),
-		})
-	}); err != nil {
-		return fmt.Errorf("compose sdk up: %w", err)
-	}
-	return nil
-}
-
-// ValidateWithFragment loads the merged full-project + fragment overlay, the
-// in-process equivalent of
-// `docker compose -f <main> -f <fragment> config -q`.
-func (e *SDKComposeExecutor) ValidateWithFragment(ctx context.Context, composeDir string, fragmentFile string) (string, string, error) {
-	mainFile := filepath.Join(composeDir, composeFileName)
-
-	e.logger.Info("compose fragment apply: validating merged project (sdk)",
-		zap.String("compose_dir", composeDir),
-		zap.String("fragment_file", fragmentFile),
-	)
-
-	if _, err := e.loadProject(ctx, composeDir, []string{mainFile, fragmentFile}); err != nil {
-		return "", "", fmt.Errorf("compose sdk config (fragment): %w", err)
-	}
-	return "", "", nil
-}
-
-// UpService applies a single service via the fragment overlay, the in-process
-// equivalent of
-// `docker compose -f <main> -f <fragment> up -d --no-deps [--pull <policy>] <svc>`.
-// The --no-deps selection mirrors the upstream CLI exactly:
-// project.WithSelectedServices(services, types.IgnoreDependencies).
-func (e *SDKComposeExecutor) UpService(ctx context.Context, composeDir string, fragmentFile string, serviceKey string, pullPolicy string) (string, string, error) {
-	return "", "", e.upService(ctx, composeDir, fragmentFile, serviceKey, pullPolicy)
-}
-
-// upService brings one service up from its fragment file, in this process. The
-// applier no longer comes here in SDK mode (see applyInMemory).
-func (e *SDKComposeExecutor) upService(ctx context.Context, composeDir, fragmentFile, serviceKey, pullPolicy string) error {
-	svc, err := e.service()
-	if err != nil {
-		return err
-	}
-	mainFile := filepath.Join(composeDir, composeFileName)
-	project, err := e.loadProject(ctx, composeDir, []string{mainFile, fragmentFile})
-	if err != nil {
-		return fmt.Errorf("compose sdk up service: load project: %w", err)
-	}
-
-	// --no-deps: select the target service without pulling in dependencies.
-	project, err = project.WithSelectedServices([]string{serviceKey}, types.IgnoreDependencies)
-	if err != nil {
-		return fmt.Errorf("compose sdk up service: select service %q: %w", serviceKey, err)
-	}
-
-	pullPolicy = normalizeComposePullPolicy(pullPolicy)
-	applyComposePullPolicy(project, pullPolicy)
-
-	e.logger.Info("compose fragment apply: running up service (sdk)",
-		zap.String("compose_dir", composeDir),
-		zap.String("fragment_file", fragmentFile),
-		zap.String("service_key", serviceKey),
-		zap.String("pull_policy", pullPolicy),
-	)
-
-	if err := composeApplies.apply(func() error {
-		return svc.Up(ctx, project, api.UpOptions{
-			Create: api.CreateOptions{
-				Services: []string{serviceKey},
-				// Service-scoped apply must not touch containers outside the
-				// selected service; ignore (do not remove or warn about) other
-				// project containers.
-				IgnoreOrphans: true,
-				QuietPull:     true,
-			},
-			Start: startOnly(project),
-		})
-	}); err != nil {
-		return fmt.Errorf("compose sdk up service: %w", err)
-	}
-	return nil
-}
-
 // startOnly scopes the start phase of an up to the project being applied.
 // Without it Compose rebuilds "the project" from every container that carries
 // the project's name and starts them all: in a project Bahia took one service
@@ -567,5 +432,3 @@ func applyComposePullPolicy(project *types.Project, normalizedPolicy string) {
 		project.Services[name] = svc
 	}
 }
-
-var _ ComposeExecutor = (*SDKComposeExecutor)(nil)

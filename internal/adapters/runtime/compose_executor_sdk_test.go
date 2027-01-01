@@ -203,83 +203,6 @@ func TestSDKComposeExecutor_ExecutionMode(t *testing.T) {
 	}
 }
 
-func TestSDKComposeExecutor_Validate(t *testing.T) {
-	dir := t.TempDir()
-	stagingDir := filepath.Join(dir, ".bahia", "staging")
-	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	composeFile := writeSDKTestFile(t, stagingDir, composeFileName, sdkTestComposeYAML)
-
-	e := NewSDKComposeExecutor(NewComposeRuntime(dir, zap.NewNop()), zap.NewNop())
-	staged := &StagedFiles{
-		ComposeDir:  dir,
-		StagingDir:  stagingDir,
-		ComposeFile: composeFile,
-	}
-
-	if _, _, err := e.Validate(context.Background(), staged); err != nil {
-		t.Fatalf("Validate: %v", err)
-	}
-	if !staged.Validated {
-		t.Error("expected staged.Validated to be set")
-	}
-}
-
-func TestSDKComposeExecutor_Validate_InvalidYAML(t *testing.T) {
-	dir := t.TempDir()
-	composeFile := writeSDKTestFile(t, dir, composeFileName, "services:\n  api:\n    image: [broken\n")
-
-	e := NewSDKComposeExecutor(NewComposeRuntime(dir, zap.NewNop()), zap.NewNop())
-	staged := &StagedFiles{ComposeDir: dir, StagingDir: dir, ComposeFile: composeFile}
-
-	if _, _, err := e.Validate(context.Background(), staged); err == nil {
-		t.Fatal("expected validation error for invalid YAML")
-	}
-	if staged.Validated {
-		t.Error("staged.Validated must not be set on failure")
-	}
-}
-
-func TestSDKComposeExecutor_Validate_NilStaged(t *testing.T) {
-	e := NewSDKComposeExecutor(NewComposeRuntime(t.TempDir(), zap.NewNop()), zap.NewNop())
-	if _, _, err := e.Validate(context.Background(), nil); err == nil {
-		t.Fatal("expected error for nil staged files")
-	}
-}
-
-func TestSDKComposeExecutor_ValidateWithFragment(t *testing.T) {
-	dir := t.TempDir()
-	writeSDKTestFile(t, dir, composeFileName, sdkTestComposeYAML)
-	fragment := writeSDKTestFile(t, dir, "fragment.yml", `name: sdk-exec-test
-services:
-  api:
-    image: nginx:1.27-alpine
-`)
-
-	e := NewSDKComposeExecutor(NewComposeRuntime(dir, zap.NewNop()), zap.NewNop())
-	if _, _, err := e.ValidateWithFragment(context.Background(), dir, fragment); err != nil {
-		t.Fatalf("ValidateWithFragment: %v", err)
-	}
-}
-
-func TestSDKComposeExecutor_ValidateWithFragment_UnknownServiceStillValid(t *testing.T) {
-	// A fragment introducing a new service merges cleanly; validation only
-	// checks the merged model, mirroring `docker compose config -q`.
-	dir := t.TempDir()
-	writeSDKTestFile(t, dir, composeFileName, sdkTestComposeYAML)
-	fragment := writeSDKTestFile(t, dir, "fragment.yml", `name: sdk-exec-test
-services:
-  metrics:
-    image: prom/prometheus:latest
-`)
-
-	e := NewSDKComposeExecutor(NewComposeRuntime(dir, zap.NewNop()), zap.NewNop())
-	if _, _, err := e.ValidateWithFragment(context.Background(), dir, fragment); err != nil {
-		t.Fatalf("ValidateWithFragment: %v", err)
-	}
-}
-
 func TestSDKComposeExecutor_LoadProjectSelectsNoDeps(t *testing.T) {
 	// Verify the --no-deps selection semantics used by UpService: selecting
 	// "worker" with IgnoreDependencies must exclude "api".
@@ -329,41 +252,6 @@ func TestApplyComposePullPolicy(t *testing.T) {
 
 	// Nil project must not panic.
 	applyComposePullPolicy(nil, "always")
-}
-
-func TestSDKComposeExecutor_Up_Options(t *testing.T) {
-	dir := t.TempDir()
-	writeSDKTestFile(t, dir, composeFileName, sdkTestComposeYAML)
-
-	e, fake := newFakeSDKExecutor(t, dir)
-	if _, _, err := e.Up(context.Background(), dir, "always", true); err != nil {
-		t.Fatalf("Up: %v", err)
-	}
-
-	if len(fake.upCalls) != 1 {
-		t.Fatalf("expected 1 Up call, got %d", len(fake.upCalls))
-	}
-	call := fake.upCalls[0]
-	if !call.options.Create.RemoveOrphans {
-		t.Error("Up asked to remove orphans must set RemoveOrphans (≙ --remove-orphans)")
-	}
-	if len(call.options.Create.Services) != 0 {
-		t.Errorf("full-project Up must not scope services, got %v", call.options.Create.Services)
-	}
-	if call.options.Start.Wait {
-		t.Error("detached Up must not wait")
-	}
-	if call.options.Start.Attach != nil {
-		t.Error("detached Up must not attach")
-	}
-	if len(call.project.Services) != 2 {
-		t.Errorf("expected 2 services in project, got %d", len(call.project.Services))
-	}
-	for name, svc := range call.project.Services {
-		if svc.PullPolicy != "always" {
-			t.Errorf("service %s pull policy = %q, want %q (≙ --pull always)", name, svc.PullPolicy, "always")
-		}
-	}
 }
 
 func TestSDKComposeExecutor_ApplyProjectWaitsAndKeepsScope(t *testing.T) {
@@ -450,69 +338,6 @@ func TestSDKComposeExecutor_LoadProjectFilesNormalizesShortDocsMount(t *testing.
 	volumes := project.Services["bahia"].Volumes
 	if len(volumes) != 1 || volumes[0].Type != "bind" || volumes[0].Target != "/docs" || !volumes[0].ReadOnly {
 		t.Fatalf("short docs mount not normalized: %#v", volumes)
-	}
-}
-
-func TestSDKComposeExecutor_Up_UsesDefaultDiscovery(t *testing.T) {
-	// The CLI executor runs `docker compose up` without -f, so Compose default
-	// discovery merges docker-compose.override.yml. The SDK path must match.
-	dir := t.TempDir()
-	writeSDKTestFile(t, dir, composeFileName, sdkTestComposeYAML)
-	writeSDKTestFile(t, dir, "docker-compose.override.yml", "services:\n  extra:\n    image: busybox:latest\n")
-
-	e, fake := newFakeSDKExecutor(t, dir)
-	if _, _, err := e.Up(context.Background(), dir, "", false); err != nil {
-		t.Fatalf("Up: %v", err)
-	}
-	if fake.upCalls[0].options.Create.RemoveOrphans {
-		t.Error("Up not asked to remove orphans must leave RemoveOrphans unset")
-	}
-	project := fake.upCalls[0].project
-	if _, ok := project.Services["extra"]; !ok {
-		t.Errorf("expected override service 'extra' via default discovery, got services %v", projectServiceNames(project))
-	}
-}
-
-func TestSDKComposeExecutor_UpService_Options(t *testing.T) {
-	dir := t.TempDir()
-	writeSDKTestFile(t, dir, composeFileName, sdkTestComposeYAML)
-	fragment := writeSDKTestFile(t, dir, "fragment.yml", `name: sdk-exec-test
-services:
-  worker:
-    image: redis:7-alpine
-`)
-
-	e, fake := newFakeSDKExecutor(t, dir)
-	if _, _, err := e.UpService(context.Background(), dir, fragment, "worker", "missing"); err != nil {
-		t.Fatalf("UpService: %v", err)
-	}
-
-	if len(fake.upCalls) != 1 {
-		t.Fatalf("expected 1 Up call, got %d", len(fake.upCalls))
-	}
-	call := fake.upCalls[0]
-	if got := call.options.Create.Services; len(got) != 1 || got[0] != "worker" {
-		t.Errorf("Create.Services = %v, want [worker]", got)
-	}
-	if call.options.Create.RemoveOrphans {
-		t.Error("service-scoped Up must not remove orphans")
-	}
-	if !call.options.Create.IgnoreOrphans {
-		t.Error("service-scoped Up must ignore orphans")
-	}
-	// --no-deps: dependency 'api' must not be part of the selected project.
-	if _, ok := call.project.Services["api"]; ok {
-		t.Error("dependency 'api' selected despite --no-deps semantics")
-	}
-	worker, ok := call.project.Services["worker"]
-	if !ok {
-		t.Fatal("worker missing from selected project")
-	}
-	if worker.Image != "redis:7-alpine" {
-		t.Errorf("fragment overlay not applied: image = %q", worker.Image)
-	}
-	if worker.PullPolicy != "missing" {
-		t.Errorf("worker pull policy = %q, want %q", worker.PullPolicy, "missing")
 	}
 }
 
@@ -631,12 +456,12 @@ func TestNewComposeExecutor_SelectsByExecutionMode(t *testing.T) {
 
 	cliRT := NewComposeRuntime(t.TempDir(), logger)
 	if files, memory := newComposeExecutor(cliRT, runner, logger); memory != nil || files == nil {
-		t.Error("default execution mode must apply from files through the CLI")
+		t.Error("default execution mode must run the Compose CLI over rendered files")
 	}
 
 	sdkRT := NewComposeRuntime(t.TempDir(), logger)
 	sdkRT.executionMode = ExecutionModeSDK
 	if files, memory := newComposeExecutor(sdkRT, runner, logger); memory == nil || files != nil {
-		t.Error("sdk execution mode must apply from memory through the SDK")
+		t.Error("sdk execution mode must apply from memory, with no file executor")
 	}
 }

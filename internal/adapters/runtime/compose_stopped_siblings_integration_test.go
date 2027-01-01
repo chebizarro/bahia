@@ -5,6 +5,7 @@ package runtime
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,8 +29,10 @@ func TestComposeApplyLeavesStoppedContainersOfTheProjectStopped(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	p.write(composeFileName, p.service("applied", "1"), p.service("halted", "1"))
-	if _, _, err := e.Up(ctx, p.Dir, "", false); err != nil {
+	rendered := func(services ...string) composeApply {
+		return composeApply{WorkingDir: p.Dir, ComposeYAML: []byte("name: " + p.Name + "\nservices:\n" + strings.Join(services, ""))}
+	}
+	if err := e.applyRendered(ctx, rendered(p.service("applied", "1"), p.service("halted", "1")), false); err != nil {
 		t.Fatalf("first up: %v", err)
 	}
 	halted := p.container("halted")
@@ -41,20 +44,23 @@ func TestComposeApplyLeavesStoppedContainersOfTheProjectStopped(t *testing.T) {
 		}
 	}
 
-	// The project file now holds the applied service alone, changed, as when
+	// The project now holds the applied service alone, changed, as when
 	// Bahia renders the one service it took over.
-	p.write(composeFileName, p.service("applied", "2"))
-	if _, _, err := e.Up(ctx, p.Dir, "", false); err != nil {
-		t.Fatalf("full up: %v", err)
+	if err := e.applyRendered(ctx, rendered(p.service("applied", "2")), false); err != nil {
+		t.Fatalf("whole-unit up: %v", err)
 	}
-	leftStopped("a full-project up")
+	leftStopped("a whole-unit up")
 
-	fragment := p.write("applied.fragment.yml", p.service("applied", "3"))
-	if _, _, err := e.UpService(ctx, p.Dir, fragment, "applied", ""); err != nil {
+	single := rendered(p.service("applied", "3"))
+	single.Service = "applied"
+	if err := e.applyRendered(ctx, single, false); err != nil {
 		t.Fatalf("service up: %v", err)
 	}
 	leftStopped("a single-service up")
 
+	// The two ways Bahia brings up a project that is kept in Compose files
+	// (a service deployed directly, the edge deployer).
+	p.write(composeFileName, p.service("applied", "3"))
 	if err := e.DeployService(ctx, p.Dir, "applied", "", DeployOptions{}); err != nil {
 		t.Fatalf("deploy service: %v", err)
 	}
