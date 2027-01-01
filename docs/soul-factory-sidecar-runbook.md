@@ -98,7 +98,7 @@ If configured `soul_factory.nip29_groups` fail AUTH or relay `OK`, provisioning 
 
 ## 7. Restart and late-result verification
 
-After a controlled sidecar restart, replay the exact `38384` and confirm it republishes the cached result without rerunning OpenClaw commands.
+After a controlled sidecar restart, the relay delivers the stored `38384` again: confirm the sidecar publishes no second `38386` and does not rerun OpenClaw commands. Then publish a new `38384` with the same idempotency key and confirm it returns the stored result without rerunning them.
 
 The Bahia reactor separately backfills queued `5950` and `1950` events (up to 1000 of each per relay subscription) and stored `38386` results. A late valid success `38386` can reconcile an earlier deploy-stage timeout without repeating earlier provisioning stages.
 

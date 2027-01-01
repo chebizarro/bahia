@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -683,6 +684,12 @@ func (s *OpenClawSidecar) BuildCapabilityEvent(ctx context.Context) (*nostr.Even
 }
 
 func (s *OpenClawSidecar) HandleControlEvent(ctx context.Context, event *nostr.Event) (*RuntimeControlResultEnvelope, error) {
+	// A relay replays stored requests on every reconnect. A request event is
+	// answered once; a controller that wants the result again sends a new
+	// request with the same idempotency key.
+	if event != nil && s.store.Answered(event.ID.Hex()) {
+		return nil, nil
+	}
 	request, validationErr := s.ValidateControlEvent(event)
 	if validationErr != nil {
 		if request != nil && request.Envelope != nil {
@@ -905,6 +912,11 @@ func (s *OpenClawSidecar) publishOutcome(ctx context.Context, requestEvent *nost
 	if accepted == 0 {
 		return nil, fmt.Errorf("OpenClaw runtime result was not accepted by any relay")
 	}
+	if err := s.store.MarkAnswered(requestEvent.ID.Hex()); err != nil {
+		// The result is out. Unrecorded, the request is answered once more
+		// when a relay replays it.
+		s.logger.Warn("OpenClaw SoulFactory answered request was not recorded", zap.String("request", requestEvent.ID.Hex()), zap.Error(err))
+	}
 	result.Event = event
 	return &result, nil
 }
@@ -914,32 +926,50 @@ type OpenClawStoredResult struct {
 	Outcome     *OpenClawControlOutcome
 }
 
+// OpenClawIdempotencyStore keeps what the sidecar must remember across
+// restarts: the outcome of each idempotency key, and which request events
+// already have a published result.
 type OpenClawIdempotencyStore interface {
 	Get(string) (OpenClawStoredResult, bool)
 	Put(string, OpenClawStoredResult) error
+	Answered(requestEventID string) bool
+	MarkAnswered(requestEventID string) error
 }
 
 type memoryOpenClawIdempotencyStore struct {
-	mu      sync.Mutex
-	results map[string]OpenClawStoredResult
+	mu       sync.Mutex
+	results  map[string]OpenClawStoredResult
+	answered map[string]struct{}
 }
 
 func NewMemoryOpenClawIdempotencyStore() OpenClawIdempotencyStore {
 	return &memoryOpenClawIdempotencyStore{results: map[string]OpenClawStoredResult{}}
 }
 
+// fileOpenClawIdempotencyStore keeps outcomes in one JSON file and answered
+// request event ids, one a line, in a file beside it that is only appended to.
 type fileOpenClawIdempotencyStore struct {
-	mu      sync.Mutex
-	path    string
-	results map[string]OpenClawStoredResult
+	mu       sync.Mutex
+	path     string
+	results  map[string]OpenClawStoredResult
+	answered map[string]struct{}
 }
+
+func (s *fileOpenClawIdempotencyStore) answeredPath() string { return s.path + ".answered" }
 
 func NewFileOpenClawIdempotencyStore(path string) (OpenClawIdempotencyStore, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, fmt.Errorf("idempotency store path is required")
 	}
-	store := &fileOpenClawIdempotencyStore{path: path, results: map[string]OpenClawStoredResult{}}
+	store := &fileOpenClawIdempotencyStore{path: path, results: map[string]OpenClawStoredResult{}, answered: map[string]struct{}{}}
+	answered, err := os.ReadFile(store.answeredPath())
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	for _, id := range strings.Fields(string(answered)) {
+		store.answered[id] = struct{}{}
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -967,6 +997,57 @@ func (s *memoryOpenClawIdempotencyStore) Put(key string, result OpenClawStoredRe
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.results[key] = result
+	return nil
+}
+
+func (s *memoryOpenClawIdempotencyStore) Answered(requestEventID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.answered[requestEventID]
+	return ok
+}
+
+func (s *memoryOpenClawIdempotencyStore) MarkAnswered(requestEventID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.answered == nil {
+		s.answered = map[string]struct{}{}
+	}
+	s.answered[requestEventID] = struct{}{}
+	return nil
+}
+
+func (s *fileOpenClawIdempotencyStore) Answered(requestEventID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.answered[requestEventID]
+	return ok
+}
+
+func (s *fileOpenClawIdempotencyStore) MarkAnswered(requestEventID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.answered[requestEventID]; ok {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(s.answeredPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteString(requestEventID + "\n")
+	if err == nil {
+		err = file.Sync()
+	}
+	if err = errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	if s.answered == nil {
+		s.answered = map[string]struct{}{}
+	}
+	s.answered[requestEventID] = struct{}{}
 	return nil
 }
 

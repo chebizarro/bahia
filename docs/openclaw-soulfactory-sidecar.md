@@ -15,7 +15,7 @@ The sidecar:
 - treats EOSE only as the stored/live boundary;
 - reconnects subscriptions with backoff and reissues after NIP-42 auth;
 - requires relay `OK` for publications;
-- persists request/result fingerprints so exact replay after restart returns cached `38386` without repeating effects.
+- persists request/result fingerprints and the ids of request events it has answered. A request event is answered once: a relay delivering the same `38384` again, on reconnect or after a restart, gets no second `38386` and repeats no effect. A new `38384` with the same idempotency key gets the stored result, correlated to the new event, without repeating effects.
 
 The browser/server request shape remains:
 

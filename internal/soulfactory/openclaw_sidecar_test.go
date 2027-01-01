@@ -376,8 +376,9 @@ func TestOpenClawSidecarIdempotentReplayDoesNotRepeatSideEffects(t *testing.T) {
 	if len(driver.calls) != 1 {
 		t.Fatalf("driver called %d times, want 1", len(driver.calls))
 	}
-	if len(transport.published) != 2 {
-		t.Fatalf("published results = %d, want one per request event delivery", len(transport.published))
+	// The relay replaying the stored request is not a new request.
+	if len(transport.published) != 1 {
+		t.Fatalf("published results = %d, want one for one request event however often it is delivered", len(transport.published))
 	}
 }
 
@@ -512,8 +513,8 @@ func TestOpenClawSidecarCommandDriverInvokesWrapperDryRunAndCachesReplay(t *test
 		t.Fatalf("wrapper invocations after cached replay = %d, want 1", got)
 	}
 	assertOpenClawWrapperDryRunState(t, wrapperRoot)
-	if len(transport.published) != 2 {
-		t.Fatalf("published count after cached replay = %d, want 2", len(transport.published))
+	if len(transport.published) != 1 {
+		t.Fatalf("published count after the answered request was replayed = %d, want 1", len(transport.published))
 	}
 
 	conflict := signedOpenClawControlRequest(t, controller, runtime.pubkey, RuntimeMethodProvision, openClawProvisionParams(), func(event *nostr.Event, envelope *RuntimeControlEnvelope) {
@@ -530,7 +531,7 @@ func TestOpenClawSidecarCommandDriverInvokesWrapperDryRunAndCachesReplay(t *test
 	if got := countWrapperShimInvocations(t, wrapperRoot); got != 1 {
 		t.Fatalf("wrapper invocations after idempotency conflict = %d, want 1", got)
 	}
-	if len(transport.published) != 3 || tagValue(transport.published[2].Tags, tagStatus) != "rejected" || tagValue(transport.published[2].Tags, tagEvent) != conflict.ID.Hex() {
+	if len(transport.published) != 2 || tagValue(transport.published[1].Tags, tagStatus) != "rejected" || tagValue(transport.published[1].Tags, tagEvent) != conflict.ID.Hex() {
 		t.Fatalf("conflict 38386 result is not correlated/rejected: %#v", transport.published)
 	}
 }
@@ -588,11 +589,33 @@ func TestOpenClawSidecarPersistsIdempotencyAcrossRestart(t *testing.T) {
 	if _, err := sidecar2.HandleControlEvent(t.Context(), request); err != nil {
 		t.Fatalf("replayed HandleControlEvent error = %v", err)
 	}
-	if len(driver2.calls) != 0 {
-		t.Fatalf("restarted sidecar driver calls = %d, want 0", len(driver2.calls))
+	// The relay replays the answered request to the restarted sidecar: no
+	// second execution and no second result.
+	if len(driver2.calls) != 0 || len(transport2.published) != 0 {
+		t.Fatalf("restarted sidecar answered an answered request again: %d executions, %d results", len(driver2.calls), len(transport2.published))
 	}
-	if len(transport2.published) != 1 || tagValue(transport2.published[0].Tags, tagEvent) != request.ID.Hex() {
-		t.Fatalf("restarted sidecar did not republish cached correlated result: %#v", transport2.published)
+	// A controller that wants the result again sends a new request with the
+	// same idempotency key; it gets the stored outcome, correlated to it.
+	redrive := signedOpenClawControlRequest(t, controller, runtime.pubkey, RuntimeMethodProvision, openClawProvisionParams(), func(event *nostr.Event, envelope *RuntimeControlEnvelope) {
+		var original RuntimeControlEnvelope
+		if err := json.Unmarshal([]byte(request.Content), &original); err != nil {
+			t.Fatalf("decode original request: %v", err)
+		}
+		*envelope = original
+		event.Content = request.Content
+		event.CreatedAt = request.CreatedAt + 1
+	})
+	if redrive.ID == request.ID {
+		t.Fatal("the re-drive must be a new event")
+	}
+	if _, err := sidecar2.HandleControlEvent(t.Context(), redrive); err != nil {
+		t.Fatalf("re-driven HandleControlEvent error = %v", err)
+	}
+	if len(driver2.calls) != 0 {
+		t.Fatalf("re-drive executed again: %d calls", len(driver2.calls))
+	}
+	if len(transport2.published) != 1 || tagValue(transport2.published[0].Tags, tagEvent) != redrive.ID.Hex() {
+		t.Fatalf("re-drive did not get the stored result correlated to it: %#v", transport2.published)
 	}
 }
 

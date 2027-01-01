@@ -48,14 +48,17 @@ func TestFleetWorkerSidecarCapabilityProvisionAndReplay(t *testing.T) {
 			}
 		}
 	})
-	for range 2 {
-		result, err := sidecar.HandleControlEvent(t.Context(), req)
-		if err != nil || result.Status != "success" || result.Result["runtime_binding"] != "fleet-worker://agents/agent-alice" || result.Result["readiness_verified"] != true || result.RequestEvent != req.ID.Hex() {
-			t.Fatalf("invalid result: %+v %v", result, err)
-		}
+	result, err := sidecar.HandleControlEvent(t.Context(), req)
+	if err != nil || result == nil || result.Status != "success" || result.Result["runtime_binding"] != "fleet-worker://agents/agent-alice" || result.Result["readiness_verified"] != true || result.RequestEvent != req.ID.Hex() {
+		t.Fatalf("invalid result: %+v %v", result, err)
 	}
-	if len(driver.calls) != 1 || len(transport.published) != 2 {
-		t.Fatal("replay did not reuse the original outcome")
+	// A relay delivers the same request again on every reconnect. It was
+	// answered once; a second delivery publishes nothing and provisions nothing.
+	if again, err := sidecar.HandleControlEvent(t.Context(), req); err != nil || again != nil {
+		t.Fatalf("second delivery = %+v %v, want no new result", again, err)
+	}
+	if len(driver.calls) != 1 || len(transport.published) != 1 {
+		t.Fatalf("calls = %d, published = %d, want one of each", len(driver.calls), len(transport.published))
 	}
 }
 
