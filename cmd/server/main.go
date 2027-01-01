@@ -3,11 +3,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/openagentsinc/bahia/internal/adapters/runtime"
 	"github.com/openagentsinc/bahia/internal/app"
@@ -58,6 +60,20 @@ type serverDependencies struct {
 	newApplication func(cfg *config.Config, running serverApplication) (serverApplication, error)
 	newSignals     func() serverSignalSource
 	logf           func(string, ...any)
+	// stopAllowance ends when an application asked to stop for a reload has
+	// had long enough. Nil means reloadStopAllowance.
+	stopAllowance func(*config.Config) <-chan time.Time
+}
+
+// reloadStopAllowance gives the application being replaced four shutdown
+// timeouts: its HTTP server, its workflow coordinator, its background runners
+// and its closers each get one.
+func reloadStopAllowance(cfg *config.Config) <-chan time.Time {
+	each := 15 * time.Second
+	if cfg != nil && cfg.Server.ShutdownTimeout > 0 {
+		each = cfg.Server.ShutdownTimeout
+	}
+	return time.After(4 * each)
 }
 
 func run(configPath string) error {
@@ -104,6 +120,10 @@ func runWithDependencies(configPath string, deps serverDependencies) error {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
+	stopAllowance := deps.stopAllowance
+	if stopAllowance == nil {
+		stopAllowance = reloadStopAllowance
+	}
 
 	for {
 		runCtx, cancel := context.WithCancel(signals.root)
@@ -142,9 +162,20 @@ func runWithDependencies(configPath string, deps serverDependencies) error {
 					continue
 				}
 				cancel()
-				if runErr := <-done; runErr != nil {
-					return runErr
+				// The running application has closed its HTTP server by now.
+				// If it never finishes stopping, the replacement can never
+				// start and the process would sit there serving nothing and
+				// reading no further reload. Leaving instead lets the
+				// supervisor start a fresh process on the new configuration.
+				select {
+				case runErr := <-done:
+					if runErr != nil {
+						return runErr
+					}
+				case <-stopAllowance(cfg):
+					return errors.New("config reload: the running application did not finish stopping; exiting so the process is restarted on the new configuration")
 				}
+				cfg = candidateConfig
 				application = candidate
 				logf("config reload applied from %s", configPath)
 				break running

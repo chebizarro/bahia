@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/openagentsinc/bahia/internal/config"
 	"github.com/stretchr/testify/require"
@@ -228,4 +229,47 @@ func TestRunWithDependenciesStartsReplacementAfterOrderlyShutdown(t *testing.T) 
 	cancelRoot()
 	<-replacement.cancelObserved
 	require.NoError(t, <-done)
+}
+
+// An application that never finishes stopping must not leave a process that
+// serves nothing: the supervisor gives up and returns, so the process ends.
+func TestRunWithDependenciesLeavesWhenTheReplacedApplicationNeverStops(t *testing.T) {
+	root, cancelRoot := context.WithCancel(context.Background())
+	defer cancelRoot()
+	reload := make(chan os.Signal, 1)
+	current := newGatedServerApplication()
+	current.allowExit = make(chan struct{}) // never closed before the verdict
+	replacement := newGatedServerApplication()
+	allowance := make(chan time.Time)
+	factoryCalls := 0
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runWithDependencies("config.yaml", serverDependencies{
+			loadConfig: func(string) (*config.Config, error) { return &config.Config{}, nil },
+			newApplication: func(*config.Config, serverApplication) (serverApplication, error) {
+				factoryCalls++
+				if factoryCalls == 1 {
+					return current, nil
+				}
+				return replacement, nil
+			},
+			newSignals:    func() serverSignalSource { return serverSignalSource{root: root, reload: reload} },
+			stopAllowance: func(*config.Config) <-chan time.Time { return allowance },
+		})
+	}()
+
+	<-current.started
+	reload <- os.Interrupt
+	<-current.cancelObserved
+	close(allowance)
+	err := <-done
+	require.ErrorContains(t, err, "did not finish stopping")
+	select {
+	case <-replacement.started:
+		t.Fatal("the replacement started beside an application that never stopped")
+	default:
+	}
+	close(current.allowExit)
+	<-current.exited
 }

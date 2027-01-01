@@ -4237,8 +4237,20 @@ func (a *App) RunContext(ctx context.Context) error {
 	// Shut down the workflow coordinator (cancel in-flight polls, wait for completion).
 	a.Coordinator.Shutdown(a.Config.Server.ShutdownTimeout)
 
-	// Wait for background runners to finish (they should stop when ctx is cancelled).
-	a.Background.Wait()
+	// Wait for background runners to finish (they should stop when ctx is
+	// cancelled), but not for ever: the HTTP server is already closed, so a
+	// runner that never returns would leave a process that serves nothing and,
+	// during a config reload, keep the new application from ever starting.
+	// Returning the error ends the process and its supervisor starts a fresh one.
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), a.Config.Server.ShutdownTimeout)
+	stuck := a.Background.WaitUntil(waitCtx)
+	cancelWait()
+	if len(stuck) > 0 {
+		a.Logger.Error("background runners did not stop; exiting so the process is restarted",
+			zap.Strings("runners", stuck), zap.Duration("waited", a.Config.Server.ShutdownTimeout))
+		return fmt.Errorf("shutdown: background runners still running after %s: %s",
+			a.Config.Server.ShutdownTimeout, strings.Join(stuck, ", "))
+	}
 	if a.runtimeResolver != nil {
 		if err := a.runtimeResolver.Close(); err != nil {
 			a.Logger.Warn("runtime resolver close failed", zap.Error(err))

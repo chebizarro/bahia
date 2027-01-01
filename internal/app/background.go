@@ -359,6 +359,30 @@ func (m *BackgroundManager) Wait() {
 	m.wg.Wait()
 }
 
+// WaitUntil waits for every runner to finish, or for ctx to end, and returns
+// the names of the runners still running when it stopped waiting. A runner
+// that ignores cancellation must not hold a shutdown (or a config reload,
+// which shuts the running application down first) open for ever.
+func (m *BackgroundManager) WaitUntil(ctx context.Context) []string {
+	finished := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+		return nil
+	case <-ctx.Done():
+	}
+	var running []string
+	for _, status := range m.RunnerStatuses() {
+		if status.Running {
+			running = append(running, status.Name)
+		}
+	}
+	return running
+}
+
 // Count returns the number of registered runners.
 func (m *BackgroundManager) Count() int {
 	m.mu.Lock()

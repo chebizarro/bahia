@@ -259,3 +259,42 @@ type sagaRetirerFunc func(ctx context.Context, now time.Time) (int, error)
 func (f sagaRetirerFunc) RetireExpiredRuns(ctx context.Context, now time.Time) (int, error) {
 	return f(ctx, now)
 }
+
+// deafRunner ignores cancellation until released, as a runner blocked on
+// something that does not watch its context would.
+type deafRunner struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (r *deafRunner) Name() string { return "deaf" }
+func (r *deafRunner) Run(context.Context) error {
+	close(r.started)
+	<-r.release
+	return nil
+}
+
+// A runner that does not stop must not hold a shutdown open: the wait ends
+// with the deadline and names it.
+func TestBackgroundManagerWaitNamesTheRunnerThatDoesNotStop(t *testing.T) {
+	mgr := NewBackgroundManager(zap.NewNop())
+	polite := &testRunner{name: "polite"}
+	deaf := &deafRunner{started: make(chan struct{}), release: make(chan struct{})}
+	mgr.Register(polite)
+	mgr.Register(deaf)
+
+	runCtx, stop := context.WithCancel(context.Background())
+	startBackgroundRunners(runCtx, mgr, nil)
+	<-deaf.started
+	stop()
+
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+	// The polite runner may or may not have returned yet; the deaf one cannot have.
+	stuck := mgr.WaitUntil(expired)
+	require.Contains(t, stuck, "deaf")
+
+	close(deaf.release)
+	require.Empty(t, mgr.WaitUntil(context.Background()), "every runner has returned")
+	require.True(t, polite.stopped.Load())
+}
