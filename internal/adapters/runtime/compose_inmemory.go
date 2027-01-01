@@ -145,6 +145,9 @@ func (e *SDKComposeExecutor) applyRendered(ctx context.Context, in composeApply,
 		create.Services = []string{in.Service}
 	}
 
+	if err := e.ensureNamedVolumes(ctx, project, in.UnitKey); err != nil {
+		return err
+	}
 	if viaHelper {
 		if handled, err := e.upThroughHelper(ctx, svc, project, in); handled {
 			return err

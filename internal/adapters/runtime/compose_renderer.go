@@ -259,8 +259,8 @@ type composeNetwork struct {
 }
 
 type composeVolume struct {
-	// External marks a volume that exists already: Compose uses it under
-	// this exact name and never creates, labels or removes it.
+	// External marks a volume used under this exact name: Compose never
+	// creates, labels or removes it. The apply creates it when it is missing.
 	External bool
 }
 
@@ -289,8 +289,8 @@ func (r *ComposeRenderer) buildComposeDocument(plan *domain.DesiredEnvironmentPl
 	}
 	// A service mount whose source is a volume name needs that volume in the
 	// project, or Compose rejects the file. A volume the project does not
-	// declare itself is one that exists already (an adopted container's
-	// data): it is used as it is.
+	// declare itself is used under its own name: as it is when it exists (an
+	// adopted container's data), created by the apply when it does not.
 	for _, svc := range plan.Services {
 		for _, name := range namedVolumeSources(svc.Volumes) {
 			if _, declared := doc.Volumes[name]; !declared {
