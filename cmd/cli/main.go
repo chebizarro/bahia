@@ -48,7 +48,13 @@ func main() {
 	rootCmd := newRootCommand()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	if err := rootCmd.ExecuteContext(ctx); err != nil {
+	err := rootCmd.ExecuteContext(ctx)
+	// The command's result stands whether or not its signer sessions end
+	// cleanly; a session that does not is reported, not hidden.
+	if closeErr := cliSignerSessions.closeAll(); closeErr != nil {
+		fmt.Fprintln(os.Stderr, "warning: closing the signer session:", closeErr)
+	}
+	if err != nil {
 		var intentErr *IntentExitError
 		if errors.As(err, &intentErr) {
 			os.Exit(intentErr.Code)

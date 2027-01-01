@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 
 	"go.uber.org/zap"
 
@@ -92,7 +95,69 @@ func (s *cliNIP46Signer) Nip04Decrypt(context.Context, string, canonicalnostr.Pu
 	return "", errCLINIP04Unsupported
 }
 
+// newCLINIP46Signer returns the command's NIP-46 session for this bunker and
+// client key, opening it on first use. A command needs a signer in several
+// places (relay AUTH, the intent, the trust-epoch read); each used to open its
+// own session, and every session costs three signer requests (connect, ping,
+// get_public_key) before it does anything. The signer lane admits four
+// requests at once and then one every six seconds, so "services update" spent
+// 42 of its 48 seconds waiting to say hello three times. One session per
+// command: the returned close does nothing; main closes the sessions when the
+// command has finished.
 var newCLINIP46Signer = func(ctx context.Context, bunkerURI, clientKey string) (canonicalnostr.Signer, string, func() error, error) {
+	return cliSignerSessions.open(ctx, bunkerURI, clientKey)
+}
+
+type cliSignerSession struct {
+	signer canonicalnostr.Signer
+	pubkey string
+	close  func() error
+}
+
+type cliSignerSessionSet struct {
+	mu       sync.Mutex
+	sessions map[[sha256.Size]byte]*cliSignerSession
+}
+
+var cliSignerSessions = &cliSignerSessionSet{}
+
+func (s *cliSignerSessionSet) open(ctx context.Context, bunkerURI, clientKey string) (canonicalnostr.Signer, string, func() error, error) {
+	key := sha256.Sum256([]byte(bunkerURI + "\x00" + clientKey))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session, ok := s.sessions[key]
+	if !ok {
+		signer, pubkey, closeSigner, err := dialCLINIP46Signer(ctx, bunkerURI, clientKey)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		if s.sessions == nil {
+			s.sessions = make(map[[sha256.Size]byte]*cliSignerSession)
+		}
+		session = &cliSignerSession{signer: signer, pubkey: pubkey, close: closeSigner}
+		s.sessions[key] = session
+	}
+	return session.signer, session.pubkey, session.release, nil
+}
+
+// release is what a caller gets as its close: the session belongs to the
+// command, so one caller finishing leaves it open for the next.
+func (*cliSignerSession) release() error { return nil }
+
+// closeAll ends every session the command opened.
+func (s *cliSignerSessionSet) closeAll() error {
+	s.mu.Lock()
+	sessions := s.sessions
+	s.sessions = nil
+	s.mu.Unlock()
+	var errs []error
+	for _, session := range sessions {
+		errs = append(errs, session.close())
+	}
+	return errors.Join(errs...)
+}
+
+var dialCLINIP46Signer = func(ctx context.Context, bunkerURI, clientKey string) (canonicalnostr.Signer, string, func() error, error) {
 	signetClient, err := signet.NewClient(signet.Config{
 		BunkerURI:       bunkerURI,
 		ClientSecretKey: clientKey,
