@@ -143,3 +143,70 @@ func TestLocalEventRepositoryLatestByCoordinateIsAuthorScopedAndReportsAbandonme
 	_, err = scoped.LatestByCoordinate(cancelled, KindCASControlState, d)
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+// A read of the store ends when its caller is told to stop. In production a
+// daemon being replaced sat in such a read until its stop allowance ran out
+// (the stale-run detector's scan of deployment runs, 2027-01-01).
+func TestLocalEventRepositoryReadEndsWhenItsContextDoes(t *testing.T) {
+	store := openTestLocalStore(t, filepath.Join(t.TempDir(), "daemon.bolt"))
+	repo := NewLocalEventRepository(store, nil)
+	key, now := gonostr.Generate(), gonostr.Now()
+	for i := range 3 {
+		record, _ := localRepoRecord(t, key, KindCASControlState, now-gonostr.Timestamp(i), gonostr.Tags{{"d", strconv.Itoa(i)}, {"t", "deployment-run"}})
+		_, err := repo.Record(context.Background(), record)
+		require.NoError(t, err)
+	}
+	stopped, stop := context.WithCancel(context.Background())
+	stop()
+
+	records, err := repo.FindByTag(stopped, "t", "deployment-run", []int{KindCASControlState}, 10)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, records, "a read that was cut short returns nothing, not a part")
+	_, err = repo.ListByKinds(stopped, []int{KindCASControlState}, 10)
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = repo.LatestCreatedAtForKinds(stopped, []int{KindCASControlState})
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+// A single-letter tag is looked up through the store's tag index instead of
+// by reading every event of the kind. What it returns must not change: only
+// the events that carry the tag, newest first, up to the limit.
+func TestLocalEventRepositoryFindByTagReturnsOnlyTaggedEvents(t *testing.T) {
+	ctx := context.Background()
+	store := openTestLocalStore(t, filepath.Join(t.TempDir(), "daemon.bolt"))
+	repo := NewLocalEventRepository(store, nil)
+	key, now := gonostr.Generate(), gonostr.Now()
+	var tagged []string
+	for i := range 12 {
+		tags := gonostr.Tags{{"d", strconv.Itoa(i)}, {"t", "some-other-topic"}}
+		if i%4 == 0 {
+			tags = gonostr.Tags{{"d", strconv.Itoa(i)}, {"t", "deployment-run"}, {"t", "another"}}
+		}
+		record, _ := localRepoRecord(t, key, KindCASControlState, now-gonostr.Timestamp(i), tags)
+		if i%4 == 0 {
+			tagged = append(tagged, record.ID)
+		}
+		_, err := repo.Record(ctx, record)
+		require.NoError(t, err)
+	}
+	otherKind, _ := localRepoRecord(t, key, KindCASAudit, now, gonostr.Tags{{"t", "deployment-run"}})
+	_, err := repo.Record(ctx, otherKind)
+	require.NoError(t, err)
+
+	ids := func(records []repository.NostrEventRecord) []string {
+		found := make([]string, len(records))
+		for i, record := range records {
+			found[i] = record.ID
+		}
+		return found
+	}
+	all, err := repo.FindByTag(ctx, "t", "deployment-run", []int{KindCASControlState}, 10)
+	require.NoError(t, err)
+	require.Equal(t, tagged, ids(all), "the three tagged events of the kind, newest first")
+	newest, err := repo.FindByTag(ctx, "t", "deployment-run", []int{KindCASControlState}, 2)
+	require.NoError(t, err)
+	require.Equal(t, tagged[:2], ids(newest))
+	none, err := repo.FindByTag(ctx, "t", "no-such-topic", []int{KindCASControlState}, 10)
+	require.NoError(t, err)
+	require.Empty(t, none)
+}

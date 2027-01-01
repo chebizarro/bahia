@@ -148,16 +148,18 @@ func (r *LocalEventRepository) ListByKind(ctx context.Context, kind int, limit i
 
 // ListByKinds returns the newest stored events of any of kinds (limit <= 0
 // means 500).
-func (r *LocalEventRepository) ListByKinds(_ context.Context, kinds []int, limit int) ([]repository.NostrEventRecord, error) {
+func (r *LocalEventRepository) ListByKinds(ctx context.Context, kinds []int, limit int) ([]repository.NostrEventRecord, error) {
 	if len(kinds) == 0 {
 		return nil, nil
 	}
-	return r.query(nostr.Filter{Kinds: filterKindsFromInts(kinds), Limit: defaultLimit(limit, 500)}, nil), nil
+	return r.query(ctx, nostr.Filter{Kinds: filterKindsFromInts(kinds), Limit: defaultLimit(limit, 500)}, nil)
 }
 
 // FindByTag returns the newest stored events carrying the tag
-// [tagName, tagValue], optionally of kinds (limit <= 0 means 50).
-func (r *LocalEventRepository) FindByTag(_ context.Context, tagName, tagValue string, kinds []int, limit int) ([]repository.NostrEventRecord, error) {
+// [tagName, tagValue], optionally of kinds (limit <= 0 means 50). A
+// single-letter tag is read through the store's tag index; any other name has
+// no index and is found by reading every event of kinds.
+func (r *LocalEventRepository) FindByTag(ctx context.Context, tagName, tagValue string, kinds []int, limit int) ([]repository.NostrEventRecord, error) {
 	if tagName == "" || tagValue == "" {
 		return nil, nil
 	}
@@ -165,14 +167,17 @@ func (r *LocalEventRepository) FindByTag(_ context.Context, tagName, tagValue st
 	if len(kinds) > 0 {
 		filter.Kinds = filterKindsFromInts(kinds)
 	}
-	return r.query(filter, func(ev nostr.Event) bool {
+	if len(tagName) == 1 {
+		filter.Tags = nostr.TagMap{tagName: {tagValue}}
+	}
+	return r.query(ctx, filter, func(ev nostr.Event) bool {
 		for _, tag := range ev.Tags {
 			if len(tag) >= 2 && tag[0] == tagName && tag[1] == tagValue {
 				return true
 			}
 		}
 		return false
-	}), nil
+	})
 }
 
 // ListByEntity is always empty: the store keeps events, not entity labels.
@@ -182,16 +187,16 @@ func (r *LocalEventRepository) ListByEntity(context.Context, string, uuid.UUID, 
 
 // LatestCreatedAtForKinds returns the newest created_at among stored events
 // of kinds.
-func (r *LocalEventRepository) LatestCreatedAtForKinds(_ context.Context, kinds []int) (*time.Time, error) {
+func (r *LocalEventRepository) LatestCreatedAtForKinds(ctx context.Context, kinds []int) (*time.Time, error) {
 	if len(kinds) == 0 {
 		return nil, nil
 	}
-	return r.latest(nostr.Filter{Kinds: filterKindsFromInts(kinds)}), nil
+	return r.latest(ctx, nostr.Filter{Kinds: filterKindsFromInts(kinds)})
 }
 
 // LatestCreatedAtForKindsAndAuthors is LatestCreatedAtForKinds limited to
 // authors.
-func (r *LocalEventRepository) LatestCreatedAtForKindsAndAuthors(_ context.Context, kinds []int, authors []string) (*time.Time, error) {
+func (r *LocalEventRepository) LatestCreatedAtForKindsAndAuthors(ctx context.Context, kinds []int, authors []string) (*time.Time, error) {
 	if len(kinds) == 0 || len(authors) == 0 {
 		return nil, nil
 	}
@@ -199,26 +204,28 @@ func (r *LocalEventRepository) LatestCreatedAtForKindsAndAuthors(_ context.Conte
 	if err != nil {
 		return nil, err
 	}
-	return r.latest(nostr.Filter{Kinds: filterKindsFromInts(kinds), Authors: converted}), nil
+	return r.latest(ctx, nostr.Filter{Kinds: filterKindsFromInts(kinds), Authors: converted})
 }
 
-func (r *LocalEventRepository) latest(filter nostr.Filter) *time.Time {
+func (r *LocalEventRepository) latest(ctx context.Context, filter nostr.Filter) (*time.Time, error) {
 	filter.Limit = 1
-	records := r.query(filter, nil)
-	if len(records) == 0 {
-		return nil
+	records, err := r.query(ctx, filter, nil)
+	if err != nil || len(records) == 0 {
+		return nil, err
 	}
-	return &records[0].CreatedAt
+	return &records[0].CreatedAt, nil
 }
 
 // query returns the stored events matching filter (and match, applied before
-// filter.Limit counts) newest first, restricted to the view's authors.
-func (r *LocalEventRepository) query(filter nostr.Filter, match func(nostr.Event) bool) []repository.NostrEventRecord {
+// filter.Limit counts) newest first, restricted to the view's authors. A read
+// of a large store takes long; it ends with ctx's error at the next event once
+// ctx is done, so a caller being stopped is not held until the read is over.
+func (r *LocalEventRepository) query(ctx context.Context, filter nostr.Filter, match func(nostr.Event) bool) ([]repository.NostrEventRecord, error) {
 	limit := filter.Limit
 	if len(r.authors) > 0 {
 		filter.Authors = r.authorsWithin(filter.Authors)
 		if len(filter.Authors) == 0 {
-			return nil
+			return nil, nil
 		}
 	}
 	if match != nil {
@@ -234,6 +241,9 @@ func (r *LocalEventRepository) query(filter nostr.Filter, match func(nostr.Event
 	}
 	var out []repository.NostrEventRecord
 	for ev := range r.store.QueryEvents(filter) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if match != nil && !match(ev) {
 			continue
 		}
@@ -246,7 +256,7 @@ func (r *LocalEventRepository) query(filter nostr.Filter, match func(nostr.Event
 			break
 		}
 	}
-	return out
+	return out, ctx.Err()
 }
 
 func (r *LocalEventRepository) authored(ev nostr.Event) bool {
