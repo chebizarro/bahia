@@ -55,7 +55,13 @@ func (r *memServiceRepo) del(id uuid.UUID) {
 // serviceIntentMutationBackend satisfies RegistryMutationBackend for tests
 // using the in-memory repo.
 type serviceIntentMutationBackend struct {
-	repo *memServiceRepo
+	repo        *memServiceRepo
+	republished []uuid.UUID
+}
+
+func (b *serviceIntentMutationBackend) RepublishService(_ context.Context, svc *domain.Service) error {
+	b.republished = append(b.republished, svc.ID)
+	return nil
 }
 
 func (b *serviceIntentMutationBackend) CreateService(_ context.Context, svc *domain.Service) error {
@@ -388,6 +394,27 @@ func TestServiceIntentHandler_StaleRevision_Conflict(t *testing.T) {
 	stored, _ := f.repo.GetByID(ctx, svc.ID)
 	if stored.Name != "api" {
 		t.Errorf("expected name to remain 'api', got %q", stored.Name)
+	}
+	// The sender read that revision from the relay, so the relay is behind:
+	// the stored record is published again, once.
+	if len(f.backend.republished) != 1 || f.backend.republished[0] != svc.ID {
+		t.Fatalf("republished %v, want the stored record once", f.backend.republished)
+	}
+	// A revision the store has never had is refused and repairs nothing.
+	ahead := *intent
+	ahead.IntentID = uuid.New().String()
+	aheadRevision := stored.UpdatedAt.Add(time.Hour)
+	ahead.ExpectedUpdatedAt = &aheadRevision
+	ahead.Content = map[string]interface{}{}
+	for key, value := range intent.Content {
+		ahead.Content[key] = value
+	}
+	ahead.Content["expected_updated_at"] = aheadRevision.Format(time.RFC3339Nano)
+	if err := f.processor.ProcessInProcess(ctx, &ahead); err == nil || !strings.Contains(err.Error(), "revision conflict") {
+		t.Fatalf("a revision ahead of the store: %v, want revision conflict", err)
+	}
+	if len(f.backend.republished) != 1 {
+		t.Fatalf("republished %v for a reader that is not behind", f.backend.republished)
 	}
 	matching := *intent
 	matching.IntentID = uuid.New().String()

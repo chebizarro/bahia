@@ -282,6 +282,24 @@ func (r *RelayFirstStatePublisher) PublishServiceRegistry(ctx context.Context, s
 	return r.publish(ctx, KindServiceRegistry, svc.ID, deleted, tags, content, "service.projection")
 }
 
+// RepublishServiceRegistry signs svc's record again even when this daemon
+// remembers publishing the same content. That memory is of what was sent, not
+// of what the relay holds: a relay that lost the record, or a control plane
+// moved to another relay, leaves readers on an older revision, and every
+// update made from it is refused as stale.
+func (r *RelayFirstStatePublisher) RepublishServiceRegistry(ctx context.Context, svc *domain.Service) error {
+	if svc == nil {
+		return fmt.Errorf("service is nil")
+	}
+	if r == nil || r.projector == nil {
+		return fmt.Errorf("relay-first state publisher is not configured")
+	}
+	tags, content := serviceRegistryRecord(svc, false)
+	wireKind, baseTags := controlStateEnvelope(KindServiceRegistry, svc.ID.String(), false)
+	r.projector.forgetProjection(ctx, wireKind, projectionKeyOf(wireKind, append(baseTags, tags...)))
+	return r.publish(ctx, KindServiceRegistry, svc.ID, false, tags, content, "service.projection")
+}
+
 // PublishEnvironmentRegistry publishes env's environment-registry record,
 // with its explicit deployment units, or its tombstone when deleted.
 func (r *RelayFirstStatePublisher) PublishEnvironmentRegistry(ctx context.Context, env *domain.Environment, units []domain.DeploymentUnit, deleted bool) error {

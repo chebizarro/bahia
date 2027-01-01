@@ -319,6 +319,18 @@ func (p *Projector) rememberProjection(key projectionKey, fingerprint string, cr
 	}
 }
 
+// forgetProjection drops the memory that key's content was published, so the
+// next publish on the coordinate is signed and sent. The created_at floor is
+// kept: the new event is still strictly newer than the last one signed.
+func (p *Projector) forgetProjection(ctx context.Context, wireKind int, key projectionKey) {
+	// Hydrate first, or a later hydration would restore the entry.
+	_ = p.hydrateProjectionCache(ctx, wireKind)
+	s := p.projection()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.published, key)
+}
+
 // nextProjectionCreatedAt returns now, or one second past the last event signed
 // on key when now would not be strictly newer. Callers hold key's lock.
 func (p *Projector) nextProjectionCreatedAt(key projectionKey) gonostr.Timestamp {

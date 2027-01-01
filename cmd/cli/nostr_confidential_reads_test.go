@@ -122,7 +122,7 @@ func newConfidentialFixture(t *testing.T) confidentialFixture {
 		fixtureOCKEnvelope(t, serviceKey, memberKey, ock, strings.Repeat("a", 32), stamp),
 		fixtureOCKEnvelope(t, serviceKey, memberKey, fock, strings.Repeat("b", 32), stamp),
 		fixtureConfidentialEvent(t, serviceKey, ock, kinds.OrgRegistry, orgID.String(), org, stamp),
-		fixtureConfidentialEvent(t, serviceKey, ock, kinds.OrgMemberRegistry, "org:member:"+orgID.String()+":"+pubkey, member, stamp),
+		fixtureConfidentialEvent(t, serviceKey, ock, kinds.OrgMemberRegistry, uuid.NewSHA1(uuid.NameSpaceOID, []byte("opaque member coordinate")).String(), member, stamp),
 		fixtureConfidentialEvent(t, serviceKey, ock, kinds.SecretRegistry, secretID.String(), secret, stamp),
 		fixtureConfidentialEvent(t, serviceKey, ock, kinds.NotificationChannelRegistry, channelID.String(), channelMetadata, stamp),
 		fixtureConfidentialEvent(t, serviceKey, fock, kinds.NotificationChannelRegistry, fleetID.String(), fleetMetadata, stamp),

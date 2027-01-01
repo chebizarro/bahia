@@ -214,9 +214,10 @@ func listCLIOrgMembers(cmd *cobra.Command, orgID string) error {
 	if err != nil {
 		return fmt.Errorf("invalid organization ID %q: %w", orgID, err)
 	}
-	all, unreadable, err := readCLIConfidentialRecords[domain.OrgMember](cmd, kinds.OrgMemberRegistry, func(record *client.DecodedEvent) bool {
-		return strings.HasPrefix(record.DTag, "org:member:"+parsed.String()+":")
-	})
+	// A member record's coordinate is opaque (a keyed hash, so a relay cannot
+	// test it against a guessed key); the organization is known only once the
+	// record is decrypted.
+	all, unreadable, err := readCLIConfidentialRecords[domain.OrgMember](cmd, kinds.OrgMemberRegistry)
 	if err != nil {
 		return err
 	}

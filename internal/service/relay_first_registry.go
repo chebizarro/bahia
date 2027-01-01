@@ -120,6 +120,31 @@ func (r *RelayFirstRegistry) UpdateServiceWithExpectedRevision(ctx context.Conte
 	})
 }
 
+// RepublishService publishes the stored service's record again. It is the
+// repair for a reader that holds an older revision than the store: see
+// RelayFirstStatePublisher.RepublishServiceRegistry in the nostr adapter.
+func (r *RelayFirstRegistry) RepublishService(ctx context.Context, svc *domain.Service) error {
+	republisher, ok := r.publisher.(interface {
+		RepublishServiceRegistry(ctx context.Context, svc *domain.Service) error
+	})
+	if !ok {
+		return fmt.Errorf("nostr registry publisher cannot republish")
+	}
+	if svc == nil {
+		return fmt.Errorf("service is nil")
+	}
+	snapshot := *svc
+	if svc.Repository != nil {
+		repo := *svc.Repository
+		snapshot.Repository = &repo
+	}
+	normalizeServiceRepositoryForRead(&snapshot)
+	if err := republisher.RepublishServiceRegistry(ctx, &snapshot); err != nil {
+		return fmt.Errorf("republish service registry event: %w", err)
+	}
+	return nil
+}
+
 func (r *RelayFirstRegistry) DeleteService(ctx context.Context, id uuid.UUID, force bool) error {
 	if r.delegate == nil {
 		return fmt.Errorf("registry delegate is not configured")

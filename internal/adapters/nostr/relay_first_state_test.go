@@ -149,6 +149,44 @@ func TestRelayFirstServiceRecordMatchesProjectionAndIsSignedOnce(t *testing.T) {
 	}
 }
 
+// The daemon remembers what it sent, not what the relay holds. A relay that
+// lost the record gets it again when asked, as the same revision in a strictly
+// newer event on the same coordinate.
+func TestRelayFirstServiceRecordIsSentAgainWhenAsked(t *testing.T) {
+	ctx := context.Background()
+	h := newRelayFirstHarness(t, false)
+	created, updated := relayFirstTestTimes()
+	stored := domain.Service{
+		ID: domain.NewEntityID(), OrgID: uuid.New(), Name: "payments-api",
+		ArtifactRepo: "registry.example/payments", DefaultBranch: "main",
+		RuntimeType: domain.RuntimeTypeDocker, CreatedAt: created, UpdatedAt: updated,
+	}
+	h.services.rows[stored.ID] = stored
+	edit := stored
+	edit.ArtifactRepo = "registry.example/payments-v2"
+	if err := h.registry.UpdateService(ctx, &edit); err != nil {
+		t.Fatalf("relay-first UpdateService: %v", err)
+	}
+	current := h.services.rows[stored.ID]
+	if err := h.registry.RepublishService(ctx, &current); err != nil {
+		t.Fatalf("RepublishService: %v", err)
+	}
+	if len(h.relayFirst.events) != 2 {
+		t.Fatalf("published %d events, want the update and its republication", len(h.relayFirst.events))
+	}
+	first, again := h.relayFirst.events[0], h.relayFirst.events[1]
+	assertCPStateEnvelope(t, again, KindServiceRegistry, stored.ID.String(), false, kinds.CPStateTopicServiceRegistry)
+	if again.Content != first.Content {
+		t.Fatalf("republished content differs:\n%s\n%s", first.Content, again.Content)
+	}
+	if again.CreatedAt <= first.CreatedAt {
+		t.Fatalf("republished created_at %d does not replace %d", again.CreatedAt, first.CreatedAt)
+	}
+	if h.services.rows[stored.ID].UpdatedAt != current.UpdatedAt {
+		t.Fatal("republishing changed the stored revision")
+	}
+}
+
 func TestRelayFirstEnvironmentRecordMatchesProjectionAndIsSignedOnce(t *testing.T) {
 	ctx := context.Background()
 	h := newRelayFirstHarness(t, false)

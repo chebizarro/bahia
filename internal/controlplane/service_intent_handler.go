@@ -171,6 +171,7 @@ func (h *ServiceIntentHandler) updateWithRevision(ctx context.Context, svc *doma
 	}
 
 	if !intent.RevisionMatches(existing.UpdatedAt) {
+		h.republishForStaleReader(ctx, existing, expectedUpdatedAt)
 		return &revisionConflictError{entityType: "service", entityID: svc.ID, expected: expectedUpdatedAt, actual: existing.UpdatedAt}
 	}
 
@@ -188,6 +189,28 @@ func (h *ServiceIntentHandler) updateWithRevision(ctx context.Context, svc *doma
 		zap.String("intent_id", intent.IntentID),
 	)
 	return nil
+}
+
+// republishForStaleReader answers an update made from an older revision than
+// the stored one by publishing the stored record again. The sender read its
+// revision from the relay, so the relay does not hold the current record, and
+// nothing else would ever send it: the daemon's own memory says it did. The
+// refusal stands; the sender's next read is current.
+func (h *ServiceIntentHandler) republishForStaleReader(ctx context.Context, stored *domain.Service, expected time.Time) {
+	republisher, ok := h.registry.(interface {
+		RepublishService(ctx context.Context, svc *domain.Service) error
+	})
+	if !ok || !expected.Before(stored.UpdatedAt) {
+		return
+	}
+	if err := republisher.RepublishService(ctx, stored); err != nil {
+		h.logger.Warn("service record not republished after a stale revision",
+			zap.String("service_id", stored.ID.String()), zap.Error(err))
+		return
+	}
+	h.logger.Info("service record republished after a stale revision",
+		zap.String("service_id", stored.ID.String()),
+		zap.Time("reader_revision", expected), zap.Time("stored_revision", stored.UpdatedAt))
 }
 
 // serviceFromIntentContent parses intent content into a domain.Service.
