@@ -35,6 +35,7 @@ func (m *mockConfidentialEncryptor) EncryptConfidential(_ context.Context, orgID
 	// Wrap in a test envelope so we can verify later.
 	envelope := map[string]any{
 		"_test_encrypted":      true,
+		"key_org":              orgID,
 		"_org_visible":         json.RawMessage(plaintext),
 		"_service_only_exists": len(serviceOnlyPlaintext) > 0,
 	}
@@ -186,7 +187,7 @@ func TestNotificationChannelSignedWireTagsContainNoConfidentialMetadata(t *testi
 				Tags [][]string `json:"tags"`
 			}
 			require.NoError(t, json.Unmarshal(wire, &signed))
-			allowed := map[string]bool{"d": true, "domain": true, "schema": true, "legacy_kind": true, "deleted": true, "t": true}
+			allowed := map[string]bool{"d": true, "domain": true, "schema": true, "legacy_kind": true, "deleted": true, "t": true, "state_hash": true}
 			for _, tag := range signed.Tags {
 				require.True(t, allowed[tag[0]], "unexpected public tag %q", tag[0])
 			}
@@ -239,4 +240,12 @@ func TestNotificationPublishTombstoneEncrypted(t *testing.T) {
 	if payload["deleted"] != true {
 		t.Fatal("expected deleted=true in tombstone")
 	}
+}
+
+func TestNotificationPublisherUnavailableFailsExplicitly(t *testing.T) {
+	for _, pub := range []*NotificationCanonicalPublisher{nil, NewNotificationCanonicalPublisher(nil, nil, nil, zap.NewNop())} {
+		require.ErrorContains(t, pub.PublishChannel(t.Context(), &domain.NotificationChannel{ID: uuid.New()}), "unavailable")
+		require.ErrorContains(t, pub.PublishChannelDeleted(t.Context(), uuid.New()), "unavailable")
+	}
+	require.ErrorContains(t, NewF74bCanonicalPublisher(nil, nil).PublishNotificationWindow(t.Context(), uuid.New(), nil, false), "unavailable")
 }

@@ -24,8 +24,8 @@ type Sender interface {
 //
 // the dispatcher maintains an in-memory channel cache that is
 // updated event-driven by the intent handler's OnChannelChanged callback.
-// The initial load from the DB happens lazily on first dispatch; after that
-// the cache is authoritative and the DB is not polled.
+// Canonical channels are read from retained signed local state on each event.
+// Legacy repositories hydrate a cache lazily and update it through callbacks.
 type Dispatcher struct {
 	repo    repository.NotificationRepository
 	senders map[domain.ChannelType]Sender
@@ -105,11 +105,12 @@ func (d *Dispatcher) SetupSubscriptions(pub events.Publisher) {
 
 // dispatch sends a notification to all matching enabled channels.
 //
-// uses the in-memory channel cache instead of polling the DB.
-// The cache is hydrated lazily on first call and updated event-driven by
-// OnChannelChanged.
+// Reads canonical local state or the legacy event-driven cache.
 func (d *Dispatcher) dispatch(ctx context.Context, eventType string, payload map[string]any) error {
-	channels := d.enabledChannels(ctx)
+	channels, err := d.enabledChannels(ctx)
+	if err != nil {
+		return fmt.Errorf("loading notification channels: %w", err)
+	}
 
 	var dispatchErrors []error
 	for _, ch := range channels {
@@ -124,9 +125,17 @@ func (d *Dispatcher) dispatch(ctx context.Context, eventType string, payload map
 	return errors.Join(dispatchErrors...)
 }
 
-// enabledChannels returns the enabled channels from the in-memory cache.
-// On first call, it hydrates the cache from the DB.
-func (d *Dispatcher) enabledChannels(ctx context.Context) []domain.NotificationChannel {
+// enabledChannels returns current canonical channels or legacy cached channels.
+// Canonical sources are read locally; legacy sources hydrate once.
+func (d *Dispatcher) enabledChannels(ctx context.Context) ([]domain.NotificationChannel, error) {
+	// Canonical state is already materialized locally. Re-read it on the event
+	// rather than retaining a second authority across warm-start or tombstones.
+	if source, ok := d.repo.(interface{ Ready() error }); ok {
+		if err := source.Ready(); err != nil {
+			return nil, err
+		}
+		return d.repo.ListChannels(ctx, true)
+	}
 	d.channelMu.RLock()
 	if d.cacheHydrated {
 		var result []domain.NotificationChannel
@@ -136,7 +145,7 @@ func (d *Dispatcher) enabledChannels(ctx context.Context) []domain.NotificationC
 			}
 		}
 		d.channelMu.RUnlock()
-		return result
+		return result, nil
 	}
 	d.channelMu.RUnlock()
 
@@ -151,24 +160,19 @@ func (d *Dispatcher) enabledChannels(ctx context.Context) []domain.NotificationC
 				result = append(result, *ch)
 			}
 		}
-		return result
+		return result, nil
 	}
 
 	channels, err := d.repo.ListChannels(ctx, false) // load all, filter locally
 	if err != nil {
-		// Do NOT mark hydrated — retry on the next dispatch (bounded by the
-		// caller's dispatch rate). Returning nil means this notification is
-		// silently dropped, which is safe because the cache will hydrate on
-		// the next event and catch up.
-		d.logger.Warn("failed to hydrate channel cache from DB, will retry next dispatch", zap.Error(err))
-		return nil
+		return nil, err
 	}
 	for i := range channels {
 		ch := channels[i]
 		d.channelCache[ch.ID] = &ch
 	}
 	d.cacheHydrated = true
-	d.logger.Info("notification channel cache hydrated from DB",
+	d.logger.Info("notification channel cache hydrated",
 		zap.Int("channel_count", len(channels)))
 
 	var result []domain.NotificationChannel
@@ -177,7 +181,7 @@ func (d *Dispatcher) enabledChannels(ctx context.Context) []domain.NotificationC
 			result = append(result, *ch)
 		}
 	}
-	return result
+	return result, nil
 }
 
 // OnChannelChanged updates the in-memory channel cache when a channel is

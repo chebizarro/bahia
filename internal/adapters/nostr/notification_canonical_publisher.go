@@ -54,8 +54,8 @@ func NewNotificationCanonicalPublisher(projector *Projector, encryptor Confident
 // distribute an OCK to. Fleet-scoped channels are managed through the daemon
 // API, not relay discovery.
 func (p *NotificationCanonicalPublisher) PublishChannel(ctx context.Context, ch *domain.NotificationChannel) error {
-	if p.projector == nil || !p.projector.Enabled() || ch == nil {
-		return nil
+	if p == nil || p.projector == nil || !p.projector.Enabled() || ch == nil {
+		return fmt.Errorf("canonical notification publisher unavailable")
 	}
 	dTag := NotificationChannelDTag(ch.ID)
 
@@ -108,13 +108,13 @@ func (p *NotificationCanonicalPublisher) publishFleetScopedChannel(ctx context.C
 		return fmt.Errorf("encrypt fleet notification channel: %w", err)
 	}
 
-	return p.projector.publishControlState(ctx, KindNotificationChannelRegistry, dTag, false, nil, encrypted, "notification_channel.projection", &ch.ID)
+	return p.projector.publishCanonicalFirst(ctx, KindNotificationChannelRegistry, dTag, false, nil, serviceContent, encrypted, "notification_channel.projection", &ch.ID)
 }
 
 // PublishChannelDeleted publishes a tombstone for a deleted channel.
 func (p *NotificationCanonicalPublisher) PublishChannelDeleted(ctx context.Context, channelID uuid.UUID) error {
-	if p.projector == nil || !p.projector.Enabled() {
-		return nil
+	if p == nil || p.projector == nil || !p.projector.Enabled() {
+		return fmt.Errorf("canonical notification publisher unavailable")
 	}
 	orgID := uuid.Nil
 	if p.orgResolver != nil {
@@ -128,7 +128,11 @@ func (p *NotificationCanonicalPublisher) PublishChannelDeleted(ctx context.Conte
 	contentJSON, _ := json.Marshal(map[string]any{"id": channelID.String(), "deleted": true})
 	content := string(contentJSON)
 
-	return p.publishConfidentialWithServiceInner(ctx, KindNotificationChannelRegistry, dTag, true, nil, content, nil, "notification_channel.projection", &channelID, orgID.String())
+	scope := orgID.String()
+	if orgID == uuid.Nil {
+		scope = "fleet"
+	}
+	return p.publishConfidentialWithServiceInner(ctx, KindNotificationChannelRegistry, dTag, true, nil, content, nil, "notification_channel.projection", &channelID, scope)
 }
 
 // PublishRecoveredEnvelope uses the normal notification cp-state signing path
@@ -156,7 +160,11 @@ func (p *NotificationCanonicalPublisher) publishConfidentialWithServiceInner(ctx
 		return fmt.Errorf("encrypt notification state: %w", err)
 	}
 
-	return p.projector.publishControlState(ctx, legacyKind, dTag, deleted, extraTags, encrypted, entityType, entityID)
+	stable := content
+	if len(serviceOnlyPlaintext) > 0 {
+		stable = string(serviceOnlyPlaintext)
+	}
+	return p.projector.publishCanonicalFirst(ctx, legacyKind, dTag, deleted, extraTags, stable, encrypted, entityType, entityID)
 }
 
 // NotificationChannelDTag returns the d-tag for a notification channel.

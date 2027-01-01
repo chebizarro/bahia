@@ -12,10 +12,17 @@ import (
 	"github.com/google/uuid"
 	"github.com/openagentsinc/bahia/internal/adapters/nostr/localstore"
 	"github.com/openagentsinc/bahia/internal/domain"
+	"github.com/openagentsinc/bahia/internal/nostrutil"
 	"github.com/openagentsinc/bahia/internal/service"
 )
 
 const autoApplyReceiptFamily = "canonical-auto-apply-v1"
+
+// errCheckpointRepairRetryable keeps a safe local publication failure visible
+// when joined with an immutable final effect outcome.
+var errCheckpointRepairRetryable = errors.New("canonical checkpoint repair operation retryable")
+
+var ErrAutoApplyIntegrity = errors.New("canonical effect journal integrity conflict")
 
 var ErrFreshDecisionRequired = errors.New("canonical auto-apply snapshot changed; fresh decision required")
 var ErrAutoApplyRecoveryRequired = errors.New("canonical auto-apply effect cannot be safely classified; operator recovery required")
@@ -79,25 +86,28 @@ type AutoApplyEffect interface {
 }
 
 type autoApplyReceipt struct {
-	Snapshot    ApplySnapshot `json:"snapshot"`
-	Digest      string        `json:"digest"`
-	Phase       string        `json:"phase"`
-	Sequence    int           `json:"sequence"`
-	Checkpoint  nostr.Event   `json:"checkpoint"`
-	Observation string        `json:"observation_id,omitempty"`
+	DeliveryTarget string        `json:"delivery_target"`
+	Snapshot       ApplySnapshot `json:"snapshot"`
+	Digest         string        `json:"digest"`
+	Phase          string        `json:"phase"`
+	Sequence       int           `json:"sequence"`
+	Checkpoint     nostr.Event   `json:"checkpoint"`
+	Observation    string        `json:"observation_id,omitempty"`
 }
 
 // CanonicalAutoApplyExecutor persists a non-PG decision/effect journal beside
 // the outbox. A signed checkpoint is retained in that journal before enqueue;
 // replay always re-enqueues the same event and never signs a duplicate.
 type CanonicalAutoApplyExecutor struct {
-	Source  AutoApplySnapshotSource
-	Effect  AutoApplyEffect
-	Lock    service.EnvironmentApplyTryLocker
-	Outbox  *localstore.Outbox
-	Signer  nostr.Signer
-	Enqueue func(context.Context, nostr.Event) error
-	Ready   <-chan struct{}
+	// DeliveryTarget is supplied by the publisher; empty identifies its default pool.
+	DeliveryTarget string
+	Source         AutoApplySnapshotSource
+	Effect         AutoApplyEffect
+	Lock           service.EnvironmentApplyTryLocker
+	Outbox         *localstore.Outbox
+	Signer         nostr.Signer
+	Enqueue        func(context.Context, nostr.Event) error
+	Ready          <-chan struct{}
 	// Family and StatusScope isolate other canonical, revision-fenced steps
 	// from Docker auto-apply. Empty values retain the original lifecycle.
 	Family      string
@@ -153,6 +163,14 @@ func (e *CanonicalAutoApplyExecutor) ReconcileReceipts(ctx context.Context) erro
 			failures = append(failures, fmt.Errorf("invalid canonical auto-apply recovery receipt"))
 			continue
 		}
+		if finalReceiptPhase(record.Phase) {
+			// Startup repairs publication; queued is a healthy wait owned by
+			// the outbox runner, not proof and not a failed recovery worker.
+			if _, err := e.publishCheckpoint(ctx, record.Checkpoint); err != nil {
+				failures = append(failures, fmt.Errorf("receipt %s delivery: %w", record.Snapshot.IntentID, err))
+			}
+			continue
+		}
 		if err := e.RecoverReceipt(ctx, record.Snapshot.IntentID); err != nil {
 			failures = append(failures, err)
 		}
@@ -171,12 +189,11 @@ func (e *CanonicalAutoApplyExecutor) RecoverReceipt(ctx context.Context, id uuid
 	if record == nil {
 		return fmt.Errorf("canonical effect receipt %s is absent", id)
 	}
-	if err := e.deliverCheckpoint(ctx, record.Checkpoint); err != nil {
-		return fmt.Errorf("receipt %s delivery: %w", id, err)
+	if finalReceiptPhase(record.Phase) {
+		return e.repairFinalCheckpoint(ctx, record.Checkpoint)
 	}
-	switch record.Phase {
-	case "terminal", "refused", "superseded", "recovery_required":
-		return nil
+	if err := e.queueCheckpoint(ctx, record.Checkpoint); err != nil {
+		return fmt.Errorf("receipt %s delivery: %w", id, err)
 	}
 	_, err = e.AutoRemediateDesiredState(ctx, record.Snapshot.Spec.ServiceID,
 		record.Snapshot.Spec.EnvironmentID, nil)
@@ -231,20 +248,21 @@ func (e *CanonicalAutoApplyExecutor) AutoRemediateDesiredState(ctx context.Conte
 		}
 		return nil, ErrFreshDecisionRequired
 	}
-	if err := e.deliverCheckpoint(ctx, receipt.Checkpoint); err != nil {
+	if finalReceiptPhase(receipt.Phase) {
+		if err := e.repairFinalCheckpoint(ctx, receipt.Checkpoint); err != nil {
+			return nil, err
+		}
+		switch receipt.Phase {
+		case "terminal":
+			return nil, nil
+		case "recovery_required":
+			return nil, ErrAutoApplyRecoveryRequired
+		default:
+			return nil, ErrFreshDecisionRequired
+		}
+	}
+	if err := e.queueCheckpoint(ctx, receipt.Checkpoint); err != nil {
 		return nil, err
-	}
-	if receipt.Phase == "terminal" {
-		return nil, nil
-	}
-	if receipt.Phase == "refused" {
-		return nil, ErrFreshDecisionRequired
-	}
-	if receipt.Phase == "recovery_required" {
-		return nil, ErrAutoApplyRecoveryRequired
-	}
-	if receipt.Phase == "superseded" {
-		return nil, ErrFreshDecisionRequired
 	}
 	applied, observation, err := e.Effect.Observe(ctx, snapshot)
 	if err != nil {
@@ -254,7 +272,7 @@ func (e *CanonicalAutoApplyExecutor) AutoRemediateDesiredState(ctx context.Conte
 		if errors.Is(err, ErrFreshDecisionRequired) {
 			return nil, e.refuse(ctx, receipt, err)
 		}
-		return nil, fmt.Errorf("%w: %v", ErrAutoApplyRecoveryRequired, err)
+		return nil, err
 	}
 	if receipt.Phase == "effect_observed" {
 		if !applied {
@@ -267,7 +285,7 @@ func (e *CanonicalAutoApplyExecutor) AutoRemediateDesiredState(ctx context.Conte
 		if err != nil {
 			return nil, err
 		}
-		if err := e.deliverCheckpoint(ctx, receipt.Checkpoint); err != nil {
+		if err := e.queueCheckpoint(ctx, receipt.Checkpoint); err != nil {
 			return nil, err
 		}
 		return e.finish(ctx, snapshot, digest, observation)
@@ -304,7 +322,7 @@ func (e *CanonicalAutoApplyExecutor) AutoRemediateDesiredState(ctx context.Conte
 	if err != nil {
 		return nil, err
 	}
-	if err := e.deliverCheckpoint(ctx, receipt.Checkpoint); err != nil {
+	if err := e.queueCheckpoint(ctx, receipt.Checkpoint); err != nil {
 		return nil, err
 	}
 	if statusFn != nil {
@@ -321,7 +339,7 @@ func (e *CanonicalAutoApplyExecutor) AutoRemediateDesiredState(ctx context.Conte
 	if err != nil {
 		return nil, err
 	}
-	if err := e.deliverCheckpoint(ctx, receipt.Checkpoint); err != nil {
+	if err := e.queueCheckpoint(ctx, receipt.Checkpoint); err != nil {
 		return nil, err
 	}
 	return e.finish(ctx, snapshot, digest, observation)
@@ -349,7 +367,7 @@ func (e *CanonicalAutoApplyExecutor) refuseStaleReceipts(ctx context.Context, se
 		case "terminal", "refused", "superseded", "recovery_required":
 			continue
 		}
-		if err := e.deliverCheckpoint(ctx, receipt.Checkpoint); err != nil {
+		if err := e.queueCheckpoint(ctx, receipt.Checkpoint); err != nil {
 			failures = append(failures, err)
 			continue
 		}
@@ -370,7 +388,10 @@ func observationID(obs *domain.RuntimeObservation) string {
 func (e *CanonicalAutoApplyExecutor) finish(ctx context.Context, snapshot ApplySnapshot, digest string, obs *domain.RuntimeObservation) (*domain.RuntimeObservation, error) {
 	current, loadErr := e.Source.LoadAutoApplySnapshot(ctx, snapshot.Spec.ServiceID, snapshot.Spec.EnvironmentID)
 	if loadErr != nil {
-		return nil, e.refuse(ctx, &autoApplyReceipt{Snapshot: snapshot, Digest: digest, Phase: "effect_observed"}, ErrFreshDecisionRequired)
+		if errors.Is(loadErr, ErrFreshDecisionRequired) {
+			return nil, e.refuse(ctx, &autoApplyReceipt{Snapshot: snapshot, Digest: digest, Phase: "effect_observed"}, ErrFreshDecisionRequired)
+		}
+		return nil, loadErr
 	}
 	currentDigest, err := current.digest()
 	if err != nil {
@@ -383,7 +404,7 @@ func (e *CanonicalAutoApplyExecutor) finish(ctx context.Context, snapshot ApplyS
 	if err != nil {
 		return nil, err
 	}
-	if err := e.deliverCheckpoint(ctx, receipt.Checkpoint); err != nil {
+	if err := e.queueCheckpoint(ctx, receipt.Checkpoint); err != nil {
 		return nil, err
 	}
 	return obs, nil
@@ -401,10 +422,10 @@ func (e *CanonicalAutoApplyExecutor) refuse(ctx context.Context, receipt *autoAp
 	}
 	next, err := e.checkpoint(ctx, receipt.Snapshot, receipt.Digest, receipt.Phase, phase, receipt.Observation)
 	if err != nil {
-		return errors.Join(cause, err)
+		return errors.Join(cause, checkpointRepairFailure(err))
 	}
-	if err := e.deliverCheckpoint(ctx, next.Checkpoint); err != nil {
-		return errors.Join(cause, err)
+	if err := e.queueCheckpoint(ctx, next.Checkpoint); err != nil {
+		return errors.Join(cause, checkpointRepairFailure(err))
 	}
 	return cause
 }
@@ -416,10 +437,10 @@ func (e *CanonicalAutoApplyExecutor) readReceipt(id uuid.UUID) (*autoApplyReceip
 	}
 	var receipt autoApplyReceipt
 	if err := json.Unmarshal(raw, &receipt); err != nil {
-		return nil, fmt.Errorf("decode auto-apply receipt: %w", err)
+		return nil, fmt.Errorf("%w: decode auto-apply receipt: %w", ErrAutoApplyIntegrity, err)
 	}
 	if receipt.Snapshot.IntentID != id || !receipt.Checkpoint.CheckID() || !receipt.Checkpoint.VerifySignature() {
-		return nil, fmt.Errorf("auto-apply receipt is corrupt")
+		return nil, fmt.Errorf("%w: corrupt auto-apply receipt", ErrAutoApplyIntegrity)
 	}
 	return &receipt, nil
 }
@@ -429,8 +450,8 @@ func (e *CanonicalAutoApplyExecutor) checkpoint(ctx context.Context, snapshot Ap
 	if err != nil {
 		return nil, err
 	}
-	if current != nil && (current.Phase != prior || current.Digest != digest) {
-		return nil, fmt.Errorf("auto-apply receipt phase or snapshot conflict")
+	if current != nil && (finalReceiptPhase(current.Phase) || current.Phase != prior || current.Digest != digest) {
+		return nil, fmt.Errorf("%w: receipt phase or snapshot conflict", ErrAutoApplyIntegrity)
 	}
 	sequence := 1
 	floor := nostr.Timestamp(0)
@@ -441,7 +462,7 @@ func (e *CanonicalAutoApplyExecutor) checkpoint(ctx context.Context, snapshot Ap
 	now := nostr.Now()
 	at := max(now, floor+1)
 	if at > now+30 {
-		return nil, fmt.Errorf("auto-apply checkpoint waits for prior coordinate timestamp %d", floor)
+		return nil, fmt.Errorf("%w: auto-apply checkpoint waits for prior coordinate timestamp %d", errCheckpointClockPending, floor)
 	}
 	status := "pending"
 	switch phase {
@@ -470,7 +491,14 @@ func (e *CanonicalAutoApplyExecutor) checkpoint(ctx context.Context, snapshot Ap
 	if err := e.Signer.SignEvent(ctx, &event); err != nil {
 		return nil, err
 	}
-	next := autoApplyReceipt{Snapshot: snapshot, Digest: digest, Phase: phase, Sequence: sequence,
+	target := e.DeliveryTarget
+	if current != nil {
+		if current.DeliveryTarget != target {
+			return nil, fmt.Errorf("%w: receipt delivery target changed", ErrAutoApplyIntegrity)
+		}
+		target = current.DeliveryTarget
+	}
+	next := autoApplyReceipt{DeliveryTarget: target, Snapshot: snapshot, Digest: digest, Phase: phase, Sequence: sequence,
 		Checkpoint: event, Observation: observation}
 	raw, err := json.Marshal(next)
 	if err != nil {
@@ -479,12 +507,12 @@ func (e *CanonicalAutoApplyExecutor) checkpoint(ctx context.Context, snapshot Ap
 	_, err = e.Outbox.UpdateControlRecord(e.family(), snapshot.IntentID.String(), func(previous []byte) ([]byte, error) {
 		if current == nil {
 			if previous != nil {
-				return nil, fmt.Errorf("auto-apply admission raced another decision")
+				return nil, fmt.Errorf("%w: admission raced another decision", ErrAutoApplyIntegrity)
 			}
 		} else {
 			var actual autoApplyReceipt
 			if json.Unmarshal(previous, &actual) != nil || actual.Sequence != current.Sequence || actual.Checkpoint.ID != current.Checkpoint.ID {
-				return nil, fmt.Errorf("auto-apply checkpoint raced another writer")
+				return nil, fmt.Errorf("%w: checkpoint raced another writer", ErrAutoApplyIntegrity)
 			}
 		}
 		return raw, nil
@@ -495,28 +523,92 @@ func (e *CanonicalAutoApplyExecutor) checkpoint(ctx context.Context, snapshot Ap
 	return &next, nil
 }
 
-func (e *CanonicalAutoApplyExecutor) deliverCheckpoint(ctx context.Context, event nostr.Event) error {
-	if !event.CheckID() || !event.VerifySignature() {
-		return fmt.Errorf("auto-apply checkpoint signature is invalid")
+type checkpointPublication string
+
+const (
+	checkpointQueued checkpointPublication = "queued"
+	checkpointProven checkpointPublication = "proven"
+	checkpointFailed checkpointPublication = "failed"
+	checkpointError  checkpointPublication = "error"
+)
+
+func finalReceiptPhase(phase string) bool {
+	switch phase {
+	case "terminal", "refused", "superseded", "recovery_required":
+		return true
+	default:
+		return false
 	}
-	if proof, ok, err := e.Outbox.GetDeliveryProof(event.ID); err != nil {
+}
+
+// queueCheckpoint retains the existing internal journal contract: durable
+// admission can precede effects, but is never reported as relay delivery proof.
+func (e *CanonicalAutoApplyExecutor) queueCheckpoint(ctx context.Context, event nostr.Event) error {
+	_, err := e.publishCheckpoint(ctx, event)
+	return err
+}
+
+func (e *CanonicalAutoApplyExecutor) repairFinalCheckpoint(ctx context.Context, event nostr.Event) error {
+	outcome, err := e.publishCheckpoint(ctx, event)
+	if err != nil {
+		return checkpointRepairFailure(err)
+	}
+	if outcome != checkpointProven {
+		return fmt.Errorf("final checkpoint %s is queued, not proven: %w", event.ID.Hex(), nostrutil.ErrPublishIncomplete)
+	}
+	return nil
+}
+
+func (e *CanonicalAutoApplyExecutor) publishCheckpoint(ctx context.Context, event nostr.Event) (checkpointPublication, error) {
+	if e.Outbox == nil || e.Signer == nil || e.Enqueue == nil {
+		return checkpointError, fmt.Errorf("auto-apply checkpoint publisher is unavailable")
+	}
+	authority, err := e.Signer.GetPublicKey(ctx)
+	if err != nil {
+		return checkpointError, err
+	}
+	key := ""
+	for _, tag := range event.Tags {
+		if len(tag) > 1 && tag[0] == "intent_id" {
+			key = tag[1]
+			break
+		}
+	}
+	entry, err := e.Outbox.AdmitLifecycleCheckpoint(e.family(), key, event, authority, e.DeliveryTarget)
+	if err != nil {
+		return checkpointError, err
+	}
+	proofOutcome := func() (checkpointPublication, error) {
+		proof, ok, err := e.Outbox.GetDeliveryProof(event.ID)
+		if err != nil {
+			return checkpointError, err
+		}
+		if !ok {
+			return checkpointQueued, nil
+		}
+		if !proof.ValidFor(event, e.DeliveryTarget) || proof.Lifecycle == nil ||
+			proof.Lifecycle.EventID != event.ID.Hex() || proof.Lifecycle.Family != e.family() ||
+			proof.Lifecycle.ReceiptKey != key || proof.Lifecycle.Target != e.DeliveryTarget {
+			return checkpointError, fmt.Errorf("%w: conflicting lifecycle relay proof", ErrAutoApplyIntegrity)
+		}
+		return checkpointProven, nil
+	}
+	if outcome, err := proofOutcome(); err != nil || outcome == checkpointProven {
+		return outcome, err
+	}
+	if entry.State == localstore.OutboxFailed {
+		return checkpointFailed, fmt.Errorf("auto-apply checkpoint requires explicit operator outbox retry: %w", nostrutil.ErrPublishAbandoned)
+	}
+	if err := e.Enqueue(ctx, event); err != nil {
+		return checkpointError, err
+	}
+	return proofOutcome()
+}
+
+// This tags only the failed local repair operation, never queued delivery.
+func checkpointRepairFailure(err error) error {
+	if !retryableCanonicalOperation(err) || errors.Is(err, nostrutil.ErrPublishIncomplete) {
 		return err
-	} else if ok {
-		if proof.Event.ID != event.ID || !proof.ValidFor(event, proof.Target) {
-			return fmt.Errorf("auto-apply checkpoint has conflicting relay proof")
-		}
-		return nil
 	}
-	if entry, ok, err := e.Outbox.Get(event.ID); err != nil {
-		return err
-	} else if ok {
-		if entry.Event.ID != event.ID || !entry.Event.CheckID() || !entry.Event.VerifySignature() {
-			return fmt.Errorf("auto-apply checkpoint has conflicting outbox entry")
-		}
-		if entry.State == localstore.OutboxFailed {
-			return fmt.Errorf("auto-apply checkpoint relay quorum failed")
-		}
-		return nil
-	}
-	return e.Enqueue(ctx, event)
+	return errors.Join(errCheckpointRepairRetryable, err)
 }

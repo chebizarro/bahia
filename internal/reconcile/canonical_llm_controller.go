@@ -17,6 +17,7 @@ import (
 	"github.com/openagentsinc/bahia/internal/controlplane"
 	"github.com/openagentsinc/bahia/internal/domain"
 	"github.com/openagentsinc/bahia/internal/kinds"
+	"github.com/openagentsinc/bahia/internal/nostrutil"
 	"github.com/openagentsinc/bahia/internal/secretstore"
 	"github.com/openagentsinc/bahia/internal/service"
 	"go.uber.org/zap"
@@ -71,6 +72,9 @@ type LLMCanonicalController struct {
 func (c *LLMCanonicalController) Name() string { return "canonical-llm-recovery" }
 
 func (c *LLMCanonicalController) Run(ctx context.Context) error {
+	if c == nil || c.Outbox == nil || c.Runtime == nil {
+		return fmt.Errorf("canonical llm recovery source unavailable")
+	}
 	c.wakeOnce.Do(func() { c.wake = make(chan struct{}, 1) })
 	if c.Ready != nil {
 		select {
@@ -79,25 +83,40 @@ func (c *LLMCanonicalController) Run(ctx context.Context) error {
 		case <-c.Ready:
 		}
 	}
-	c.reconcileAndLog(ctx)
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-c.wake:
-			c.reconcileAndLog(ctx)
-		}
+	runner := &canonicalRecovery{outbox: c.Outbox, store: c.Runtime.store, lock: c.Lock, family: llmPendingFamily, accepted: c.wake,
+		reconcile: func(ctx context.Context, id string, raw []byte) error {
+			var stage llmPending
+			if json.Unmarshal(raw, &stage) != nil || stage.Snapshot.IntentID == uuid.Nil || stage.Snapshot.IntentID.String() != id || stage.Snapshot.LLM == nil {
+				return errCanonicalIntegrity
+			}
+			return c.reconcileOne(ctx, stage)
+		},
+		matches: func(raw []byte, event nostr.Event) bool {
+			var stage llmPending
+			if json.Unmarshal(raw, &stage) != nil {
+				return false
+			}
+			return recoveryMatches(stage.Snapshot, stage.RequestEventID, stage.DecisionEventID, event)
+		},
+		lockMatches: func(raw []byte, id uuid.UUID) bool {
+			var stage llmPending
+			if json.Unmarshal(raw, &stage) != nil {
+				return false
+			}
+			return stage.Snapshot.Spec.EnvironmentID == id || (stage.Snapshot.LLM != nil && stage.Snapshot.LLM.GatewayNamespaceID != "" && gatewayNamespaceLockID(stage.Snapshot.LLM.GatewayNamespaceID) == id)
+		},
+		fingerprint: func(id string) (string, error) { return recoveryFingerprint(c.Outbox, id, llmRouteReceiptFamily) },
+		log: func(err error) {
+			if c.Logger != nil {
+				if errors.Is(err, errAcceptanceProofPending) || (errors.Is(err, nostrutil.ErrPublishIncomplete) && !errors.Is(err, ErrAutoApplyRecoveryRequired)) {
+					c.Logger.Debug("canonical recovery waiting for exact publication proof", zap.Error(err))
+					return
+				}
+				c.Logger.Error("canonical llm recovery requires attention", zap.Error(err))
+			}
+		},
 	}
-}
-
-func (c *LLMCanonicalController) reconcileAndLog(ctx context.Context) {
-	if err := c.ReconcilePending(ctx); err != nil {
-		logger := c.Logger
-		if logger == nil {
-			logger = zap.NewNop()
-		}
-		logger.Error("canonical LLM recovery requires attention", zap.Error(err))
-	}
+	return runner.run(ctx)
 }
 
 func (c *LLMCanonicalController) AfterAccepted(_ context.Context, intent *controlplane.Intent) {
@@ -111,8 +130,16 @@ func (c *LLMCanonicalController) AfterAccepted(_ context.Context, intent *contro
 	}
 }
 
+func (c *LLMCanonicalController) ownership() GatewayOwnership {
+	writer := ""
+	if c.Runtime != nil {
+		writer = c.Runtime.author.Hex()
+	}
+	return GatewayOwnership{Outbox: c.Outbox, Gateway: c.Gateway, GatewayRef: c.GatewayRef, Writer: writer, Lock: c.Lock}
+}
+
 func (c *LLMCanonicalController) source(requestID, decisionID nostr.ID, intentID, routeID, releaseID, envID uuid.UUID, skipProof bool) *LLMCanonicalSource {
-	return &LLMCanonicalSource{Runtime: c.Runtime, Outbox: c.Outbox, DeliveryTarget: c.DeliveryTarget,
+	return &LLMCanonicalSource{Ownership: c.ownership(), Runtime: c.Runtime, Outbox: c.Outbox, DeliveryTarget: c.DeliveryTarget,
 		RequestEventID: requestID, DecisionEventID: decisionID, IntentID: intentID,
 		RouteID: routeID, ReleaseID: releaseID, EnvironmentID: envID,
 		GatewayRef: c.GatewayRef, GatewayAdminRevision: c.GatewayAdminRevision,
@@ -144,7 +171,7 @@ func (c *LLMCanonicalController) HandleLLMIntent(ctx context.Context, intent *co
 }
 
 func (c *LLMCanonicalController) registerRelease(ctx context.Context, intent *controlplane.Intent) error {
-	if c.Encryptor == nil || c.PublishRelease == nil || c.DeliveryTarget == "" {
+	if c.Encryptor == nil || c.PublishRelease == nil {
 		return fmt.Errorf("bahia-4f10q.2.2: encrypted release publisher unavailable")
 	}
 	var release domain.LLMRelease
@@ -268,11 +295,21 @@ func (c *LLMCanonicalController) stageRequest(ctx context.Context, intent *contr
 	if err != nil {
 		return err
 	}
+	unlock, namespace, err := c.ownership().Fence(ctx, envID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	source := c.source(intent.Event.ID, intent.Event.ID, intentID, routeID, releaseID, envID, true)
 	snapshot, err := source.LoadAutoApplySnapshot(ctx, routeID, envID)
 	if err != nil {
 		return err
 	}
+	claim, err := c.ownership().Bind(ctx, snapshot, namespace)
+	if err != nil {
+		return err
+	}
+	snapshot.LLM.GatewayNamespaceID, snapshot.LLM.GatewayOwnershipRevision = namespace, claim.Revision
 	stage := llmPending{RequestEventID: intent.Event.ID.Hex(), Protected: snapshot.Environment.Protected, Snapshot: snapshot}
 	raw, err := json.Marshal(stage)
 	if err != nil {
@@ -369,30 +406,8 @@ func (c *LLMCanonicalController) stageDecision(ctx context.Context, intent *cont
 	return err
 }
 
-func (c *LLMCanonicalController) ReconcilePending(ctx context.Context) error {
-	if c == nil || c.Outbox == nil {
-		return fmt.Errorf("bahia-4f10q.2.2: LLM recovery store unavailable")
-	}
-	rows, err := c.Outbox.ListControlRecords(llmPendingFamily)
-	if err != nil {
-		return err
-	}
-	var failures []error
-	for _, raw := range rows {
-		var stage llmPending
-		if json.Unmarshal(raw, &stage) != nil || stage.Snapshot.IntentID == uuid.Nil || stage.Snapshot.LLM == nil {
-			failures = append(failures, fmt.Errorf("corrupt canonical LLM admission"))
-			continue
-		}
-		if err := c.reconcileOne(ctx, stage); err != nil {
-			failures = append(failures, fmt.Errorf("LLM deployment %s: %w", stage.Snapshot.IntentID, err))
-		}
-	}
-	return errors.Join(failures...)
-}
-
 func (c *LLMCanonicalController) executor(source AutoApplySnapshotSource, effect AutoApplyEffect) *CanonicalAutoApplyExecutor {
-	return &CanonicalAutoApplyExecutor{Source: source, Effect: effect, Lock: c.Lock, Outbox: c.Outbox,
+	return &CanonicalAutoApplyExecutor{Source: source, Effect: effect, Lock: c.Lock, DeliveryTarget: c.DeliveryTarget, Outbox: c.Outbox,
 		Signer: c.Signer, Enqueue: c.Enqueue, Family: llmRouteReceiptFamily, StatusScope: "llm-route"}
 }
 
@@ -402,11 +417,15 @@ func (c *LLMCanonicalController) reconcileOne(ctx context.Context, stage llmPend
 		return err
 	} else if receipt != nil && (receipt.Phase == "terminal" || receipt.Phase == "refused" ||
 		receipt.Phase == "superseded" || receipt.Phase == "recovery_required") {
-		return e.deliverCheckpoint(ctx, receipt.Checkpoint)
+		publicationErr := e.repairFinalCheckpoint(ctx, receipt.Checkpoint)
+		if receipt.Phase == "recovery_required" {
+			return errors.Join(ErrAutoApplyRecoveryRequired, publicationErr)
+		}
+		return publicationErr
 	}
 	requestID, err := nostr.IDFromHex(stage.RequestEventID)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: invalid retained request id", errCanonicalIntegrity)
 	}
 	decisionID := requestID
 	if stage.Protected {
@@ -415,7 +434,7 @@ func (c *LLMCanonicalController) reconcileOne(ctx context.Context, stage llmPend
 		}
 		decisionID, err = nostr.IDFromHex(stage.DecisionEventID)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: invalid retained event id", errCanonicalIntegrity)
 		}
 	}
 	source := c.source(requestID, decisionID, stage.Snapshot.IntentID, stage.Snapshot.Spec.ServiceID,
@@ -428,9 +447,6 @@ func (c *LLMCanonicalController) reconcileOne(ctx context.Context, stage llmPend
 		return err
 	}
 	if err := source.accepted(ctx, request); err != nil {
-		if errors.Is(err, ErrFreshDecisionRequired) {
-			return nil
-		}
 		return err
 	}
 	if stage.Protected {
@@ -442,9 +458,6 @@ func (c *LLMCanonicalController) reconcileOne(ctx context.Context, stage llmPend
 			return err
 		}
 		if err := source.accepted(ctx, decision); err != nil {
-			if errors.Is(err, ErrFreshDecisionRequired) {
-				return nil
-			}
 			return err
 		}
 		if stage.DecisionAction == "reject" {
@@ -452,7 +465,7 @@ func (c *LLMCanonicalController) reconcileOne(ctx context.Context, stage llmPend
 		}
 	}
 	current, err := source.LoadAutoApplySnapshot(ctx, stage.Snapshot.Spec.ServiceID, stage.Snapshot.Spec.EnvironmentID)
-	if errors.Is(err, ErrFreshDecisionRequired) || (err == nil && !sameSnapshot(current, stage.Snapshot)) {
+	if errors.Is(err, ErrFreshDecisionRequired) || errors.Is(err, ErrGatewayTransitionRequired) || (err == nil && !sameSnapshot(current, stage.Snapshot)) {
 		return c.refuse(ctx, stage.Snapshot)
 	}
 	if err != nil {
@@ -460,6 +473,7 @@ func (c *LLMCanonicalController) reconcileOne(ctx context.Context, stage llmPend
 	}
 	pinned := pinnedLLMSource{source: source, bound: stage.Snapshot}
 	e = c.executor(pinned, LLMGatewayEffect{Gateway: c.Gateway, Source: source})
+	e.Lock = gatewayApplyLock{base: c.Lock, namespace: stage.Snapshot.LLM.GatewayNamespaceID}
 	_, err = e.AutoRemediateDesiredState(ctx, stage.Snapshot.Spec.ServiceID, stage.Snapshot.Spec.EnvironmentID, nil)
 	if errors.Is(err, ErrFreshDecisionRequired) {
 		return c.refuse(ctx, stage.Snapshot)
@@ -498,8 +512,8 @@ func (c *LLMCanonicalController) refuse(ctx context.Context, snapshot ApplySnaps
 		if prior.Digest != digest {
 			return ErrFreshDecisionRequired
 		}
-		if prior.Phase == "refused" {
-			return e.deliverCheckpoint(ctx, prior.Checkpoint)
+		if finalReceiptPhase(prior.Phase) {
+			return e.repairFinalCheckpoint(ctx, prior.Checkpoint)
 		}
 		return e.refuse(ctx, prior, ErrFreshDecisionRequired)
 	}
@@ -507,7 +521,7 @@ func (c *LLMCanonicalController) refuse(ctx context.Context, snapshot ApplySnaps
 	if err != nil {
 		return err
 	}
-	return e.deliverCheckpoint(ctx, receipt.Checkpoint)
+	return e.queueCheckpoint(ctx, receipt.Checkpoint)
 }
 
 var _ controlplane.LLMCanonicalLifecycle = (*LLMCanonicalController)(nil)

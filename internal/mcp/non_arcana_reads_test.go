@@ -26,7 +26,7 @@ func TestMCPCanonicalBackupAndNotificationReadsDenyCrossTenant(t *testing.T) {
 	store := testStateStore(t)
 	sink := mcpProjectionStore{store}
 	serviceServer, _ := newTestMCPServiceServer()
-	projector := nostrpool.NewProjector(config.NostrConfig{PrivateKey: serviceKey.Hex(), PublishEnabled: true}, serviceServer.registry, sink, nil, zap.NewNop(), mcpProjectorSigner(t, serviceKey))
+	projector := nostrpool.NewProjector(config.NostrConfig{PrivateKey: serviceKey.Hex(), PublishEnabled: true}, serviceServer.registry, sink, nostrpool.NewLocalEventRepository(store, nil).Authored(serviceKey.Public().Hex()), zap.NewNop(), mcpProjectorSigner(t, serviceKey))
 	backup := nostrpool.NewBackupCanonicalPublisher(projector, zap.NewNop())
 	now := time.Now().UTC()
 	ownerRepo := domain.BackupRepository{ID: uuid.New(), OrgID: orgA, Name: "org-a-backup", Backend: domain.BackupBackendKopia, RepositoryURI: "file:/a", CreatedAt: now, UpdatedAt: now}

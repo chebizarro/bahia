@@ -36,7 +36,6 @@ type legacyMCPReadDeps struct {
 	Workers          repository.WorkerRepository
 	Payments         *service.PaymentService
 	DNSEndpoints     legacyDNSEndpointLister
-	Secrets          repository.SecretRepository
 }
 
 var legacyMCPDeps sync.Map
@@ -90,7 +89,7 @@ func attachCanonicalMCPFixture(t *testing.T, server *Server) canonicalMCPFixture
 	sink := mcpProjectionStore{store}
 	server.stateStore = store
 	server.servicePubkey = sk.Public().Hex()
-	return canonicalMCPFixture{projector: nostrpool.NewProjector(config.NostrConfig{PrivateKey: sk.Hex(), PublishEnabled: true}, server.registry, sink, nil, zap.NewNop(), mcpProjectorSigner(t, sk)), sink: sink, store: store, privateKey: sk.Hex()}
+	return canonicalMCPFixture{projector: nostrpool.NewProjector(config.NostrConfig{PrivateKey: sk.Hex(), PublishEnabled: true}, server.registry, sink, nostrpool.NewLocalEventRepository(store, nil).Authored(sk.Public().Hex()), zap.NewNop(), mcpProjectorSigner(t, sk)), sink: sink, store: store, privateKey: sk.Hex()}
 }
 
 func (f canonicalMCPFixture) publishService(t *testing.T, svc *domain.Service) {

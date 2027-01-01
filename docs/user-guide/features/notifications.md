@@ -28,7 +28,37 @@ External MCP calls pass through the platform authorization gate in addition to o
 
 Filters select normalized event types such as deployment, policy, security, backup, route, or runtime alerts. A channel test uses the stored configuration without revealing it.
 
-The delivery log records bounded outcomes and error summaries. MCP exposes `bahia_list_notifications`, `bahia_get_notification`, and `bahia_mark_notification_read`. The log is immutable: `bahia_dismiss_notification` reports that dismissal is unsupported.
+Delivery uses the daemon's retained service-signed, encrypted channel records and
+canonical delivery windows, without PostgreSQL. SQL rows never supply fallback
+channels or delivery authority. A missing signer, local state, confidential
+encryptor, or resolved confidential-dedupe system key makes delivery explicitly
+unavailable; readiness failures for missing system keys or fleet-operator
+configuration remain refusals.
+
+Each channel has one encrypted canonical window with at most 50 attempts, within
+both the 60 KiB plaintext budget and the local store's 65,535-byte encoded-content
+limit. This window is the only delivery authority; there is no SQL archive behind
+it. Every pending or retrying attempt retains its ID and full original payload.
+Only `sent` and `failed` outcomes are terminal and reclaimable. Terminal history
+may be shortened and its payloads summarized to make room.
+
+Admission reserves all unresolved attempts and the current mutation target before
+reclaiming terminal history. If they cannot fit, the mutation reports explicit
+retention-capacity backpressure without changing the accepted window or sending
+HTTP. An update never succeeds by trimming its own target. A recorded terminal
+outcome can release capacity for a subsequent attempt; read acknowledgments do
+not prove completion and cannot release capacity.
+
+Channel deletion is held while any retained attempt is unresolved, including an
+HTTP request that has started but has not recorded its outcome. The channel and
+window remain intact during the hold. Retention does not cancel or mark uncertain
+effects complete to make deletion or admission succeed.
+
+Webhook failures expose HTTP status or a stable transport error, never destination
+URLs or response bodies that might reflect credentials. MCP exposes
+`bahia_list_notifications` and `bahia_get_notification`. Both
+`bahia_mark_notification_read` and `bahia_dismiss_notification` report unsupported
+mutations: delivery status is not a UI read flag.
 
 ## Troubleshooting
 

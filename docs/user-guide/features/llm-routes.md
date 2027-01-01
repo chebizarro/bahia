@@ -15,29 +15,60 @@ MCP provides:
 
 The web controls publish signed LLM intents and follow bounded intent status plus canonical route, release, deployment, and observation records.
 
-**Release registration and provisioning are paused.** All eight MCP/assistant
-release/lifecycle tools refuse before submitting an intent because a transport
-principal is not an operator signature. The web's genuine operator-signed relay
-intent is accepted for
-validation and receives an explicit paused rejection; it does not create a
-release, deployment, approval, or rollback. Release registration needs an
-encrypted canonical release record and durable relay receipt before success
-can be reported. Provisioning needs a canonical execution snapshot and
-restart-safe effect fence. Do not treat an old SQL deployment row or a
-local-only request event as authorization to provision.
+**Unsigned release/lifecycle tools remain paused.** MCP/assistant lifecycle
+calls refuse before submitting an intent because a transport principal is not
+an operator signature. Genuine operator-signed relay intents use the encrypted
+canonical release/deployment controller and retained relay receipts. Provisioning
+requires a current authorized snapshot, restart-safe effect and ownership fences,
+exact-version Signet credentials and authoritative backend observations. An old
+SQL deployment row or local-only request event never authorizes provisioning.
 
 ## Deployment
 
-Once provisioning is restored, the workflow is to create a route, register a
-release with an immutable model reference, select an environment, submit a
-signed deployment, approve it when required, and follow observed serving state
-and drift. These steps do not describe a currently executable deployment path.
+Create a route, register a release with an immutable model reference, select an
+environment, submit a signed deployment, approve it when required, and follow
+canonical serving state and drift. The HTTP client supports the companion's
+namespace witness contract; execution remains fail-closed without deployment of
+the approved pinned LiteLLM extension/companion and actual credential grants.
+Client support is not evidence of deployed provisioning or real backend acceptance.
 
 An accepted request is not proof that the gateway serves the release. Confirm the canonical deployment state and an observation from the configured adapter. Rollback selects a known release for the same route and environment.
 
 ## Gateway credentials
 
-Configure adapter administration through secret-backed files or references. Do not place gateway admin tokens or provider API keys in route content, release metadata, or browser configuration. If the adapter is unavailable, deployment status remains failed or pending according to the returned evidence; Bahia does not invent serving state.
+Canonical administration requires `secret_store.backend: signet` and an exact
+system credential reference; static `auth_token` and `auth_token_file` are not
+canonical credentials:
+
+```yaml
+llm:
+  default_gateway_ref: fleet
+  gateways:
+    fleet:
+      type: http
+      base_url: https://gateway-admin.example
+      timeout: 10s
+      admin_credential:
+        key_id: fleet
+        credential_id: cred_<64 lowercase hex>
+        version: 1
+```
+
+The Signet owner, management pubkey, relay allowlist and dedicated requester key
+are configured under `secret_store.signet`. An authorized operator must import
+this bearer under the exact label `bahia-system/gateway-admin/fleet` and grant
+the requester owner-wide delivery. Bahia additionally enforces the exact label;
+configuration does not mint a grant or provide server-side per-label restriction.
+Each HTTP request resolves the configured version; rotation, denial, expiry,
+wrong owner/label or missing credentials fail closed before gateway HTTP.
+Changing the version or requester identity changes snapshot authority and requires
+fresh authorization; no cached or latest-version fallback is used.
+
+Do not place tokens or provider keys in route content, release metadata or browser
+configuration. Both namespace inspection and route calls resolve a fresh credential
+through the same transport boundary. Configuration alone cannot enable provisioning:
+the compatible companion and approved pinned LiteLLM extension must be deployed,
+and actual Signet authorization/backend witness require separate acceptance.
 
 ## Troubleshooting
 
@@ -51,3 +82,24 @@ Configure adapter administration through secret-backed files or references. Do n
 - [Environments](environments.md)
 - [ML Models](ml-models.md)
 - [Policies](policies.md)
+
+## Physical resource ownership
+
+The gateway route keeps its existing route UUID name. It belongs to exactly one
+route/environment binding in one physical gateway namespace, including its
+public-model and path aliases. A second environment cannot take over the same
+route; a different route cannot reuse an active public alias. Namespace locking
+precedes environment locking, including admission, so differently named gateway
+references do not bypass the physical fence. Ownership grants no approval or
+execution authority.
+
+Legacy resources and changed public keys require explicit local operator
+inspection/adoption/retirement with the daemon stopped. Bahia never silently
+renames, deletes or adopts them. The HTTP adapter requests authenticated
+`GET /api/v1/namespace`, requiring `namespace_id`, `complete: true` and an explicit
+full `routes` array including unmanaged aliases. Missing or partial evidence,
+malformed identities, duplicate JSON object keys, unknown fields and trailing
+JSON refuse inspection; 404 is unsupported, not an empty gateway. Duplicate
+resource entries remain collision evidence. The actual backend witness and
+Signet-pinned admin credentials are required, with no static-token bypass. See the [ownership runbook](../../runbooks/llm-gateway-ownership.md)
+for actual prerequisites, protected state handling and transition commands.

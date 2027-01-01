@@ -216,7 +216,7 @@ func (o *Outbox) EnqueueBackupRun(entry OutboxEntry, intentID, coordinate, reque
 		return BackupRunAdmission{}, false, fmt.Errorf("invalid backup run requester pubkey: %w", err)
 	}
 	if entry.Target == "" || !entry.Event.CheckID() || !entry.Event.VerifySignature() ||
-		entry.Delivered || entry.Rounds != 0 || len(entry.Relays) != 0 || len(entry.Policy.WriteRelays) != 0 || entry.Policy.Required != 0 ||
+		entry.Delivered || entry.PublisherRoundCommitted || entry.Rounds != 0 || len(entry.Relays) != 0 || len(entry.Policy.WriteRelays) != 0 || entry.Policy.Required != 0 ||
 		entry.Event.Kind != nostr.Kind(kinds.CASControlState) ||
 		!oneBackupRunTag(entry.Event.Tags, "d", coordinate) ||
 		!oneBackupRunTag(entry.Event.Tags, "t", kinds.CPStateTopicBackupRun) ||

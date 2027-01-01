@@ -379,3 +379,39 @@ bahia outbox --daemon counts                          # daemon outbox, read-only
 - [Getting Started](getting-started.md)
 - [MCP Tools](mcp-tools.md)
 - [Nostr Integration](nostr-integration.md)
+
+### Offline gateway ownership
+
+`bahia llm-gateway-ownership inspect --config /etc/bahia/config.yaml` reads
+protected local bindings and retained effect receipts, and requests authoritative
+physical namespace evidence. Stop the daemon first; inspection opens the journal
+read-only and transitions require its exclusive storage lock without creating,
+repairing, replacing or quarantining it. Empty/corrupt authority journals are a
+hold. An unsupported adapter prints the retained evidence and
+returns an inspection-unavailable error, not proof of absence. When an exact
+`llm.gateways.<ref>.admin_credential` is configured, the command opens the dedicated
+Signet requester using the same protected-file bootstrap as the daemon, after
+installing configured outbound admission and the durable containment fence.
+Only configured Signet relays may be contacted, never control-plane relays or the
+service signer. An explicit `nostr.public_key` pin is required to establish that
+the requester is not the service identity, including local-signer configurations;
+a missing pin or identical requester is refused before Signet relay contact.
+Config is validated even when `llm.enabled` is false. Static
+admin tokens/files are refused; no token is loaded from them. Credential support
+does not substitute for backend evidence. The HTTP adapter makes authenticated
+`GET /api/v1/namespace` through the same per-request Signet/lease/timeout boundary
+as route operations. A compatible companion and deployed approved pinned LiteLLM
+extension must provide complete physical inventory; unsupported, partial or
+malformed witness responses fail closed. Local protocol tests do not establish
+real pinned-backend or deployed acceptance.
+
+`bahia llm-gateway-ownership adopt --config /etc/bahia/config.yaml --namespace PHYSICAL_ID --route ROUTE_UUID --environment ENV_UUID --config-hash EXACT_HASH --exclusive-writer --confirm`
+binds a legacy resource only after its exact inspected configuration and aliases
+are confirmed. `--config-hash absent` enrolls an authoritatively absent candidate.
+
+`bahia llm-gateway-ownership retire --config /etc/bahia/config.yaml --namespace PHYSICAL_ID --route ROUTE_UUID --environment ENV_UUID --config-hash absent --exclusive-writer --confirm`
+retains a revisioned tombstone only after the old route and public aliases are
+proven absent. These operations never delete resources or publish deployment
+success. They require caller ownership (or root access) and non-symlinked,
+non-group/world-writable configuration and daemon state. See the
+[gateway ownership runbook](../runbooks/llm-gateway-ownership.md).

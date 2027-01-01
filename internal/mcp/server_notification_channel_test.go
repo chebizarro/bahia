@@ -227,11 +227,10 @@ func TestGetTools_IncludesNotificationLogHandlers(t *testing.T) {
 
 func TestCallTool_NotificationLogListAndMarkRead(t *testing.T) {
 	ctx := authorizedMCPContext()
-	server, repo, _ := newTestMCPNotificationServer()
+	server, _, _ := newTestMCPNotificationServer()
 	fixture := attachCanonicalMCPFixture(t, server)
 	encryptor := fixture.confidentialEncryptor(t, server)
-	server.notificationRepo = nostrpool.NewCanonicalNotificationRepository(repo,
-		nostrpool.NewF74bCanonicalPublisher(fixture.projector, encryptor))
+	server.notificationRepo = nostrpool.NewCanonicalNotificationRepository(nostrpool.NewF74bCanonicalPublisher(fixture.projector, encryptor))
 	channelID := uuid.New()
 	if err := nostrpool.NewNotificationCanonicalPublisher(fixture.projector, encryptor, nil, zap.NewNop()).PublishChannel(ctx, &domain.NotificationChannel{ID: channelID, OrgID: uuid.New(), Name: "alerts", ChannelType: domain.ChannelTypeNostrDM}); err != nil {
 		t.Fatal(err)
@@ -327,15 +326,22 @@ func TestCallTool_NotificationLogListAndMarkRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mark read err: %v", err)
 	}
-	if markRes.IsError {
-		t.Fatalf("mark read returned error: %s", markRes.Content[0].Text)
+	if !markRes.IsError || !strings.Contains(markRes.Content[0].Text, "delivery status") {
+		t.Fatalf("mark-read must not manufacture completion: %#v", markRes)
 	}
-	markPayload := decodeResultMap(t, markRes)
-	if markPayload["status"] != "marked_read" || markPayload["notification_id"] != pendingDeployID.String() {
-		t.Fatalf("unexpected mark read payload: %#v", markPayload)
+
+	storedLogs, readErr := server.notificationRepo.ListLogsByChannel(ctx, channelID, 50)
+	if readErr != nil {
+		t.Fatal(readErr)
 	}
-	if repo.logs[pendingDeployID].Status != domain.NotificationStatusSent {
-		t.Fatalf("expected notification to be marked sent/read, got %s", repo.logs[pendingDeployID].Status)
+	pendingRetained := false
+	for _, log := range storedLogs {
+		if log.ID == pendingDeployID {
+			pendingRetained = log.Status == domain.NotificationStatusPending
+		}
+	}
+	if !pendingRetained {
+		t.Fatal("expected canonical pending delivery to remain unresolved")
 	}
 
 	readListRes, err := server.CallTool(ctx, "bahia_list_notifications", map[string]interface{}{"status": "read"})
@@ -346,8 +352,8 @@ func TestCallTool_NotificationLogListAndMarkRead(t *testing.T) {
 		t.Fatalf("read list returned error: %s", readListRes.Content[0].Text)
 	}
 	readPayload := decodeResultMap(t, readListRes)
-	if int(readPayload["total"].(float64)) != 2 {
-		t.Fatalf("expected two read notifications after mark-read, got %#v", readPayload)
+	if int(readPayload["total"].(float64)) != 1 {
+		t.Fatalf("mark-read must not change delivery outcomes, got %#v", readPayload)
 	}
 }
 

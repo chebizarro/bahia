@@ -38,6 +38,7 @@ func main() {
 
 type sidecarRuntime interface {
 	Run(context.Context) error
+	RetryTrustEpochAcknowledgment()
 	Close() error
 }
 
@@ -248,9 +249,8 @@ func run(configPath string) error {
 
 	rootCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	reload := make(chan os.Signal, 1)
-	signal.Notify(reload, syscall.SIGHUP)
-	defer signal.Stop(reload)
+	reload, retry, stopSignals := sidecarControlSignals()
+	defer stopSignals()
 
 	supervisor := &runtimeSupervisor{
 		rootCtx:       rootCtx,
@@ -264,24 +264,41 @@ func run(configPath string) error {
 		return fmt.Errorf("initialize relay sidecar: %w", err)
 	}
 
+	return supervisor.serve(configPath, reload, retry)
+}
+
+// sidecarControlSignals keeps retry distinct from reload and shutdown. The OS
+// authorizes signal delivery; no remote input can request this operation.
+func sidecarControlSignals() (<-chan os.Signal, <-chan os.Signal, func()) {
+	reload, retry := make(chan os.Signal, 1), make(chan os.Signal, 1)
+	signal.Notify(reload, syscall.SIGHUP)
+	signal.Notify(retry, syscall.SIGUSR1)
+	return reload, retry, func() { signal.Stop(reload); signal.Stop(retry) }
+}
+
+func (supervisor *runtimeSupervisor) serve(configPath string, reload, retry <-chan os.Signal) error {
 	for {
 		select {
-		case <-rootCtx.Done():
+		case <-supervisor.rootCtx.Done():
 			return supervisor.shutdown()
 		case runErr := <-supervisor.done():
 			supervisor.exited()
 			return runErr
+		case <-retry:
+			if supervisor.active != nil {
+				supervisor.active.runtime.RetryTrustEpochAcknowledgment()
+			}
 		case <-reload:
 			candidate, loadErr := config.Load(configPath)
 			if loadErr != nil {
-				logger.Warn("config reload rejected; keeping current sidecar", zap.Error(loadErr))
+				supervisor.logger.Warn("config reload rejected; keeping current sidecar", zap.Error(loadErr))
 				continue
 			}
 			if replaceErr := supervisor.replace(candidate); replaceErr != nil {
-				logger.Warn("config reload initialization failed; keeping current sidecar", zap.Error(replaceErr))
+				supervisor.logger.Warn("config reload initialization failed; keeping current sidecar", zap.Error(replaceErr))
 				continue
 			}
-			logger.Info("config reload applied", zap.String("path", configPath))
+			supervisor.logger.Info("config reload applied", zap.String("path", configPath))
 		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/openagentsinc/bahia/internal/adapters/build"
 	"github.com/openagentsinc/bahia/internal/adapters/nostr/localstore"
 	"github.com/openagentsinc/bahia/internal/controlplane"
+	"github.com/openagentsinc/bahia/internal/nostrutil"
 	"github.com/openagentsinc/bahia/internal/service"
 	"go.uber.org/zap"
 )
@@ -62,7 +63,10 @@ type toolPending struct {
 func (c *ToolCanonicalController) Name() string { return "canonical-tool-recovery" }
 
 func (c *ToolCanonicalController) Run(ctx context.Context) error {
-	c.ensureWake()
+	if c == nil || c.Outbox == nil || c.Base == nil || c.Base.Runtime == nil {
+		return fmt.Errorf("canonical tool recovery source unavailable")
+	}
+	c.wakeOnce.Do(func() { c.wake = make(chan struct{}, 1) })
 	if c.Ready != nil {
 		select {
 		case <-ctx.Done():
@@ -70,25 +74,42 @@ func (c *ToolCanonicalController) Run(ctx context.Context) error {
 		case <-c.Ready:
 		}
 	}
-	c.reconcileAndLog(ctx)
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-c.wake:
-			c.reconcileAndLog(ctx)
-		}
+	runner := &canonicalRecovery{outbox: c.Outbox, store: c.Base.Runtime.store, lock: c.Lock, family: toolPendingFamily, accepted: c.wake,
+		reconcile: func(ctx context.Context, id string, raw []byte) error {
+			var stage toolPending
+			if json.Unmarshal(raw, &stage) != nil || stage.Decision.IntentID == uuid.Nil || stage.Decision.IntentID.String() != id {
+				return errCanonicalIntegrity
+			}
+			return c.reconcileOne(ctx, stage)
+		},
+		matches: func(raw []byte, event nostr.Event) bool {
+			var stage toolPending
+			if json.Unmarshal(raw, &stage) != nil {
+				return false
+			}
+			return recoveryMatches(stage.Decision, stage.RequestEventID, stage.ApprovalEventID, event)
+		},
+		lockMatches: func(raw []byte, id uuid.UUID) bool {
+			var stage toolPending
+			if json.Unmarshal(raw, &stage) != nil {
+				return false
+			}
+			return stage.Decision.Spec.EnvironmentID == id
+		},
+		fingerprint: func(id string) (string, error) {
+			return recoveryFingerprint(c.Outbox, id, toolDecisionFamily, toolBuildReceiptFamily, toolDeployReceiptFamily)
+		},
+		log: func(err error) {
+			if c.Logger != nil {
+				if errors.Is(err, errAcceptanceProofPending) || (errors.Is(err, nostrutil.ErrPublishIncomplete) && !errors.Is(err, ErrAutoApplyRecoveryRequired)) {
+					c.Logger.Debug("canonical recovery waiting for exact publication proof", zap.Error(err))
+					return
+				}
+				c.Logger.Error("canonical tool recovery requires attention", zap.Error(err))
+			}
+		},
 	}
-}
-
-func (c *ToolCanonicalController) reconcileAndLog(ctx context.Context) {
-	if err := c.ReconcilePending(ctx); err != nil {
-		logger := c.Logger
-		if logger == nil {
-			logger = zap.NewNop()
-		}
-		logger.Error("canonical tool recovery requires attention", zap.Error(err))
-	}
+	return runner.run(ctx)
 }
 
 func (c *ToolCanonicalController) AfterAccepted(_ context.Context, intent *controlplane.Intent) {
@@ -196,28 +217,6 @@ func (c *ToolCanonicalController) Decide(ctx context.Context, intent *controlpla
 	return err
 }
 
-func (c *ToolCanonicalController) ReconcilePending(ctx context.Context) error {
-	if c == nil || c.Outbox == nil {
-		return fmt.Errorf("bahia-4f10q.2.1: tool recovery store unavailable")
-	}
-	rows, err := c.Outbox.ListControlRecords(toolPendingFamily)
-	if err != nil {
-		return err
-	}
-	var failures []error
-	for _, raw := range rows {
-		var stage toolPending
-		if err := json.Unmarshal(raw, &stage); err != nil || stage.Decision.IntentID == uuid.Nil {
-			failures = append(failures, fmt.Errorf("corrupt canonical tool admission"))
-			continue
-		}
-		if err := c.reconcileOne(ctx, stage); err != nil {
-			failures = append(failures, fmt.Errorf("tool %s: %w", stage.Decision.IntentID, err))
-		}
-	}
-	return errors.Join(failures...)
-}
-
 func (c *ToolCanonicalController) reconcileOne(ctx context.Context, stage toolPending) error {
 	// A completed deployment is final. Later canonical revisions require a
 	// fresh request, but they cannot turn replay into a second effect or
@@ -226,31 +225,53 @@ func (c *ToolCanonicalController) reconcileOne(ctx context.Context, stage toolPe
 		terminal := c.executor(nil, nil, toolDeployReceiptFamily, "tool-deploy")
 		if receipt, err := terminal.readReceipt(stage.Decision.IntentID); err != nil {
 			return err
-		} else if receipt != nil && receipt.Phase == "terminal" {
-			return terminal.deliverCheckpoint(ctx, receipt.Checkpoint)
+		} else if receipt != nil && finalReceiptPhase(receipt.Phase) {
+			return c.repairFinalStep(ctx, terminal, receipt, stage.Decision)
 		}
+	}
+	if stage.Action == "approve" {
+		build := c.executor(nil, nil, toolBuildReceiptFamily, "tool-build")
+		if receipt, err := build.readReceipt(stage.Build.IntentID); err != nil {
+			return err
+		} else if receipt != nil && receipt.Phase != "terminal" && finalReceiptPhase(receipt.Phase) {
+			return c.repairFinalStep(ctx, build, receipt, stage.Decision)
+		}
+	}
+	// A retained refusal is a final decision, including when a dependency
+	// later recovers. Replay its exact checkpoint without revisiting effects.
+	decision := c.executor(nil, nil, toolDecisionFamily, "tool-decision")
+	if receipt, err := decision.readReceipt(stage.Decision.IntentID); err != nil {
+		return err
+	} else if receipt != nil {
+		return decision.repairFinalCheckpoint(ctx, receipt.Checkpoint)
 	}
 	requestID, err := nostr.IDFromHex(stage.RequestEventID)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: invalid retained event id", errCanonicalIntegrity)
 	}
 	approvalID, err := nostr.IDFromHex(stage.ApprovalEventID)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: invalid retained event id", errCanonicalIntegrity)
 	}
 	source := c.source(requestID, approvalID, "decision", false)
 	approval, err := source.signed(approvalID)
 	if err != nil {
-		return c.refuseDecision(ctx, stage.Decision, err)
+		if errors.Is(err, ErrFreshDecisionRequired) {
+			return c.refuseDecision(ctx, stage.Decision, err)
+		}
+		return err
 	}
 	// No effect or final denial is published until the approval's ordinary
 	// service-signed 30315 has its own durable relay quorum proof.
 	if err := source.acceptedIntent(ctx, approval); err != nil {
-		return nil
+		return err
 	}
 	current, err := source.LoadAutoApplySnapshot(ctx, stage.Decision.Spec.ServiceID, stage.Decision.Spec.EnvironmentID)
-	if err != nil || !sameSnapshot(current, stage.Decision) {
+	if errors.Is(err, ErrFreshDecisionRequired) || (err == nil && !sameSnapshot(current, stage.Decision)) {
 		return c.refuseDecision(ctx, stage.Decision, ErrFreshDecisionRequired)
+	}
+	if err != nil {
+		return err
 	}
 	if stage.Action == "reject" {
 		return c.refuseDecision(ctx, stage.Decision, ErrFreshDecisionRequired)
@@ -270,6 +291,25 @@ func (c *ToolCanonicalController) reconcileOne(ctx context.Context, stage toolPe
 		return c.refuseDecision(ctx, stage.Decision, err)
 	}
 	return err
+}
+
+// A final step is not necessarily a completed decision: a crash can retain
+// the step's refusal before the decision-level refusal has been journaled.
+func (c *ToolCanonicalController) repairFinalStep(ctx context.Context, executor *CanonicalAutoApplyExecutor, receipt *autoApplyReceipt, decision ApplySnapshot) error {
+	publicationErr := executor.repairFinalCheckpoint(ctx, receipt.Checkpoint)
+	switch receipt.Phase {
+	case "recovery_required":
+		return errors.Join(ErrAutoApplyRecoveryRequired, publicationErr)
+	case "refused", "superseded":
+		if publicationErr != nil && !errors.Is(publicationErr, nostrutil.ErrPublishIncomplete) {
+			return publicationErr
+		}
+		// Durable queued publication is sufficient to retain the decision
+		// refusal, but does not turn either checkpoint into delivery proof.
+		return errors.Join(publicationErr, checkpointRepairFailure(c.refuseDecision(ctx, decision, ErrFreshDecisionRequired)))
+	default:
+		return publicationErr
+	}
 }
 
 func sameSnapshot(left, right ApplySnapshot) bool {
@@ -299,7 +339,7 @@ func (s pinnedToolSource) ResolvePinnedSecrets(ctx context.Context, snapshot App
 }
 
 func (c *ToolCanonicalController) executor(source AutoApplySnapshotSource, effect AutoApplyEffect, family, scope string) *CanonicalAutoApplyExecutor {
-	return &CanonicalAutoApplyExecutor{Source: source, Effect: effect, Lock: c.Lock,
+	return &CanonicalAutoApplyExecutor{Source: source, Effect: effect, Lock: c.Lock, DeliveryTarget: c.DeliveryTarget,
 		Outbox: c.Outbox, Signer: c.Signer, Enqueue: c.Enqueue, Family: family, StatusScope: scope}
 }
 
@@ -315,15 +355,15 @@ func (c *ToolCanonicalController) refuseDecision(ctx context.Context, snapshot A
 	}
 	if prior != nil {
 		if prior.Digest != digest || prior.Phase != "refused" {
-			return fmt.Errorf("tool decision receipt conflicts with refusal")
+			return fmt.Errorf("%w: tool decision receipt conflicts with refusal", ErrAutoApplyIntegrity)
 		}
-		return e.deliverCheckpoint(ctx, prior.Checkpoint)
+		return e.repairFinalCheckpoint(ctx, prior.Checkpoint)
 	}
 	receipt, err := e.checkpoint(ctx, snapshot, digest, "", "refused", "")
 	if err != nil {
 		return err
 	}
-	if err := e.deliverCheckpoint(ctx, receipt.Checkpoint); err != nil {
+	if err := e.queueCheckpoint(ctx, receipt.Checkpoint); err != nil {
 		return err
 	}
 	_ = cause // The signed checkpoint binds the decision and refusal phase.

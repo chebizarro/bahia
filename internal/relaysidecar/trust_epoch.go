@@ -28,7 +28,8 @@ func (s sidecarEpochSource) Head(ctx context.Context, serviceID, root string) (*
 	if err != nil {
 		return nil, false, err
 	}
-	filter := trustepoch.HeadFilter(pubkey, serviceID)
+	filter := nostr.Filter{Kinds: []nostr.Kind{nostr.Kind(kinds.CASControlState)},
+		Authors: []nostr.PubKey{pubkey}, Tags: nostr.TagMap{"d": []string{"trust-epoch:" + serviceID}}}
 	var head *nostr.Event
 	for event := range s.store.Query(ctx, filter, 0) {
 		if head == nil || event.CreatedAt > head.CreatedAt ||
@@ -121,11 +122,7 @@ func (t *sidecarTrustEpoch) isPoisoned() bool {
 func (t *sidecarTrustEpoch) readDecision(pubkey string) (known, allowed bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	old := t.verifier.LegacyPubkey
-	if t.resolution.Record != nil {
-		old = t.resolution.Record.OldPubkey
-	}
-	if pubkey != old && pubkey != t.resolution.Pubkey {
+	if !t.resolution.IsServiceAuthor(pubkey) && pubkey != t.verifier.LegacyPubkey {
 		return false, false
 	}
 	return true, !t.poisoned && pubkey == t.resolution.Pubkey
@@ -151,11 +148,7 @@ func (t *sidecarTrustEpoch) judgeWrite(ev nostr.Event) (bool, error) {
 			zap.String("event_id", ev.ID.Hex()), zap.Uint64("count", count))
 		return true, fmt.Errorf("unverifiable trust epoch head")
 	}
-	old := t.verifier.LegacyPubkey
-	if t.resolution.Record != nil {
-		old = t.resolution.Record.OldPubkey
-	}
-	if ev.PubKey.Hex() != old && ev.PubKey.Hex() != t.resolution.Pubkey {
+	if !t.resolution.IsServiceAuthor(ev.PubKey.Hex()) && ev.PubKey.Hex() != t.verifier.LegacyPubkey {
 		return false, nil
 	}
 	if t.resolution.JudgeEvent(ev) == trustepoch.Hostile {
@@ -180,21 +173,35 @@ func (t *sidecarTrustEpoch) snapshot() trustepoch.Resolution {
 	return t.resolution
 }
 
+// snapshotForAck reads identity and poison state under the same trust fence.
+// Resolutions are immutable after installation; no trust lock crosses signing.
+func (t *sidecarTrustEpoch) snapshotForAck() (trustepoch.Resolution, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.poisoned {
+		return trustepoch.Resolution{}, fmt.Errorf("unverifiable trust epoch head")
+	}
+	return t.resolution, nil
+}
+
 type ackSignerOpener func(context.Context, config.NostrConfig) (nostr.Keyer, error)
 
 type sidecarAcknowledgment struct {
-	mu     sync.Mutex
-	cfg    config.SidecarAckSignerConfig
-	file   string
-	open   ackSignerOpener
-	keyer  nostr.Keyer
-	cancel context.CancelFunc
-	status string
-	wake   chan struct{}
-	trust  *sidecarTrustEpoch
-	store  *eventStore
-	relay  *khatru.Relay
-	logger *zap.Logger
+	mu       sync.Mutex
+	cfg      config.SidecarAckSignerConfig
+	file     string
+	open     ackSignerOpener
+	keyer    nostr.Keyer
+	cancel   context.CancelFunc
+	status   string
+	ackHead  string
+	lifetime context.Context
+	stop     context.CancelFunc
+	wake     chan struct{}
+	trust    *sidecarTrustEpoch
+	store    *eventStore
+	relay    *khatru.Relay
+	logger   *zap.Logger
 }
 
 func newSidecarAcknowledgment(cfg config.RelaySidecarConfig, trust *sidecarTrustEpoch, store *eventStore,
@@ -210,7 +217,8 @@ func newSidecarAcknowledgment(cfg config.RelaySidecarConfig, trust *sidecarTrust
 	if cfg.AckSigner.Method == "" && cfg.AckPrivateKeyFile == "" {
 		status = "unavailable"
 	}
-	return &sidecarAcknowledgment{cfg: cfg.AckSigner, file: cfg.AckPrivateKeyFile, open: opener,
+	lifetime, stop := context.WithCancel(context.Background())
+	return &sidecarAcknowledgment{lifetime: lifetime, stop: stop, cfg: cfg.AckSigner, file: cfg.AckPrivateKeyFile, open: opener,
 		status: status, wake: make(chan struct{}, 1), trust: trust, store: store, relay: relay, logger: logger}
 }
 
@@ -222,6 +230,7 @@ func (a *sidecarAcknowledgment) notify() {
 }
 
 func (a *sidecarAcknowledgment) run(ctx context.Context) {
+	defer a.Close()
 	for {
 		select {
 		case <-ctx.Done():
@@ -244,8 +253,11 @@ func (a *sidecarAcknowledgment) closeSession() {
 }
 
 func (a *sidecarAcknowledgment) Close() {
+	// Cancel before taking mu: an in-flight open/sign may be waiting on it.
+	a.stop()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.status, a.ackHead = "unavailable", ""
 	a.closeSession()
 }
 
@@ -253,24 +265,38 @@ func (a *sidecarAcknowledgment) health() string {
 	if !a.mu.TryLock() {
 		return "configured"
 	}
-	status, signer := a.status, a.keyer
-	a.mu.Unlock()
-	if signer == nil && status == "ok" {
+	defer a.mu.Unlock()
+	if a.status != "ok" {
+		return a.status
+	}
+	if a.keyer == nil || a.trust == nil {
 		return "unavailable"
 	}
-	if status != "ok" {
-		return status
+	resolved, err := a.trust.snapshotForAck()
+	if err != nil {
+		return "unavailable"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if a.ackHead != resolved.EventID {
+		return "configured"
+	}
+	ctx, cancel := context.WithTimeout(a.lifetime, 2*time.Second)
 	defer cancel()
-	if err := servicesigner.CheckHealth(ctx, signer); err != nil {
+	if err := servicesigner.CheckHealth(ctx, a.keyer); err != nil {
 		return "unavailable"
+	}
+	// Health I/O must not turn a concurrently replaced/poisoned head green.
+	resolved, err = a.trust.snapshotForAck()
+	if err != nil {
+		return "unavailable"
+	}
+	if a.ackHead != resolved.EventID {
+		return "configured"
 	}
 	return "ok"
 }
 
 func (a *sidecarAcknowledgment) fail() error {
-	a.status = "unavailable"
+	a.status, a.ackHead = "unavailable", ""
 	a.closeSession()
 	a.logger.Error("sidecar trust epoch acknowledgment signer unavailable or publication failed")
 	return fmt.Errorf("sidecar trust epoch acknowledgment unavailable")
@@ -279,13 +305,24 @@ func (a *sidecarAcknowledgment) fail() error {
 func (a *sidecarAcknowledgment) acknowledge(ctx context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(a.lifetime, cancel)
+	defer stop()
+	defer cancel()
+	if a.lifetime.Err() != nil || ctx.Err() != nil {
+		return a.fail()
+	}
 	if a.trust == nil {
 		return nil
 	}
-	resolved := a.trust.snapshot()
+	resolved, err := a.trust.snapshotForAck()
+	if err != nil {
+		return a.fail()
+	}
 	if resolved.Record == nil || !resolved.Record.Activated {
 		return nil
 	}
+	a.status, a.ackHead = "configured", ""
 	if a.keyer == nil {
 		if a.cfg.Method == "" && a.file == "" {
 			return a.fail()
@@ -300,10 +337,10 @@ func (a *sidecarAcknowledgment) acknowledge(ctx context.Context) error {
 				return a.fail()
 			}
 		} else {
-			openCtx, cancel := context.WithCancel(context.Background())
+			openCtx, cancel := context.WithCancel(a.lifetime)
 			stop := context.AfterFunc(ctx, cancel)
+			defer stop()
 			keyer, err := a.open(openCtx, config.NostrConfig{PublicKey: a.cfg.PublicKey, Signer: a.cfg.NostrSignerConfig})
-			stop()
 			if err != nil || ctx.Err() != nil || keyer == nil {
 				cancel()
 				if closer, ok := keyer.(io.Closer); ok {
@@ -318,15 +355,27 @@ func (a *sidecarAcknowledgment) acknowledge(ctx context.Context) error {
 	if err != nil || pubkey == nostr.ZeroPK || (a.cfg.Method != "" && pubkey.Hex() != a.cfg.PublicKey) {
 		return a.fail()
 	}
+	var latestAck nostr.Timestamp
 	err = (trustepoch.AckPublisher{ConsumerID: "sidecar", Authority: pubkey.Hex(),
 		OperatorRoot: a.trust.verifier.OperatorRoot,
 		Existing: func(ctx context.Context, filter nostr.Filter) ([]nostr.Event, error) {
+			if err := a.store.ping(); err != nil {
+				return nil, err
+			}
 			var events []nostr.Event
 			for ev := range a.store.Query(ctx, filter, 0) {
 				events = append(events, ev)
+				if ev.CreatedAt > latestAck {
+					latestAck = ev.CreatedAt
+				}
 			}
 			return events, ctx.Err()
 		}, Sign: func(ctx context.Context, ev *nostr.Event) error {
+			// The acknowledgment coordinate spans epochs. Preserve NIP-01
+			// ordering when successive heads are acknowledged in one second.
+			if ev.CreatedAt <= latestAck {
+				ev.CreatedAt = latestAck + 1
+			}
 			if err := a.keyer.SignEvent(ctx, ev); err != nil {
 				return fmt.Errorf("ack signer refused event")
 			}
@@ -336,12 +385,25 @@ func (a *sidecarAcknowledgment) acknowledge(ctx context.Context) error {
 			return nil
 		},
 		Publish: func(ctx context.Context, ev nostr.Event) error {
-			_, err := a.relay.AddEvent(ctx, ev)
-			return err
+			if _, err := a.relay.AddEvent(ctx, ev); err != nil {
+				return err
+			}
+			if !a.store.stored(ev.ID) {
+				return fmt.Errorf("exact acknowledgment was not retained")
+			}
+			return nil
 		}}).Acknowledge(ctx, resolved)
 	if err != nil {
 		return a.fail()
 	}
-	a.status = "ok"
+	current, err := a.trust.snapshotForAck()
+	if err != nil || ctx.Err() != nil {
+		return a.fail()
+	}
+	if current.EventID != resolved.EventID {
+		// The epoch-save wake repairs the new head; this receipt is only old evidence.
+		return fmt.Errorf("trust epoch changed during acknowledgment")
+	}
+	a.status, a.ackHead = "ok", resolved.EventID
 	return nil
 }

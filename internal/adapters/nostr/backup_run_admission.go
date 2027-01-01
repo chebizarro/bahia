@@ -136,7 +136,9 @@ func (p *Publisher) stageBackupRun(ctx context.Context, event gonostr.Event, int
 		return "", false, err
 	}
 	if inserted {
-		p.keepOwnEvent(event)
+		if err := p.keepOwnEvent(event); err != nil {
+			return record.StateEventID, inserted, err
+		}
 		p.nudge()
 	}
 	return record.StateEventID, inserted, nil

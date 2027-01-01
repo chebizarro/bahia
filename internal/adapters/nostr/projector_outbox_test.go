@@ -202,13 +202,13 @@ func TestProjectorTreatsIncompletePublishAsQueued(t *testing.T) {
 
 // An event the outbox abandons (the quorum became unreachable) must not stay
 // in the dedupe cache, or repair would never republish that content.
-func TestProjectorRepublishesAbandonedProjection(t *testing.T) {
+func TestProjectorFailedProjectionRequiresExplicitSameIDRetry(t *testing.T) {
 	ctx := context.Background()
 	repo := repositorytest.NewInMemoryNostrEventRepository()
 	script := newRelayScript()
 	script.reject[cpRelayA] = "blocked: not on the allow list"
 	script.reject[cpRelayB] = "blocked: not on the allow list"
-	projector, _ := newOutboxProjector(t, repo, script, newFakeProjectionSource())
+	projector, publisher := newOutboxProjector(t, repo, script, newFakeProjectionSource())
 	projector.projection().now = func() time.Time { return time.Unix(1_800_000_000, 0).UTC() }
 
 	state := dedupeTestState(uuid.New(), uuid.New(), time.Now().UTC())
@@ -218,16 +218,24 @@ func TestProjectorRepublishesAbandonedProjection(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Equal(t, repository.NostrPublishStateFailed, rows[0].PublishState)
 
-	// Relays are fixed. Once the projector backoff has passed, the same
-	// content is published again rather than deduped against the failed row.
-	// (Within the same second it is the identical event id, so the failed row
-	// itself is redelivered; later it is a newer replacement.)
+	// Fixed relays do not authorize reopening the same failed signed event.
+	// Explicit operator retry preserves its ID; a newer replacement is a
+	// separate publication, not an implicit retry of this row.
 	delete(script.reject, cpRelayA)
 	delete(script.reject, cpRelayB)
 	projector.projection().now = func() time.Time { return time.Unix(1_800_000_000, 0).UTC().Add(projectionBackoffMax * 2) }
 	callsBefore := script.totalCalls()
-	require.NoError(t, projector.publishStateForTest(ctx, &state))
-	require.Equal(t, callsBefore+2, script.totalCalls(), "content re-sent to both relays")
+	entries, err := publisher.localOutbox.ListFailed(10)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	_, err = publisher.PublishPresignedEvent(ctx, entries[0].Event, "projection")
+	require.ErrorIs(t, err, ErrPublishAbandoned)
+	require.Equal(t, callsBefore, script.totalCalls(), "failed replay performs no relay I/O")
+	_, err = publisher.localOutbox.Retry(entries[0].Event.ID)
+	require.NoError(t, err)
+	_, err = publisher.PublishPresignedEvent(ctx, entries[0].Event, "projection")
+	require.NoError(t, err)
+	require.Equal(t, callsBefore+2, script.totalCalls(), "explicit retry re-sends the same event to both relays")
 	requireLatestPublished(t, repo)
 	rowsAfterRepair := len(outboxRows(t, repo, KindCASControlState))
 

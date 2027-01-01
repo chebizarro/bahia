@@ -182,7 +182,7 @@ func (s *ToolCanonicalSource) acceptedIntent(ctx context.Context, request *contr
 			}
 		}
 	}
-	return fmt.Errorf("%w: signed tool intent has no exact relay-ACKed acceptance", ErrFreshDecisionRequired)
+	return fmt.Errorf("%w: signed tool intent has no exact relay-ACKed acceptance", errAcceptanceProofPending)
 }
 
 func (s *ToolCanonicalSource) LoadAutoApplySnapshot(ctx context.Context, serviceID, envID uuid.UUID) (ApplySnapshot, error) {
@@ -269,7 +269,7 @@ func (s *ToolCanonicalSource) checkDenylist(ctx context.Context, tools []domain.
 		}
 		var blocked domain.ToolDenylistEntry
 		if err := json.Unmarshal(plaintext, &blocked); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: malformed decrypted tool denylist %s: %w", errCanonicalIntegrity, event.ID.Hex(), err)
 		}
 		for _, tool := range tools {
 			if tool.Name == blocked.PackageName && tool.Manager == blocked.Manager {

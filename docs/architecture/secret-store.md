@@ -465,6 +465,70 @@ requester, never as the service, and publishes no control-plane event.
 `secret_store` health reports the last round trip; a one-shot startup probe
 (`credential/list` for the owner) runs as a non-required background runner.
 
+## Gateway administration credentials
+
+Canonical LLM gateway administration and `bahia llm-gateway-ownership` use
+`llm.gateways.<ref>.admin_credential` (`key_id`, `credential_id`, positive
+`version`). The fixed purpose is `gateway-admin`: `SystemScope` admits exactly
+`bahia-system/gateway-admin/<key_id>`, not a prefix or any tenant credential.
+The owner is `secret_store.signet.owner`. The operator must import the credential
+under that exact label and authorize the dedicated requester using Signet's
+existing owner-wide `credential.deliver` grant. Bahia's exact-label check is
+client-side; this is **not** a server-side per-label grant. Configuration neither
+creates a grant nor chooses an operator's owner, credential or requester identity.
+
+Both callers share the protected requester-file bootstrap. The daemon reuses its
+already-open store (`secretValues`); the offline CLI owns and closes its store,
+installs the configured process-wide outbound admission and durable identity
+containment marker before opening it, and never opens the service signer or
+contacts control-plane relays. The shared bootstrap refuses a missing/invalid
+service identity. The offline CLI requires an explicit `nostr.public_key` pin,
+even for a local signer; it never opens that signer to derive a missing pin.
+A requester equal to the pinned service identity is refused before relay contact.
+Configuration is validated even with `llm.enabled: false`; the CLI retains
+read-only config loading and strict existing-journal locks. Validation trims
+`llm.default_gateway_ref` once in the effective config for both callers without
+rewriting the YAML; blank remains optional and unknown references are rejected.
+
+The HTTP manager resolves the exact version anew for **every** route and
+`GET /api/v1/namespace` request, with no
+value cache, and bounds the request by its timeout and the delivery lease.
+Failures in scope, grant, reference/version or resolution stop before gateway
+HTTP; there is no static token, token-file, latest-version or unauthenticated
+canonical fallback. Returned buffers are zeroized on every exit; temporary Go
+strings and HTTP-library copies cannot be guaranteed overwritten. Redirects are
+refused, and provider/transport/status/decode errors never expose raw upstream
+bodies, URLs with credentials or provider error text.
+
+For GET route/namespace operations, known connection refusal/reset, EOF/truncation
+and request/socket timeouts retain a private retry classification with fixed
+redacted text; the raw transport error and URL are not exposed or wrapped.
+Every resumed HTTP attempt resolves a fresh exact-version credential and lease.
+Caller cancellation/deadline, TLS verification/configuration failures,
+authentication failures, malformed/oversized responses and unclassified errors
+remain holds. A truncated error body cannot promote a permanent HTTP outcome
+into a retry. PUT/DELETE transport failures remain uncertain writes, never
+retryable permission to repeat an effect.
+
+The existing `GatewayAdminRevision` pins the endpoint/type/timeout, actual open
+store requester pubkey (not its key-file path), Signet pubkey, normalized relay
+set, owner, exact label, credential ID/version and Signet request timeout. No
+secret bytes enter the revision or snapshot. Authority changes require fresh
+snapshot authorization through the existing comparison/fence; there is no new
+snapshot schema or tenant secret pin. Same-path requester-key replacement changes
+the revision when the client is reopened.
+
+The HTTP manager consumes the companion's `GET /api/v1/namespace` inventory
+(`namespace_id`, `complete`, `routes`) through that same credential/transport
+boundary. It requires a complete, well-formed inventory with an explicit routes
+array and rejects unsupported/partial responses, duplicate JSON keys, unknown
+fields and trailing data. Resource entries, including duplicates and unmanaged
+aliases, are preserved for ownership collision checks. Absence of the actual
+backend witness remains an inspection-unavailable hold, not an empty namespace.
+The capability requires deployment of the approved pinned LiteLLM extension and
+compatible companion, plus an actual operator credential/grant. Local protocol
+and HTTP tests are not real pinned-backend or deployed acceptance.
+
 ## Tests
 
 `internal/adapters/signet/credential_store_test.go` runs the store against an

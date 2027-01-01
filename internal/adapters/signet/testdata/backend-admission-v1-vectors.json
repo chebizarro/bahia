@@ -1,0 +1,227 @@
+{
+  "digests": [
+    {
+      "domain": "profile",
+      "values": [
+        "v1",
+        "reviewed"
+      ],
+      "utf8_hex": "63617363616469612e6261636b656e642d61646d697373696f6e2e76312f70726f66696c650a5b227631222c227265766965776564225d",
+      "digest": "sha256:7c89b015463d5b4640a46382f224c9285eaa6520fee9512fad0b2862f5905a6b"
+    },
+    {
+      "domain": "namespace",
+      "values": [
+        "0",
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "utf8_hex": "63617363616469612e6261636b656e642d61646d697373696f6e2e76312f6e616d6573706163650a5b2230222c227368613235363a30303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030225d",
+      "digest": "sha256:bcad2802ee26f3b279a6b4e123c3efe9d8d77bc5192ccaf42101a8aed7e0d4de"
+    },
+    {
+      "domain": "argument",
+      "values": [
+        "READ",
+        "route",
+        "9223372036854775807"
+      ],
+      "utf8_hex": "63617363616469612e6261636b656e642d61646d697373696f6e2e76312f617267756d656e740a5b2252454144222c22726f757465222c2239323233333732303336383534373735383037225d",
+      "digest": "sha256:5b2e93a41f96adfc311e01ff6bea139f10e439d81ded8ec263385214364cb0f6"
+    },
+    {
+      "domain": "proof",
+      "values": [
+        "terminal",
+        "雪",
+        "quote\"",
+        "slash\\",
+        "line\n",
+        "tab\t",
+        "\u0001"
+      ],
+      "utf8_hex": "63617363616469612e6261636b656e642d61646d697373696f6e2e76312f70726f6f660a5b227465726d696e616c222c22e99baa222c2271756f74655c22222c22736c6173685c5c222c226c696e655c6e222c227461625c74222c225c7530303031225d",
+      "digest": "sha256:af1148f673e17a5c86eefa710c12fc8bcdca67588ce72fab562c2985433b3434"
+    },
+    {
+      "domain": "argument",
+      "values": [
+        "READ",
+        "changed"
+      ],
+      "utf8_hex": "63617363616469612e6261636b656e642d61646d697373696f6e2e76312f617267756d656e740a5b2252454144222c226368616e676564225d",
+      "digest": "sha256:7285c68c7966ac779a7f2cd0e9b4cae87b66072ab92ddb8b7a36bbcf60dd0ea5"
+    }
+  ],
+  "valid_requests": [
+    {
+      "jsonrpc": "2.0",
+      "id": "33333333-3333-3333-3333-333333333333",
+      "method": "backend/enroll",
+      "params": {
+        "protocol_version": 1,
+        "authority_id": "11111111-1111-1111-1111-111111111111",
+        "backend_uuid": "22222222-2222-2222-2222-222222222222",
+        "correlation_nonce": "33333333-3333-3333-3333-333333333333",
+        "command_id": "44444444-4444-4444-4444-444444444444",
+        "expected_revision": "0",
+        "profile_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "generation": "0",
+        "namespace_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": "33333333-3333-3333-3333-333333333333",
+      "method": "backend/activate",
+      "params": {
+        "protocol_version": 1,
+        "authority_id": "11111111-1111-1111-1111-111111111111",
+        "backend_uuid": "22222222-2222-2222-2222-222222222222",
+        "correlation_nonce": "33333333-3333-3333-3333-333333333333",
+        "command_id": "44444444-4444-4444-4444-444444444444",
+        "expected_revision": "0",
+        "boot_pubkey": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "profile_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "generation": "0",
+        "namespace_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": "33333333-3333-3333-3333-333333333333",
+      "method": "backend/open",
+      "params": {
+        "protocol_version": 1,
+        "authority_id": "11111111-1111-1111-1111-111111111111",
+        "backend_uuid": "22222222-2222-2222-2222-222222222222",
+        "correlation_nonce": "33333333-3333-3333-3333-333333333333",
+        "profile_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "generation": "0",
+        "namespace_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": "33333333-3333-3333-3333-333333333333",
+      "method": "backend/begin",
+      "params": {
+        "protocol_version": 1,
+        "authority_id": "11111111-1111-1111-1111-111111111111",
+        "backend_uuid": "22222222-2222-2222-2222-222222222222",
+        "correlation_nonce": "33333333-3333-3333-3333-333333333333",
+        "epoch": "1",
+        "session_id": "44444444-4444-4444-4444-444444444444",
+        "op_id": "44444444-4444-4444-4444-444444444444",
+        "class": "READ",
+        "argument_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "profile_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "generation": "0",
+        "namespace_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": "33333333-3333-3333-3333-333333333333",
+      "method": "backend/status",
+      "params": {
+        "protocol_version": 1,
+        "authority_id": "11111111-1111-1111-1111-111111111111",
+        "backend_uuid": "22222222-2222-2222-2222-222222222222",
+        "correlation_nonce": "33333333-3333-3333-3333-333333333333",
+        "epoch": "1",
+        "session_id": "44444444-4444-4444-4444-444444444444",
+        "op_id": null
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": "33333333-3333-3333-3333-333333333333",
+      "method": "backend/finish",
+      "params": {
+        "protocol_version": 1,
+        "authority_id": "11111111-1111-1111-1111-111111111111",
+        "backend_uuid": "22222222-2222-2222-2222-222222222222",
+        "correlation_nonce": "33333333-3333-3333-3333-333333333333",
+        "epoch": "1",
+        "session_id": "44444444-4444-4444-4444-444444444444",
+        "op_id": "44444444-4444-4444-4444-444444444444",
+        "argument_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "outcome": "READ_DONE",
+        "proof_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "generation": "0",
+        "namespace_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": "33333333-3333-3333-3333-333333333333",
+      "method": "backend/uncertain",
+      "params": {
+        "protocol_version": 1,
+        "authority_id": "11111111-1111-1111-1111-111111111111",
+        "backend_uuid": "22222222-2222-2222-2222-222222222222",
+        "correlation_nonce": "33333333-3333-3333-3333-333333333333",
+        "epoch": "1",
+        "session_id": "44444444-4444-4444-4444-444444444444",
+        "op_id": "44444444-4444-4444-4444-444444444444",
+        "argument_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": "33333333-3333-3333-3333-333333333333",
+      "method": "backend/drain",
+      "params": {
+        "protocol_version": 1,
+        "authority_id": "11111111-1111-1111-1111-111111111111",
+        "backend_uuid": "22222222-2222-2222-2222-222222222222",
+        "correlation_nonce": "33333333-3333-3333-3333-333333333333",
+        "command_id": "44444444-4444-4444-4444-444444444444",
+        "expected_revision": "0"
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": "33333333-3333-3333-3333-333333333333",
+      "method": "backend/detach",
+      "params": {
+        "protocol_version": 1,
+        "authority_id": "11111111-1111-1111-1111-111111111111",
+        "backend_uuid": "22222222-2222-2222-2222-222222222222",
+        "correlation_nonce": "33333333-3333-3333-3333-333333333333",
+        "command_id": "44444444-4444-4444-4444-444444444444",
+        "expected_revision": "0",
+        "epoch": "1",
+        "session_id": "44444444-4444-4444-4444-444444444444"
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": "33333333-3333-3333-3333-333333333333",
+      "method": "backend/seal",
+      "params": {
+        "protocol_version": 1,
+        "authority_id": "11111111-1111-1111-1111-111111111111",
+        "backend_uuid": "22222222-2222-2222-2222-222222222222",
+        "correlation_nonce": "33333333-3333-3333-3333-333333333333",
+        "command_id": "44444444-4444-4444-4444-444444444444",
+        "expected_revision": "0",
+        "predecessor_proof_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      }
+    }
+  ],
+  "invalid_decimal": [
+    "",
+    "00",
+    "01",
+    "-1",
+    "1.0",
+    "9223372036854775808"
+  ],
+  "valid_decimal": [
+    "0",
+    "1",
+    "9007199254740991",
+    "9223372036854775807"
+  ]
+}

@@ -71,3 +71,11 @@ func TestOpenSecretStoreRefusesExposedKeyFile(t *testing.T) {
 	_, err = openSecretStore(context.Background(), cfg, nostr.Generate().Public().Hex(), nostrout.Or(nil), zap.NewNop())
 	require.ErrorContains(t, err, "regular file")
 }
+
+func TestOpenSecretStoreRequiresKnownServiceIdentity(t *testing.T) {
+	for _, identity := range []string{"", "invalid", strings.Repeat("0", 64)} {
+		store, err := openSecretStore(context.Background(), secretStoreConfig(t, nostr.Generate()), identity, nostrout.Or(nil), zap.NewNop())
+		require.Nil(t, store)
+		require.ErrorContains(t, err, "known service public key")
+	}
+}

@@ -82,6 +82,61 @@ the exact publisher-quorum proof. Existing outboxes rebuild the live indexes
 and compact settled rows once when opened; subsequent compaction happens in
 the existing atomic status write, without a retention timer or relay inbox.
 
+## Inline replay and canonical effect checkpoints
+
+Durable admission returns the stored entry before a delivery tracker is created.
+Inline replay and runner discovery hydrate the same tracker from that entry:
+accepted relays, permanent rejections and consumed rounds survive restart.
+A shared per-entry guard excludes overlapping inline/runner rounds, including
+publishers sharing an outbox during application reload. Every actual round
+still reads the effective write-relay policy. Published replay performs no
+redundant relay I/O; failed replay returns `ErrPublishAbandoned` until explicit
+operator `Retry` resets the same signed event's delivery budget.
+
+Canonical auto-apply, tool build/deploy/decision and LLM-route receipts retain
+an exact signed checkpoint before outbox admission. Dedicated lifecycle
+admission verifies the retained receipt's intent, phase, sequence and snapshot
+hash, the configured service publisher authority, and its immutable delivery
+target. It atomically stores that event and lifecycle provenance; generic
+`Enqueue`, control-record writes and unverified round calls cannot mint proof.
+Only the publisher's verified quorum-reaching round creates the non-prunable
+exact-event, target-bound proof with that provenance.
+
+Canonical LLM releases and operator-acceptance checks use the service publisher's
+exact configured target, including the empty-string default target. An empty
+target is not a missing publisher or proof store, and does not select the
+control-plane publisher. Release, acceptance and lifecycle proofs still bind
+the exact signed event, target, historical write-relay policy and accepted ACK
+quorum; a proof for another target or an unACKed outbox row grants no authority.
+
+Checkpoint publication distinguishes **queued**, **proven**, **failed** and
+**error**. Pending admission is queued, never proven. Internal effect journaling
+can continue after durable checkpoint admission; ordinary operator-request
+acceptance proofs remain mandatory before effects. Final receipt recovery
+reports incomplete delivery while the checkpoint is queued, and requires
+explicit operator outbox retry after terminal delivery failure. The one-shot
+startup receipt runner treats queued publication as a healthy wait without
+claiming proof; failed delivery and receipt-integrity errors still fail that pass.
+Final refused or superseded tool steps also repair their decision-level refusal
+without repeating effects. Recovery-required steps retain their operator-recovery
+error alongside any checkpoint-publication error.
+
+Receipt phase `terminal` means the effect completed and its signed checkpoint
+was retained, not that relays accepted it. Recovery of `terminal`, `refused`,
+`superseded` and `recovery_required` repairs only that exact checkpoint before
+reading mutable canonical inputs. It neither repeats effects nor signs a
+replacement result. Unproven lifecycle entries, including failed final
+checkpoints, cannot be pruned or purged. Once proven, the settled row may be
+pruned; its proof and receipt remain, and repair does not recreate a delivery.
+
+Receipts without `delivery_target` bind only to the independently configured
+service publisher target, outside the snapshot digest. Their exact event and
+phase remain unchanged. Historical `Delivered` flags, published rows and relay
+counters are not proof: a new eligible verification round must establish
+quorum for that same event. Failed legacy rows still require explicit retry.
+Unverifiable authority, target or receipt bindings hold publication for
+operator repair without replaying an effect.
+
 ## Write relays and quorum
 
 A publisher's **write relays** are the relays each delivery round targets and
@@ -103,13 +158,80 @@ Every relay pool also refuses to write a service-signed control-plane event
 effective policy validated against the same set, the guard does not fire for
 a publisher's own write relays.
 
+## Coordinate candidates and committed heads
+
+Admission stages service-signed replaceable/addressable events in the local
+store's durable **candidate barrier**, not in its canonical event index. Thus
+an in-flight proposal cannot replace the previously committed head, and inbound
+own echoes cannot install it before the publisher decides its outcome. Existing
+subscriber duplicate handling remains unchanged: side-effect handlers skip
+those echoes; idempotent observers still see validated duplicate events.
+
+An explicit queued admission (`Enqueue`/`EnqueueSignedEvent`), an inline round
+that remains durably queued (`ErrPublishIncomplete`), or recorded quorum
+acceptance may commit the candidate. Queued commitment is **not delivery proof**.
+The shared per-entry outbox guard spans explicit queued admission through local
+head commitment, so a runner cannot fail and retire the candidate in between.
+An overlapping inline caller joins the owner's durable outcome without another
+relay attempt or round-budget charge. A pending outcome is committed under that
+same guard before returning `ErrPublishIncomplete`; a failed outcome remains an
+abandonment, never a queued acknowledgment. Runner-only contention remains a
+nonblocking skip, not a caller-facing queued acknowledgment.
+
+A fresh relay-first owner holds that guard from admission through receipt and
+local-head completion. Its same-publisher joiners observe the complete owner's
+result, not its provisional OK metadata; other publishers wait on the shared
+guard. `EnqueuePublisherDelivery` deliberately leaves `publisher_round_committed`
+false even after real quorum. Only a successful `CommitPublisherRound` sets this
+local completion marker, atomically with its round and any eligible receipt.
+Generic enqueue/bookkeeping cannot mint it. The marker is **not** a retained
+canonical/lifecycle `DeliveryProof` and grants no proof eligibility.
+
+After a receipt-write failure/crash, retained admission metadata stays unproven:
+no producer success, head promotion, extra relay attempt, or round-budget change
+is inferred from it. Recovery requires verified historical quorum **and** either
+the committed-round marker or a genuine retained exact receipt. Legacy metadata
+without either fails closed for operator repair; it is not backfilled from
+counters or a `Delivered` bit. Ordinary undelivered queued rows remain healthy
+waits. This is bounded local recovery, not creation of a durable delivery proof.
+
+Head replacement, extended tag indexes, old-marker retirement and candidate
+retirement use one bbolt transaction under the store's shared write lock. A
+validation or write failure leaves the predecessor intact and returns an actual
+error, not success or a queued acknowledgment. NIP-01 ordering (including the
+lower-ID timestamp tie-break) preserves any concurrently accepted newer head.
+No event kind, signed bytes, tag, relay quorum or outbox budget changes.
+
+First-round permanent rejection retires only the candidate and durably suppresses
+its event ID; it never deletes the predecessor. This refusal tombstone survives
+outbox pruning so a late echo cannot resurrect a refused proposal. Only a new
+eligible publication outcome can retire it; re-enqueue of a retained `failed`
+row still requires explicit `Retry`, with no relay I/O or budget reset on replay.
+Rejection after a queued commitment instead retains that head and its payload
+with an undelivered marker, as below.
+
+On startup, a staged candidate with a matching-target, nonfailed, delivered
+outbox row can finish head installation without another relay attempt only after
+validating its historical relay policy and the accepted relay set against that
+quorum. A `Delivered` bit or round count alone is not evidence. Missing or invalid
+quorum metadata fails closed with an integrity error; recovery never synthesizes
+a receipt or lifecycle proof. Recovery uses the shared disposition guard as well.
+A failed row retires the candidate; unknown, other-target or unproven rows cannot
+establish acceptance. Unresolved candidates remain suppressed for the existing runner or
+operator repair. Preserve the event store and outbox together: a failed row alone
+cannot reconstruct whether a lost local head had been committed or refused.
+Regular immutable events retain their existing pre-publish dedupe/deletion
+behavior; this candidate/head distinction applies to coordinate replacement.
+
 ## Abandonment: two cases, decided by who was told
 
 1. **Abandoned in the caller's round.** The caller receives
    `ErrPublishAbandoned`, treats the operation as failed and commits nothing
    derived from it (no SQL index row, no "queued" producer state). The outbox
-   entry is `failed` and the event is **removed from the local event store**: it
-   is not the daemon's output. Nothing is lost because the caller knows.
+   entry is `failed`. A coordinate candidate is rejected without changing the
+   **previously committed canonical head or its active payload**; a regular
+   immutable event is removed from the local event store. The refused proposal
+   is not the daemon's output.
 2. **Abandoned after the caller was told "queued".** The call returned `nil` or
    `ErrPublishIncomplete`, derived state may already exist, and the runner gives
    up later. This must never be a silent drop:
@@ -140,8 +262,8 @@ a publisher's own write relays.
      (its own delivery then decides) or served by a relay (the coordinate moved
      on without this daemon). A late abandonment report for an older version
      never re-flags a coordinate that has moved on.
-   - When the runner starts, the publisher re-marks the coordinates of every
-     retained failed entry. The local event store is not disposable as a whole:
+   - When the runner starts, the publisher re-marks retained failed entries
+     whose output is still committed locally. The local store is not disposable:
      assistant checkpoint chains may no longer exist on relays, so a damaged
      store fails startup rather than being silently replaced.
 

@@ -2,6 +2,7 @@ package localstore
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -74,11 +75,12 @@ type DeliveryPolicy struct {
 // outcomes that satisfied its historical publish policy after its outbox row
 // is pruned. An absent proof is not evidence of delivery.
 type DeliveryProof struct {
-	Event      nostr.Event     `json:"event"`
-	Target     string          `json:"target"`
-	Policy     DeliveryPolicy  `json:"policy"`
-	RelayOK    map[string]bool `json:"relay_ok"`
-	AcceptedAt time.Time       `json:"accepted_at"`
+	Lifecycle  *LifecycleProvenance `json:"lifecycle,omitempty"`
+	Event      nostr.Event          `json:"event"`
+	Target     string               `json:"target"`
+	Policy     DeliveryPolicy       `json:"policy"`
+	RelayOK    map[string]bool      `json:"relay_ok"`
+	AcceptedAt time.Time            `json:"accepted_at"`
 }
 
 // OutboxEntry is one outbound event and its delivery state.
@@ -95,11 +97,15 @@ type OutboxEntry struct {
 	Rounds int `json:"rounds"`
 	// Delivered is set once the caller's publish quorum accepted the event,
 	// which can happen long before the entry settles.
-	Delivered bool                     `json:"delivered,omitempty"`
-	Policy    DeliveryPolicy           `json:"policy,omitzero"`
-	LastError string                   `json:"last_error,omitempty"`
-	SettledAt time.Time                `json:"settled_at,omitzero"`
-	Relays    map[string]RelayDelivery `json:"relays,omitempty"`
+	Delivered bool `json:"delivered,omitempty"`
+	// PublisherRoundCommitted distinguishes an actual committed publisher round
+	// from relay-first admission containing provisional OK metadata. It is not
+	// a retained canonical/lifecycle proof and cannot be supplied by enqueue.
+	PublisherRoundCommitted bool                     `json:"publisher_round_committed,omitempty"`
+	Policy                  DeliveryPolicy           `json:"policy,omitzero"`
+	LastError               string                   `json:"last_error,omitempty"`
+	SettledAt               time.Time                `json:"settled_at,omitzero"`
+	Relays                  map[string]RelayDelivery `json:"relays,omitempty"`
 }
 
 // RelayDelivery is one relay's state for one entry.
@@ -146,6 +152,7 @@ type Outbox struct {
 }
 
 type sharedOutbox struct {
+	changes   changeListeners
 	path      string
 	db        *bbolt.DB
 	refs      int
@@ -155,6 +162,8 @@ type sharedOutbox struct {
 	// its relay round. All handles in this process share this lock.
 	backupRunStatusMu sync.Mutex
 	evidenceHold      atomic.Bool
+	deliveryMu        sync.Mutex
+	delivering        map[nostr.ID]chan struct{}
 }
 
 var openOutboxes = struct {
@@ -416,7 +425,7 @@ func (o *Outbox) LatestByCoordinate(target string, kind nostr.Kind, author nostr
 // whose event id is already held, in any state, is left untouched: the same
 // signed event is never queued twice.
 func (o *Outbox) Enqueue(entry OutboxEntry) (bool, error) {
-	if entry.Delivered || entry.Rounds != 0 || len(entry.Relays) != 0 || len(entry.Policy.WriteRelays) != 0 || entry.Policy.Required != 0 {
+	if entry.PublisherRoundCommitted || entry.Delivered || entry.Rounds != 0 || len(entry.Relays) != 0 || len(entry.Policy.WriteRelays) != 0 || entry.Policy.Required != 0 {
 		return false, errors.New("unverified outbox enqueue cannot contain delivery state")
 	}
 	return o.enqueue(entry)
@@ -430,56 +439,138 @@ func (o *Outbox) EnqueuePublisherDelivery(entry OutboxEntry) (bool, error) {
 	if !entry.Delivered {
 		return false, errors.New("publisher delivery enqueue requires a reached quorum")
 	}
+	entry.PublisherRoundCommitted = false
 	return o.enqueue(entry)
 }
 
+// Admit atomically creates an unverified pending entry or returns its exact
+// durable state. Replays cannot replace the signed event or its routing.
+func (o *Outbox) Admit(entry OutboxEntry) (OutboxEntry, bool, error) {
+	if !entry.Event.CheckID() || !entry.Event.VerifySignature() {
+		return OutboxEntry{}, false, errors.New("outbox admission requires a valid signed event")
+	}
+	if entry.PublisherRoundCommitted || entry.Delivered || entry.Rounds != 0 || len(entry.Relays) != 0 || len(entry.Policy.WriteRelays) != 0 || entry.Policy.Required != 0 {
+		return OutboxEntry{}, false, errors.New("unverified outbox admission cannot contain delivery state")
+	}
+	return o.admitEntry(entry)
+}
+
 func (o *Outbox) enqueue(entry OutboxEntry) (bool, error) {
+	_, inserted, err := o.admitEntry(entry)
+	return inserted, err
+}
+
+func (o *Outbox) admitEntry(entry OutboxEntry) (OutboxEntry, bool, error) {
 	if o.shared.readOnly {
-		return false, ErrReadOnly
+		return OutboxEntry{}, false, ErrReadOnly
 	}
-	if entry.Event.ID == nostr.ZeroID {
-		return false, errors.New("outbox event id is required")
+	var stored OutboxEntry
+	var inserted bool
+	err := o.shared.db.Update(func(tx *bbolt.Tx) error {
+		var err error
+		stored, inserted, err = admitOutboxEntry(tx, entry)
+		return err
+	})
+	return stored, inserted, err
+}
+
+func admitOutboxEntry(tx *bbolt.Tx, entry OutboxEntry) (OutboxEntry, bool, error) {
+	if entry.Event.ID == nostr.ZeroID || strings.ContainsRune(entry.Target, 0) {
+		return OutboxEntry{}, false, fmt.Errorf("%w: outbox event id and valid target are required", ErrDeliveryIntegrity)
 	}
-	if strings.ContainsRune(entry.Target, 0) {
-		return false, fmt.Errorf("outbox target %q contains NUL", entry.Target)
+	entries := tx.Bucket(outboxEntriesBucket)
+	if raw := entries.Get(entry.Event.ID[:]); raw != nil {
+		var stored OutboxEntry
+		if err := json.Unmarshal(raw, &stored); err != nil {
+			return OutboxEntry{}, false, fmt.Errorf("%w: %w", ErrDeliveryIntegrity, err)
+		}
+		left, err := json.Marshal(stored.Event)
+		if err != nil {
+			return OutboxEntry{}, false, fmt.Errorf("%w: %w", ErrDeliveryIntegrity, err)
+		}
+		right, err := json.Marshal(entry.Event)
+		if err != nil {
+			return OutboxEntry{}, false, err
+		}
+		if !bytes.Equal(left, right) || stored.Target != entry.Target ||
+			(stored.EntityID != "" && entry.EntityID != "" && stored.EntityID != entry.EntityID) {
+			return OutboxEntry{}, false, fmt.Errorf("%w: outbox entry %s event or routing conflict", ErrDeliveryIntegrity, entry.Event.ID.Hex())
+		}
+		return stored, false, nil
 	}
 	if entry.EnqueuedAt.IsZero() {
 		entry.EnqueuedAt = time.Now()
 	}
 	entry.EnqueuedAt = entry.EnqueuedAt.UTC()
 	entry.State = OutboxPending
+	entry.PublisherRoundCommitted = false
 	entry.SettledAt = time.Time{}
 	raw, err := json.Marshal(entry)
 	if err != nil {
-		return false, fmt.Errorf("encode outbox entry %s: %w", entry.Event.ID.Hex(), err)
+		return OutboxEntry{}, false, err
 	}
-	inserted := false
-	err = o.shared.db.Update(func(tx *bbolt.Tx) error {
-		entries := tx.Bucket(outboxEntriesBucket)
-		if entries.Get(entry.Event.ID[:]) != nil {
-			return nil
-		}
-		if err := entries.Put(entry.Event.ID[:], raw); err != nil {
-			return err
-		}
-		if err := recordBackupRunStatusTimestamp(tx, entry.Event); err != nil {
-			return err
-		}
-		inserted = true
-		if err := tx.Bucket(outboxPendingBucket).Put(pendingKey(entry.Target, entry.EnqueuedAt, entry.Event.ID), nil); err != nil {
-			return err
-		}
-		if key := outboxCoordinateKey(entry.Target, entry.Event); key != nil {
-			if err := tx.Bucket(outboxCoordinatesBucket).Put(key, nil); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return false, fmt.Errorf("enqueue outbox entry %s: %w", entry.Event.ID.Hex(), err)
+	if err := entries.Put(entry.Event.ID[:], raw); err != nil {
+		return OutboxEntry{}, false, err
 	}
-	return inserted, nil
+	if err := recordBackupRunStatusTimestamp(tx, entry.Event); err != nil {
+		return OutboxEntry{}, false, err
+	}
+	if err := tx.Bucket(outboxPendingBucket).Put(pendingKey(entry.Target, entry.EnqueuedAt, entry.Event.ID), nil); err != nil {
+		return OutboxEntry{}, false, err
+	}
+	if key := outboxCoordinateKey(entry.Target, entry.Event); key != nil {
+		if err := tx.Bucket(outboxCoordinatesBucket).Put(key, nil); err != nil {
+			return OutboxEntry{}, false, err
+		}
+	}
+	return entry, true, nil
+}
+
+// TryDelivery excludes concurrent publication and queued-head commitment for
+// an entry across all publishers sharing this file, including App reloads.
+// Owners re-read durable state after acquiring it.
+func (o *Outbox) TryDelivery(id nostr.ID) (func(), bool) {
+	release, _ := o.tryDelivery(id)
+	return release, release != nil
+}
+
+// LockDelivery waits for the current owner, then acquires the same guard as
+// TryDelivery. Waiting is not a relay attempt and consumes no durable budget.
+// The caller must inspect fresh durable state; an old pending snapshot is not
+// authority to commit queued output after another owner has failed the row.
+func (o *Outbox) LockDelivery(ctx context.Context, id nostr.ID) (func(), error) {
+	for {
+		release, done := o.tryDelivery(id)
+		if release != nil {
+			return release, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-done:
+		}
+	}
+}
+
+func (o *Outbox) tryDelivery(id nostr.ID) (func(), <-chan struct{}) {
+	o.shared.deliveryMu.Lock()
+	defer o.shared.deliveryMu.Unlock()
+	if done := o.shared.delivering[id]; done != nil {
+		return nil, done
+	}
+	if o.shared.delivering == nil {
+		o.shared.delivering = make(map[nostr.ID]chan struct{})
+	}
+	done := make(chan struct{})
+	o.shared.delivering[id] = done
+	return func() {
+		o.shared.deliveryMu.Lock()
+		defer o.shared.deliveryMu.Unlock()
+		if o.shared.delivering[id] == done {
+			delete(o.shared.delivering, id)
+			close(done)
+		}
+	}, nil
 }
 
 // Get returns the entry for id, pending or settled (until pruned).
@@ -516,7 +607,10 @@ func (o *Outbox) GetDeliveryProof(id nostr.ID) (DeliveryProof, bool, error) {
 			return nil
 		}
 		found = true
-		return json.Unmarshal(raw, &proof)
+		if err := json.Unmarshal(raw, &proof); err != nil {
+			return fmt.Errorf("%w: %w", ErrDeliveryIntegrity, err)
+		}
+		return nil
 	})
 	if err != nil {
 		return DeliveryProof{}, false, fmt.Errorf("read outbox delivery proof %s: %w", id.Hex(), err)
@@ -528,6 +622,9 @@ func (o *Outbox) GetDeliveryProof(id nostr.ID) (DeliveryProof, bool, error) {
 // per-relay OK set. It never treats the current relay configuration as proof
 // that an earlier publication met quorum.
 func (p DeliveryProof) ValidFor(event nostr.Event, target string) bool {
+	if p.Lifecycle != nil && !p.Lifecycle.validFor(event, target) {
+		return false
+	}
 	if p.Target != target || p.Event.ID != event.ID || p.Event.PubKey != event.PubKey ||
 		p.Event.Sig != event.Sig || !event.CheckID() || !event.VerifySignature() ||
 		!p.Event.CheckID() || !p.Event.VerifySignature() ||
@@ -691,8 +788,16 @@ func (o *Outbox) commitRound(id nostr.ID, round OutboxRound, recordProof bool) (
 		return OutboxEntry{}, ErrReadOnly
 	}
 	var stored OutboxEntry
+	changed := false
 	err := o.shared.db.Update(func(tx *bbolt.Tx) error {
 		entries := tx.Bucket(outboxEntriesBucket)
+		beforeState := ""
+		proofs := tx.Bucket(outboxDeliveryProofsBucket)
+		beforeProof := bytes.Clone(proofs.Get(id[:]))
+		defer func() {
+			changed = beforeState != stored.State || !bytes.Equal(beforeProof, proofs.Get(id[:]))
+		}()
+
 		raw := entries.Get(id[:])
 		if raw == nil {
 			return fmt.Errorf("outbox entry %s not found", id.Hex())
@@ -700,6 +805,7 @@ func (o *Outbox) commitRound(id nostr.ID, round OutboxRound, recordProof bool) (
 		if err := json.Unmarshal(raw, &stored); err != nil {
 			return fmt.Errorf("decode outbox entry %s: %w", id.Hex(), err)
 		}
+		beforeState = stored.State
 		if !recordProof && isProofEligibleForRound(tx, stored.Event) {
 			return errors.New("canonical delivery rounds require the publisher path")
 		}
@@ -723,6 +829,7 @@ func (o *Outbox) commitRound(id nostr.ID, round OutboxRound, recordProof bool) (
 			stored.Policy = round.Policy
 		}
 		stored.LastError = round.Detail
+		stored.PublisherRoundCommitted = recordProof
 		switch round.State {
 		case "", OutboxPending:
 		case OutboxPublished, OutboxFailed:
@@ -755,20 +862,31 @@ func (o *Outbox) commitRound(id nostr.ID, round OutboxRound, recordProof bool) (
 	if err != nil {
 		return OutboxEntry{}, fmt.Errorf("commit outbox round for %s: %w", id.Hex(), err)
 	}
+	if changed {
+		o.shared.changes.emit(Change{Event: &stored.Event})
+	}
 	return stored, nil
 }
 
 func recordPublisherProof(tx *bbolt.Tx, entry OutboxEntry, round OutboxRound, at time.Time, publisherRound bool) error {
-	if !publisherRound || !round.Delivered || !isProofEligibleForRound(tx, entry.Event) {
+	if !publisherRound || !round.Delivered || entry.State == OutboxFailed || !isProofEligibleForRound(tx, entry.Event) {
 		return nil
 	}
 	proofs := tx.Bucket(outboxDeliveryProofsBucket)
 	if proofs.Get(entry.Event.ID[:]) != nil {
 		return nil
 	}
+	provenance, err := lifecycleProvenance(tx, entry.Event.ID)
+	if err != nil {
+		return err
+	}
+	if provenance != nil && provenance.Target != entry.Target {
+		return errors.New("lifecycle proof target conflict")
+	}
 	proofEntry := entry
 	proofEntry.Relays = round.Relays
 	proof, ok := canonicalDeliveryProof(proofEntry, round.Policy, at)
+	proof.Lifecycle = provenance
 	if !ok {
 		return fmt.Errorf("canonical event %s publisher round lacks verified target quorum", entry.Event.ID.Hex())
 	}
@@ -780,13 +898,14 @@ func recordPublisherProof(tx *bbolt.Tx, entry OutboxEntry, round OutboxRound, at
 }
 
 func isProofEligibleForRound(tx *bbolt.Tx, ev nostr.Event) bool {
-	return isProofEligibleEvent(ev) ||
+	bucket := tx.Bucket(lifecycleProvenanceBucket)
+	return (bucket != nil && bucket.Get(ev.ID[:]) != nil) || isProofEligibleEvent(ev) ||
 		(isBackupRunTerminalStatusEvent(ev) && tx.Bucket(backupRunStatusEventsBucket).Get([]byte(ev.ID.Hex())) != nil)
 }
 
 func canonicalDeliveryProof(entry OutboxEntry, policy DeliveryPolicy, at time.Time) (DeliveryProof, bool) {
 	ev := entry.Event
-	if !isProofEligibleEvent(ev) && !isBackupRunTerminalStatusEvent(ev) || !ev.CheckID() || !ev.VerifySignature() || outboxTag(ev.Tags, "d") == "" {
+	if !ev.CheckID() || !ev.VerifySignature() || outboxTag(ev.Tags, "d") == "" {
 		return DeliveryProof{}, false
 	}
 	relayOK := make(map[string]bool, len(policy.WriteRelays))
@@ -1133,7 +1252,14 @@ func (o *Outbox) Prune(publishedBefore, failedBefore time.Time) (int, error) {
 				}
 				var id nostr.ID
 				copy(id[:], key[8:])
-				pinned, err := backupRunAdmissionUnresolved(tx, id)
+				pinned, err := lifecycleUnproven(tx, id)
+				if err != nil {
+					return err
+				}
+				if pinned {
+					continue
+				}
+				pinned, err = backupRunAdmissionUnresolved(tx, id)
 				if err != nil {
 					return err
 				}
@@ -1207,6 +1333,13 @@ func (o *Outbox) PurgeEvents(match func(nostr.Event) bool) ([]nostr.ID, error) {
 		coordinates := tx.Bucket(outboxCoordinatesBucket)
 		for _, entry := range victims {
 			id := entry.Event.ID
+			pinned, err := lifecycleUnproven(tx, id)
+			if err != nil {
+				return err
+			}
+			if pinned {
+				return fmt.Errorf("outbox entry %s is pinned by an unproven lifecycle checkpoint", id.Hex())
+			}
 			if pinsIndexed {
 				pinned, err := backupRunAdmissionUnresolved(tx, id)
 				if err != nil {
@@ -1276,6 +1409,7 @@ func (o *Outbox) Retry(id nostr.ID) (OutboxEntry, error) {
 		entry.LastError = ""
 		entry.Rounds = 0
 		entry.Delivered = false
+		entry.PublisherRoundCommitted = false
 		entry.Relays = nil
 		encoded, err := json.Marshal(entry)
 		if err != nil {
@@ -1289,6 +1423,7 @@ func (o *Outbox) Retry(id nostr.ID) (OutboxEntry, error) {
 	if err != nil {
 		return OutboxEntry{}, fmt.Errorf("retry outbox entry %s: %w", id.Hex(), err)
 	}
+	o.shared.changes.emit(Change{Event: &entry.Event})
 	return entry, nil
 }
 
@@ -1298,6 +1433,7 @@ func (o *Outbox) RetryAllFailed() (int, error) {
 		return 0, ErrReadOnly
 	}
 	retried := 0
+	var events []nostr.Event
 	err := o.shared.db.Update(func(tx *bbolt.Tx) error {
 		entries := tx.Bucket(outboxEntriesBucket)
 		failedIdx := tx.Bucket(outboxFailedBucket)
@@ -1328,6 +1464,7 @@ func (o *Outbox) RetryAllFailed() (int, error) {
 			entry.LastError = ""
 			entry.Rounds = 0
 			entry.Delivered = false
+			entry.PublisherRoundCommitted = false
 			entry.Relays = nil
 			encoded, err := json.Marshal(entry)
 			if err != nil {
@@ -1340,11 +1477,15 @@ func (o *Outbox) RetryAllFailed() (int, error) {
 				return err
 			}
 			retried++
+			events = append(events, entry.Event)
 		}
 		return nil
 	})
 	if err != nil {
 		return 0, fmt.Errorf("retry all failed outbox entries: %w", err)
+	}
+	for i := range events {
+		o.shared.changes.emit(Change{Event: &events[i]})
 	}
 	return retried, nil
 }

@@ -53,7 +53,20 @@ Envelope (`bahia.confidential.aead.v1`):
 
 `service_inner` carries the fields members must never read — channel
 credentials (webhook URLs, signing secrets, API keys) — NIP-44-encrypted to
-the service key. Secret records carry no value at all: a store-backed secret
+the service key.
+
+The daemon's notification dispatcher resolves channels and delivery windows from
+verified service-authored local cp-state. It never falls back to SQL, including
+when canonical dependencies are unavailable. Channel and delivery-log writes use
+the signed outbox path; a pending log must be durable before a webhook is sent.
+The same encrypted window retains all pending/retrying IDs and payloads and the
+current mutation target. Count and byte pressure reclaim only terminal history;
+if protected records cannot fit, admission fails before publishing the new head
+or contacting the destination. Deletion cannot tombstone an unresolved window.
+The record family, coordinate and payload shape do not change, and no SQL cache
+or separate journal supplies missing attempts.
+
+Secret records carry no value at all: a store-backed secret
 holds a `credential_ref` to the [secret store](secret-store.md) in its AEAD
 layer. Members decrypt the AEAD layer (metadata) only; secret value reveal
 remains a ContextVM request (`services/secrets-reveal`) with permission

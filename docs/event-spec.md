@@ -359,7 +359,7 @@ service pubkey:
 | Runtime | `runtime-instance-health`, `route-canary`, `runtime-observation` | `runtime:recovery:…`, `runtime:maintenance:…`, `route:<svc>:<env>:<unit>:<host>` | health and canary public; observations protected |
 | Org and tenancy | `org-registry`, `org-member`, `org-invite`, `org-key-envelope` | `org:<id>`, keyed opaque member UUID, `org:invite:<org>:<id>` | OCK ciphertext |
 
-| Secrets, notifications | `secret-registry`, `notification-channel`, `notification-log` | secret and channel: bare opaque UUID; log is one latest-50 window per channel | OCK ciphertext |
+| Secrets, notifications | `secret-registry`, `notification-channel`, `notification-log` | secret and channel: bare opaque UUID; log is one active-preserving, at-most-50 window per channel | OCK ciphertext |
 | Payments | `payment-record` | per record | fleet-OCK ciphertext |
 | Adoption, Hive-CI | `adoption-binding`; `hiveci-policy`, `hiveci-result`, `hiveci-initiation`, `hiveci-release` | `adoption:binding:<svc>:<env>`; `hiveci:policy:<uuidv7>`, `hiveci:result:<event>`, `hiveci:initiation:<event>` | binding public; Hive-CI records fleet-OCK ciphertext |
 | Tools | `tool-provision-intent`, `tool-denylist`, `tool-profile` | `<prefix>:<id>` | fleet-OCK ciphertext |

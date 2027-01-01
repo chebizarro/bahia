@@ -656,7 +656,7 @@ func TestWebhookSender_NonOKStatus(t *testing.T) {
 	}
 }
 
-func TestWebhookSender_NonOKStatusIncludesBoundedBody(t *testing.T) {
+func TestWebhookSender_NonOKStatusDoesNotExposeResponseBody(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = io.WriteString(w, "upstream unavailable"+strings.Repeat("x", 64<<10)+"must be truncated")
@@ -667,8 +667,8 @@ func TestWebhookSender_NonOKStatusIncludesBoundedBody(t *testing.T) {
 	ch := &domain.NotificationChannel{Name: "error-hook", Config: map[string]any{"url": server.URL}}
 
 	err := sender.Send(context.Background(), ch, "test", map[string]any{})
-	if err == nil || !strings.Contains(err.Error(), "upstream unavailable") {
-		t.Fatalf("Send error = %v, want bounded response body", err)
+	if err == nil || err.Error() != "webhook returned 502" {
+		t.Fatalf("Send error = %v, want status without response body", err)
 	}
 	if strings.Contains(err.Error(), "must be truncated") {
 		t.Fatalf("Send error contains response body beyond limit")
@@ -771,10 +771,10 @@ func TestDispatcher_HydrationFailureRetries(t *testing.T) {
 	d := NewDispatcher(repo, zap.NewNop())
 	d.RegisterSender(domain.ChannelTypeWebhook, sender)
 
-	// First dispatch: hydration fails, silently dropped.
+	// First dispatch: hydration failure is explicit and remains retryable.
 	err := d.Dispatch(context.Background(), "test.event", map[string]any{"msg": "first"})
-	if err != nil {
-		t.Fatalf("expected no error on hydration failure dispatch, got: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "db down") {
+		t.Fatalf("expected hydration failure, got: %v", err)
 	}
 	// Sender should not have been called.
 	sender.mu.Lock()

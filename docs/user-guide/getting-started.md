@@ -13,13 +13,22 @@ This guide takes you from a fresh checkout to a first deployment.
 ```bash
 git clone https://github.com/openagentsinc/bahia.git
 cd bahia
+export NOSTRC_DIR=<nostrc-checkout-with-Signet-0.7.0-or-newer>
+export BAHIA_NOSTR_PRIVATE_KEY=<throwaway-64-hex-service-key>
+export BAHIA_NOSTR_AUTHORIZED_PUBKEYS=<comma-separated-operator-pubkeys>
+export PUBLIC_BAHIA_SERVICE_PUBKEYS=<matching-service-pubkey-hex>
+export DOCKER_SOCKET_GID=$(stat -c '%g' /var/run/docker.sock)
 docker compose up --build
 
 curl http://localhost:8080/health      # {"status":"ok", ...}
 open http://localhost:3000
 ```
 
-Compose starts the daemon (`:8080`), the relay sidecar (`:3334`), PostgreSQL (`:5432`), and the web app (`:3000`). The web container receives its bootstrap seed — the sidecar URL and the daemon's service pubkey — as `PUBLIC_BAHIA_BOOTSTRAP_RELAYS` and `PUBLIC_BAHIA_SERVICE_PUBKEYS` at container start.
+Compose starts the seeded dev Signet, daemon (`:8080`), relay sidecar (`:3334`)
+and web app (`:3000`), and PostgreSQL as a derived index the daemon waits for;
+see [Docker setup](../../DOCKER.md#derived-sql-index).
+This development stack exposes local ports and the host Docker socket; it is
+not a production deployment recipe. The web container receives its bootstrap seed — the sidecar URL and the daemon's service pubkey — as `PUBLIC_BAHIA_BOOTSTRAP_RELAYS` and `PUBLIC_BAHIA_SERVICE_PUBKEYS` at container start.
 
 ## Local build
 
@@ -34,6 +43,11 @@ If you run with PostgreSQL, create the database and apply the schema before the 
 ## Configuration
 
 The daemon reads `-config <file>` (YAML) and then environment variables prefixed `BAHIA_`. `BAHIA_<SECTION>_<FIELD>` maps to `section.field` (`BAHIA_DB_HOST` → `db.host`); use `__` for deeper nesting (`BAHIA_NOSTR__SIDECAR__ENABLED`).
+
+HTTP NIP-98 replay claims persist in the daemon outbox even without PostgreSQL.
+Preserve that ledger across restart; the DB-less topology supports one active
+daemon per service identity, not independent multi-host replay ledgers. See
+[authentication durability](../deployment.md#http-authentication-replay-durability).
 
 Outbound relay traffic uses bounded `nostr.outbound` admission. Its priority
 share reserves capacity for assistant checkpoints, session projections and
@@ -90,7 +104,14 @@ nostr:
     data_dir: "/var/lib/bahia/relay-sidecar"
 ```
 
-Everything a client can read or change goes through the relays, so the two values that matter most are `nostr.private_key` (the service identity) and the relay list. `nostr.authorized_pubkeys` names the fleet operators who may act outside any organization (policies, DNS, workers, ML, tool decisions, fleet rekeys, MCP over HTTP). See [Nostr Integration](nostr-integration.md#relays) for the full relay and sidecar reference, and each feature page for its own section (`adoption`, `direct_runtime_actions`, `dns`, `hiveci`, `llm`, `soul_factory`, `assistant`, `supervision`, `route_canaries`, `virtualization`).
+The Compose configuration keeps `nostr.local_store.path` and `outbox_path`
+under the dedicated `/var/lib/bahia/daemon` persistent volume. Preserve both
+files and their adjacent receipt journals, fences, containment markers and
+trust high-water ledger. They are not disposable caches; never delete volumes
+to resync or start another daemon with a separate receipt ledger. Binary
+installs must provision their own durable, writable state paths.
+
+Ordinary canonical reads and writes go through the relays, so the two values that matter most are `nostr.private_key` (the service identity) and the relay list. `nostr.authorized_pubkeys` names the fleet operators who may act outside any organization (policies, DNS, workers, ML, tool decisions, fleet rekeys, MCP over HTTP). See [Nostr Integration](nostr-integration.md#relays) for the full relay and sidecar reference, and each feature page for its own section (`adoption`, `direct_runtime_actions`, `dns`, `hiveci`, `llm`, `soul_factory`, `assistant`, `supervision`, `route_canaries`, `virtualization`).
 
 `nostr.service_id` and `nostr.operator_root_pubkey` enable trust-epoch
 verification. Both must be configured together; the root must be independent
@@ -136,6 +157,46 @@ described in the [runbook](../runbooks/signet-secret-store.md#system-credentials
 Serialized configuration (JSON, YAML, log fields) is a diagnostic view: credentials, private keys, bunker URIs, and auth headers are masked. Never save such a view back as the operational configuration.
 
 For OTLP/HTTP telemetry, set `telemetry.enabled: true`, `telemetry.otlp_protocol: http`, and `telemetry.otlp_endpoint` to the collector's HTTP endpoint (for example, `http://otel-collector:4318`). The default protocol remains gRPC when `otlp_protocol` is omitted. The collector sends material runtime-transition logs to VictoriaLogs and unit-state/transition metrics to VictoriaMetrics; configure 30-day retention in those backends. Telemetry uses the OTLP exporter, never the Nostr service key or relay transport.
+
+### LLM gateway administration
+
+`llm.gateways.<ref>.admin_credential` uses the Signet store above and pins a
+`credential_id` at an exact positive `version`. Its `key_id` selects exactly
+`SystemScope("gateway-admin", key_id)`: `bahia-system/gateway-admin/<key_id>`
+under `secret_store.signet.owner`, not a label prefix or tenant credential.
+
+```yaml
+llm:
+  enabled: false                 # this example does not enable provisioning
+  default_gateway_ref: fleet
+  gateways:
+    fleet:
+      type: http
+      base_url: https://gateway-admin.example
+      timeout: 10s
+      admin_credential:
+        key_id: fleet            # exact label: bahia-system/gateway-admin/fleet
+        credential_id: cred_<64 lowercase hex>
+        version: 1
+```
+
+The offline ownership CLI also requires an explicit `nostr.public_key` pin,
+even with a local signer, and a requester key distinct from that service
+identity; it never opens the service signer to derive a missing pin. Canonical
+administration has no static `auth_token`, `auth_token_file`, latest-version or
+unauthenticated fallback. The operator must provision the actual credential and
+owner-wide requester delivery grant; configuration does not grant authority.
+The HTTP manager implements authenticated `GET /api/v1/namespace` with fresh
+Signet resolution and the same lease, timeout, redirect, redaction and response-size
+bounds as route operations. It requires a backend-issued physical identity,
+`complete: true` and a full explicit `routes` array including unmanaged aliases.
+Unsupported, malformed or partial evidence is refused, never treated as empty.
+**Production provisioning still requires deployment and acceptance** of the
+approved pinned LiteLLM extension and compatible companion, actual credential
+grants, and effective public-model/path observation. These credentials alone do
+not make it operational. See [gateway credentials](features/llm-routes.md#gateway-credentials),
+[ownership prerequisites](../runbooks/llm-gateway-ownership.md), and the
+[configuration example](../../config.yaml).
 
 ## Your first deployment
 

@@ -210,14 +210,18 @@ const (
 // inline publish is already delivering); nextAt is guarded by
 // Publisher.deliveriesMu.
 type outboxDelivery struct {
-	mu        sync.Mutex
-	event     nostr.Event
-	ledger    deliveryLedger
-	relays    map[string]*relayDeliveryState
-	rounds    int
-	backoff   *Backoff
-	settled   bool
-	delivered bool
+	// relayFirstDone is immutable once tracked. The relay-first owner closes
+	// it only after its complete receipt/head outcome is in lastReport.
+	relayFirstDone chan struct{}
+	lastReport     deliveryReport
+	mu             sync.Mutex
+	event          nostr.Event
+	ledger         deliveryLedger
+	relays         map[string]*relayDeliveryState
+	rounds         int
+	backoff        *Backoff
+	settled        bool
+	delivered      bool
 	// policy is pinned for a PublishBeforeCommit round that reached quorum
 	// before its event was admitted to the outbox.
 	policy localstore.DeliveryPolicy
@@ -308,6 +312,21 @@ func (p *Publisher) trackDelivery(ev nostr.Event, rounds int) (d *outboxDelivery
 	return d, true
 }
 
+// trackStoredDelivery is shared by inline admission and runner discovery.
+// Hydration happens before publishing the new tracker to either caller.
+func (p *Publisher) trackStoredDelivery(entry localstore.OutboxEntry) (d *outboxDelivery, created bool) {
+	p.deliveriesMu.Lock()
+	defer p.deliveriesMu.Unlock()
+	id := entry.Event.ID.Hex()
+	if existing := p.deliveries[id]; existing != nil {
+		return existing, false
+	}
+	d = p.newDelivery(entry.Event, entry.Rounds)
+	d.restore(entry)
+	p.deliveries[id] = d
+	return d, true
+}
+
 func (p *Publisher) isTracked(id string) bool {
 	p.deliveriesMu.Lock()
 	defer p.deliveriesMu.Unlock()
@@ -386,8 +405,52 @@ func (p *Publisher) requiredAcceptances(configured int) int {
 // per-relay state, and is rescheduled about a second out (jittered). Admission
 // refusal is back-pressure, never an abandonment, so a kill switch or an open
 // circuit leaves entries pending for as long as it lasts.
-func (p *Publisher) deliverRound(ctx context.Context, d *outboxDelivery) deliveryReport {
+func (p *Publisher) deliverRound(ctx context.Context, d *outboxDelivery) (report deliveryReport) {
+	defer func() { d.lastReport = report }()
 	eventID := d.event.ID.Hex()
+	if d.ledger == ledgerLocal {
+		release, acquired := p.localOutbox.TryDelivery(d.event.ID)
+		if !acquired {
+			if !d.callerWaiting {
+				p.scheduleDelivery(d, p.now().Add(admissionRetryDelay()))
+				return deliveryReport{admissionRefused: true, err: errors.New("delivery round already in flight; no queued acknowledgment")}
+			}
+			report = p.joinLocalDelivery(ctx, d.event)
+			d.settled = report.settled
+			d.delivered = report.delivered
+			if !d.settled {
+				p.scheduleDelivery(d, p.now().Add(d.backoff.Next()))
+			}
+			return report
+		}
+		defer release()
+		entry, ok, err := p.localOutbox.Get(d.event.ID)
+		if err != nil {
+			p.scheduleDelivery(d, p.now().Add(d.backoff.Next()))
+			p.logger.Warn("outbox delivery hydration failed", zap.String("event_id", eventID), zap.Error(err))
+			return deliveryReport{err: err}
+		}
+		if !ok {
+			err = fmt.Errorf("%w: outbox delivery entry is absent for %s", localstore.ErrDeliveryIntegrity, eventID)
+		} else {
+			err = p.validateOwnEntry(entry, d.event)
+			if err == nil && entry.Delivered && entry.State != localstore.OutboxFailed {
+				err = p.verifyOwnDelivery(entry)
+			}
+		}
+		if err != nil {
+			p.scheduleDelivery(d, deliveryUnscheduled)
+			p.logger.Warn("outbox delivery integrity hold", zap.String("event_id", eventID), zap.Error(err))
+			return deliveryReport{err: err}
+		}
+		if entry.State != localstore.OutboxFailed {
+			if err := p.prepareOwnEvent(entry.Event); err != nil {
+				p.scheduleDelivery(d, p.now().Add(d.backoff.Next()))
+				return deliveryReport{err: err}
+			}
+		}
+		d.restore(entry)
+	}
 	configured := normalizeRelayURLs(p.relayURLs())
 	required := p.requiredAcceptances(len(configured))
 	if d.settled {
@@ -397,6 +460,19 @@ func (p *Publisher) deliverRound(ctx context.Context, d *outboxDelivery) deliver
 			// about to be forgotten); a caller that raced in must not read
 			// that as success.
 			report.err = &PublishAbandonedError{EventID: eventID, Accepted: report.accepted, Required: required, Detail: d.failureDetail(configured)}
+		}
+		if d.delivered {
+			if err := p.keepOwnEvent(d.event); err != nil {
+				report.err = err
+				report.settled = false
+				d.settled = false
+				p.scheduleDelivery(d, p.now().Add(d.backoff.Next()))
+			} else {
+				d.quorumReached.Store(true)
+				p.clearOwnEventUndelivered(d.event)
+			}
+		} else if d.event.Kind.IsAddressable() || d.event.Kind.IsReplaceable() {
+			report.err = errors.Join(report.err, p.forgetOwnEvent(d.event))
 		}
 		return report
 	}
@@ -467,7 +543,7 @@ func (p *Publisher) deliverRound(ctx context.Context, d *outboxDelivery) deliver
 		detail = joinDetail(callErr.Error(), detail)
 	}
 
-	report := deliveryReport{
+	report = deliveryReport{
 		detail:           detail,
 		results:          results,
 		accepted:         accepted,
@@ -496,16 +572,23 @@ func (p *Publisher) deliverRound(ctx context.Context, d *outboxDelivery) deliver
 		p.logger.Warn("failed to persist nostr publish state", zap.String("event_id", eventID), zap.Error(persistErr))
 		settled = false
 		report.settled = false
-		if !delivered {
-			report.err = fmt.Errorf("%w; %v", report.err, persistErr)
-		}
+		report.err = fmt.Errorf("persist publisher round: %w", persistErr)
 	} else if settled && !delivered {
 		// The row is durably failed: report abandonment, not "queued".
 		report.err = &PublishAbandonedError{EventID: eventID, Accepted: accepted, Required: required, Detail: detail}
 	}
+	if persistErr == nil && (delivered || (d.callerWaiting && !settled)) {
+		if err := p.keepOwnEvent(d.event); err != nil {
+			p.logger.Warn("failed to commit canonical publish head", zap.String("event_id", eventID), zap.Error(err))
+			report.err = err
+			report.settled = false
+			settled = false
+			persistErr = err
+		}
+	}
 	d.settled = settled
-	d.delivered = delivered
-	if delivered {
+	d.delivered = delivered && persistErr == nil
+	if delivered && persistErr == nil {
 		d.quorumReached.Store(true)
 	}
 	if persistErr == nil && delivered && !d.reportedDelivered {
@@ -518,11 +601,20 @@ func (p *Publisher) deliverRound(ctx context.Context, d *outboxDelivery) deliver
 	case settled:
 		if !delivered {
 			// The entry is now durably failed; tell the owner of the content.
-			if d.callerWaiting {
+			committed := false
+			ownCoordinate := p.ownEvents != nil && (d.event.Kind.IsAddressable() || d.event.Kind.IsReplaceable())
+			if ownCoordinate {
+				var err error
+				committed, err = p.ownEvents.OwnEventCommitted(d.event)
+				if err != nil {
+					report.err = errors.Join(report.err, err)
+				}
+			}
+			if !committed && (d.callerWaiting || ownCoordinate) {
 				// The caller learns of the abandonment from this round's
 				// error and does not commit the operation: the event is not
 				// the daemon's output.
-				p.forgetOwnEvent(d.event)
+				report.err = errors.Join(report.err, p.forgetOwnEvent(d.event))
 			} else {
 				// The caller was told the event was queued: keep it as the
 				// daemon's committed state and flag its coordinate.
@@ -663,6 +755,11 @@ func (d *outboxDelivery) relayDeliveries() map[string]localstore.RelayDelivery {
 func (d *outboxDelivery) restore(entry localstore.OutboxEntry) {
 	d.ledger = ledgerLocal
 	d.rounds = entry.Rounds
+	d.delivered = entry.State != localstore.OutboxFailed && entry.Delivered
+	d.settled = entry.State != localstore.OutboxPending
+	d.policy = entry.Policy
+	d.quorumReached.Store(d.delivered && entry.PublisherRoundCommitted)
+	d.relays = make(map[string]*relayDeliveryState, len(entry.Relays))
 	for url, state := range entry.Relays {
 		d.relays[url] = &relayDeliveryState{accepted: state.Accepted, rejected: state.Rejected, lastErr: state.LastError, seenDialFailure: state.SeenDialFailure}
 	}
@@ -823,11 +920,10 @@ func (p *Publisher) discoverLocal(ctx context.Context) (bool, error) {
 		if p.trackedCount() >= maxDiscoveredDeliveries {
 			return false, nil
 		}
-		d, created := p.trackDelivery(entry.Event, entry.Rounds)
+		d, created := p.trackStoredDelivery(entry)
 		if !created || !d.mu.TryLock() {
 			continue
 		}
-		d.restore(entry)
 		report := p.deliverRound(ctx, d)
 		settled := d.settled
 		d.mu.Unlock()

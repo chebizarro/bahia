@@ -34,6 +34,8 @@ func (r *supervisorTestRuntime) Run(ctx context.Context) error {
 	return nil
 }
 
+func (r *supervisorTestRuntime) RetryTrustEpochAcknowledgment() {}
+
 func (r *supervisorTestRuntime) Close() error { return nil }
 
 // signerLedger opens fake service signers and records every open and close.

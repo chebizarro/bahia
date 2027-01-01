@@ -52,9 +52,56 @@ production; never export its private key. Pin the same public key in
 may use `method: nip55l` (and its `nip55l` settings) instead. Do not combine
 `ack_signer` with the legacy `ack_private_key_file`, which is retained only
 for local development. The sidecar readiness output reports `ack_signer` as
-`configured`, `unavailable`, or `ok`; an unavailable signer keeps the
-acknowledgment absent and degrades readiness until an epoch observation wakes
-another attempt. Do not put bunker URLs or client secrets in argv or logs.
+`configured`, `unavailable`, or `ok`. A signer or local publication failure
+degrades readiness; a publication error can leave a durably stored
+acknowledgment even when its result was uncertain. Do not put bunker URLs or
+client secrets in argv or logs.
+
+### Retry the sidecar acknowledgment locally
+
+After restoring the configured NIP-46/NIP-55L signer, send `SIGUSR1` to the
+**bahia-relay process**, not the daemon or a container supervisor:
+
+```bash
+# Use the PID recorded by your sidecar service manager, in its PID namespace.
+kill -USR1 "$SIDECAR_PID"
+```
+
+This is local administration authorized by the operating system's signal
+permissions, not a remote user feature. Run the sidecar under its own dedicated
+service account: only that account and root/privileged administrators may send
+this control signal. Do not share its UID with untrusted workloads or grant
+other workloads signal privileges (such as Linux `CAP_KILL`). The application
+does not authenticate a separate operator identity from the signal; OS isolation
+is the authorization boundary. A deployment that cannot enforce that boundary
+must not expose process control to untrusted callers.
+
+The signal coalesces one retry in the existing worker. It does not reload
+configuration (`SIGHUP`), restart the process, poll signer health, scan relay
+history, or clear poisoned trust. The worker reads the current nonpoisoned head,
+reopens a failed signer session, verifies its configured public-key pin, and
+reuses an existing valid acknowledgment for that exact head and authority.
+Otherwise it signs and inserts one acknowledgment through the sidecar's normal
+relay admission/persistence path. Repeated signals do not sign replacement
+receipts for an already acknowledged head. A head change during signing cannot
+make readiness report the new head acknowledged. Shutdown cancels in-flight
+open/sign work and closes the signer session.
+
+Inspect the sidecar's `/ready` output after the attempt: `ack_signer: ok` means
+current-head evidence is retained locally and the signer health check succeeds;
+`configured` means no completed current-head acknowledgment, and `unavailable`
+requires checking signer custody/connectivity, the public-key pin, protected
+state, and trust-epoch integrity before another explicit retry. Missing signer
+configuration still requires a configuration reload or restart. Poisoned trust
+requires evidence repair under the recovery procedure; `SIGUSR1` never resets
+it or changes bootstrap authorization.
+
+Local success is **not** controlled-relay quorum or fleet recovery acceptance.
+Verify the exact current-head receipt using the recovery reader on every
+required controlled relay; a mirror backlog or disconnected external relay can
+still leave remote evidence missing. There is no new REST endpoint or remote
+intent for this operation. On systems without Unix `SIGUSR1`, this process
+control action is unavailable.
 
 `accepted_event_ids` is an operator-reviewed allowlist from pre-compromise evidence, not an automatic trust decision based on old-key signatures or timestamps. The inventory scans old-key events on every cleanup relay through bounded, overlapping `until` pages and a final empty verification page, then merges the local store. EOSE closes one page, not the full audit. The ledger and signed receipt record each relay's page count, unique ID count, covered timestamp range, page limit, advertised NIP-11 limit, and final-empty termination proof. The signed receipt identifies relays by URL digest, not URL. Event IDs are deduplicated; a reviewed ID absent from the scan and local store gets a direct by-ID relay fetch before the engine reports a count and sample of missing IDs and refuses completion. A timestamp boundary that cannot be paged without a possible gap remains incomplete. The approved inventory digest is SHA-256 of the newline-joined, lexicographically sorted approved IDs. An empty reviewed list is represented by `accepted_event_ids: []`.
 

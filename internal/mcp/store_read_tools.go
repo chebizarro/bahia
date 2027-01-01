@@ -201,6 +201,10 @@ func (s *Server) callStoreReadTool(ctx context.Context, name string, args map[st
 		return nil, false
 	}
 	if err != nil {
+		if name == "bahia_list_secrets" {
+			// Decoder and decryptor errors can contain protected record contents.
+			return errorResult("failed to read secret metadata"), true
+		}
 		return errorResult(err.Error()), true
 	}
 	return result, true

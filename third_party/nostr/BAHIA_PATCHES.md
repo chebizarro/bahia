@@ -6,6 +6,26 @@ wired in via `replace fiatjaf.com/nostr => ./third_party/nostr` in the root
 `go.mod`. `libsecp256k1/` is excluded by the module's own `.gitignore`; it is
 only compiled under the `libsecp256k1` build tag, which Bahia does not use.
 
+## Atomic coordinate-head installation (bahia-zcvjg)
+
+`eventstore/boltdb/mutate.go` adds `BoltBackend.ReplaceEventAtomic`: the exact
+superseded event IDs, replacement bytes, backend indexes and caller metadata
+commit in one bbolt transaction. A callback or persistence error restores all
+predecessor data. This additive primitive leaves `ReplaceEvent`, wire kinds,
+event encoding and relay behavior unchanged. The caller must serialize
+coordinate selection with all writes; Bahia's `boltcoord.ReplaceAtomic` does
+so under the local store's shared write lock and includes its extended tag
+indexes and own-publication disposition in the transaction.
+
+This prevents an inline-refused coordinate candidate from destroying an accepted
+head, including failures after replacement has begun. Reapply this primitive
+when re-vendoring. Test this separate module explicitly:
+
+```sh
+go test ./eventstore/boltdb -run TestReplaceEventAtomic -count=1
+go test -race ./eventstore/boltdb -run TestReplaceEventAtomic -count=1
+```
+
 ## Library logging defaults (bahia-ooqwr)
 
 `log.go` defaults `InfoLogger` and `DebugLogger` to `io.Discard`, rather than

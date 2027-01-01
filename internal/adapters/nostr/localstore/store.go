@@ -121,6 +121,7 @@ func (s *Store) ObserveRejected(ev nostr.Event) error {
 }
 
 type sharedStore struct {
+	changes changeListeners
 	path    string
 	backend *boltdb.BoltBackend
 	refs    int
@@ -231,7 +232,13 @@ func (s *Store) backend() *boltdb.BoltBackend { return s.shared.backend }
 // events it names: `e` references, and every version of an `a` coordinate up
 // to the request's created_at. Ephemeral events are never stored and always
 // count as new. The caller is expected to have verified the event.
-func (s *Store) SaveEvent(ev nostr.Event) (bool, error) {
+func (s *Store) SaveEvent(ev nostr.Event) (stored bool, err error) {
+	defer func() {
+		if err == nil && stored && !ev.Kind.IsEphemeral() {
+			s.shared.changes.emit(Change{Event: &ev})
+		}
+	}()
+
 	s.admissionMu.RLock()
 	judge := s.admission
 	s.admissionMu.RUnlock()
@@ -245,6 +252,11 @@ func (s *Store) SaveEvent(ev nostr.Event) (bool, error) {
 	}
 	s.shared.saveMu.Lock()
 	defer s.shared.saveMu.Unlock()
+	if blocked, err := s.ownEventBlocked(ev.ID); err != nil {
+		return false, err
+	} else if blocked {
+		return false, nil
+	}
 	if s.hasLocked(ev.ID) {
 		return false, nil
 	}

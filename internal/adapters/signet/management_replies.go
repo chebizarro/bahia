@@ -12,7 +12,6 @@ import (
 
 	"fiatjaf.com/nostr"
 	nostrpool "github.com/openagentsinc/bahia/internal/adapters/nostr"
-	"github.com/openagentsinc/bahia/internal/nostrout"
 )
 
 type managementReply struct {
@@ -21,32 +20,38 @@ type managementReply struct {
 }
 
 // managementReplyStream owns one reply REQ and its JSON-RPC waiters for one
-// provisioner bunker connection. The relay pool handles per-relay reconnects;
+// management identity connection. The relay pool handles per-relay reconnects;
 // this supervisor reopens the REQ if every relay ends it.
 type managementReplyStream struct {
 	pool        *nostrpool.RelayPool
-	bunker      *nostrout.Bunker
+	identity    managementIdentity
 	signetPK    nostr.PubKey
 	provisioner nostr.PubKey
 	logger      *zap.Logger
 	cancel      context.CancelFunc
 	done        chan struct{}
 
-	mu      sync.Mutex
-	pending map[string]chan managementReply
-	ready   chan struct{}
-	subErr  error
-	seen    map[string]struct{} // event-id dedupe across REQ reopens
+	mu       sync.Mutex
+	pending  map[string]chan managementReply
+	ready    chan struct{}
+	subErr   error
+	seen     map[string]struct{} // event-id dedupe across REQ reopens
+	strict   bool                // admission clients freeze on bounded-history exhaustion or malformed authenticated replies
+	answered bool                // one accepted reply for the sole strict pending correlation
 }
 
-func newManagementReplyStream(ctx context.Context, pool *nostrpool.RelayPool, bunker *nostrout.Bunker, signetPK, provisioner nostr.PubKey, logger *zap.Logger) *managementReplyStream {
+func newManagementReplyStream(ctx context.Context, pool *nostrpool.RelayPool, identity managementIdentity, signetPK, provisioner nostr.PubKey, logger *zap.Logger) *managementReplyStream {
+	return newManagementReplyStreamWithLimits(ctx, pool, identity, signetPK, provisioner, logger, false)
+}
+
+func newManagementReplyStreamWithLimits(ctx context.Context, pool *nostrpool.RelayPool, identity managementIdentity, signetPK, provisioner nostr.PubKey, logger *zap.Logger, strict bool) *managementReplyStream {
 	ctx, cancel := context.WithCancel(ctx)
 	s := &managementReplyStream{
-		pool: pool, bunker: bunker, signetPK: signetPK, provisioner: provisioner,
+		pool: pool, identity: identity, signetPK: signetPK, provisioner: provisioner,
 		logger: logger, cancel: cancel, done: make(chan struct{}),
 		pending: make(map[string]chan managementReply),
 		ready:   make(chan struct{}), subErr: errors.New("waiting for Signet reply EOSE"),
-		seen: make(map[string]struct{}),
+		seen: make(map[string]struct{}), strict: strict,
 	}
 	go s.supervise(ctx)
 	return s
@@ -62,7 +67,14 @@ func (s *managementReplyStream) register(ctx context.Context, id string) (<-chan
 		s.mu.Lock()
 		ready := s.ready
 		if s.subErr == nil {
+			if _, exists := s.pending[id]; exists || s.strict && len(s.pending) >= 1 {
+				s.mu.Unlock()
+				return nil, nil, errors.New("Signet management exchange capacity exhausted")
+			}
 			ch := make(chan managementReply, 1)
+			if s.strict {
+				s.answered = false
+			}
 			s.pending[id] = ch
 			s.mu.Unlock()
 			return ch, func() {
@@ -117,6 +129,9 @@ func (s *managementReplyStream) supervise(ctx context.Context) {
 			return
 		}
 		s.setDown(err)
+		if errors.Is(err, errAdmissionJSON) {
+			return
+		}
 		s.logger.Warn("Signet management reply subscription ended; reconnecting", zap.Error(err), zap.Duration("backoff", backoff))
 
 		if caughtUp {
@@ -161,11 +176,14 @@ func (s *managementReplyStream) readReplies(ctx context.Context) (caughtUp bool,
 				}
 				return caughtUp, errors.New("signet management reply subscription closed")
 			}
-			if !s.markSeen(ev.ID.Hex()) {
+			resp, fresh, err := s.admitReply(ctx, ev)
+			if err != nil {
+				if s.strict && errors.Is(err, errAdmissionJSON) {
+					return caughtUp, err
+				}
 				continue
 			}
-			resp, err := s.openReply(ctx, ev)
-			if err != nil {
+			if !fresh {
 				continue
 			}
 			s.mu.Lock()
@@ -188,14 +206,59 @@ func (s *managementReplyStream) readReplies(ctx context.Context) (caughtUp bool,
 	}
 }
 
-func (s *managementReplyStream) markSeen(id string) bool {
+// admitReply retains at most one authenticated reply for each live strict
+// correlation. Foreign, unsolicited and rewrapped duplicate replies cannot
+// consume the history capacity reserved for finishing admitted work.
+func (s *managementReplyStream) admitReply(ctx context.Context, ev *nostr.Event) (signetJSONRPCResponse, bool, error) {
+	var none signetJSONRPCResponse
+	if s.strict {
+		s.mu.Lock()
+		_, seen := s.seen[ev.ID.Hex()]
+		answered := s.answered
+		s.mu.Unlock()
+		if seen || answered {
+			return none, false, nil
+		}
+	} else {
+		fresh, err := s.markSeen(ev.ID.Hex())
+		if err != nil || !fresh {
+			return none, false, err
+		}
+	}
+	resp, err := s.openReply(ctx, ev)
+	if err != nil {
+		return none, false, err
+	}
+	if s.strict {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.pending[resp.ID] == nil || s.answered {
+			return resp, false, nil
+		}
+		fresh, err := s.markSeenLocked(ev.ID.Hex())
+		if fresh && err == nil {
+			s.answered = true
+		}
+		return resp, fresh, err
+	}
+	return resp, true, nil
+}
+
+func (s *managementReplyStream) markSeen(id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.markSeenLocked(id)
+}
+
+func (s *managementReplyStream) markSeenLocked(id string) (bool, error) {
 	if _, exists := s.seen[id]; exists {
-		return false
+		return false, nil
+	}
+	if s.strict && len(s.seen) >= admissionMaxExchanges {
+		return false, errAdmissionJSON
 	}
 	s.seen[id] = struct{}{}
-	return true
+	return true, nil
 }
 
 func (s *managementReplyStream) plausibleReply(ev *nostr.Event) bool {
@@ -213,7 +276,7 @@ func (s *managementReplyStream) plausibleReply(ev *nostr.Event) bool {
 
 func (s *managementReplyStream) openReply(ctx context.Context, gift *nostr.Event) (signetJSONRPCResponse, error) {
 	var none signetJSONRPCResponse
-	sealJSON, err := s.bunker.NIP44Decrypt(ctx, gift.PubKey, gift.Content)
+	sealJSON, err := s.identity.NIP44Decrypt(ctx, gift.PubKey, gift.Content)
 	if err != nil {
 		return none, err
 	}
@@ -224,7 +287,7 @@ func (s *managementReplyStream) openReply(ctx context.Context, gift *nostr.Event
 	if seal.Kind != nostr.KindSeal || seal.PubKey != s.signetPK || !seal.CheckID() || !seal.VerifySignature() {
 		return none, errors.New("signet management seal is invalid")
 	}
-	rumorJSON, err := s.bunker.NIP44Decrypt(ctx, seal.PubKey, seal.Content)
+	rumorJSON, err := s.identity.NIP44Decrypt(ctx, seal.PubKey, seal.Content)
 	if err != nil {
 		return none, err
 	}
@@ -245,6 +308,12 @@ func (s *managementReplyStream) openReply(ctx context.Context, gift *nostr.Event
 		return none, errors.New("signet management rumor has no recipient")
 	}
 	var resp signetJSONRPCResponse
+	if s.strict {
+		if err := decodeAdmissionResponse([]byte(rumor.Content), &resp); err != nil {
+			return none, errAdmissionJSON
+		}
+		return resp, nil
+	}
 	if err := json.Unmarshal([]byte(rumor.Content), &resp); err != nil {
 		return none, err
 	}

@@ -27,16 +27,12 @@ func (s *Server) legacyCallTool(ctx context.Context, name string, args map[strin
 		return s.handleGetEnvironment(ctx, args)
 	case "bahia_get_deployment_status":
 		return s.handleGetDeploymentStatus(ctx, args)
-	case "bahia_llm_list_routes":
-		return s.handleLLMListRoutes(ctx, args)
 	case "bahia_list_artifacts":
 		return s.handleListArtifacts(ctx, args)
 	case "bahia_get_artifact":
 		return s.handleGetArtifact(ctx, args)
 	case "bahia_list_builds":
 		return s.handleListBuilds(ctx, args)
-	case "bahia_get_build":
-		return s.handleGetBuild(ctx, args)
 	case "bahia_list_states":
 		return s.handleListStates(ctx, args)
 	case "bahia_list_drifted":
@@ -47,8 +43,6 @@ func (s *Server) legacyCallTool(ctx context.Context, name string, args map[strin
 		return s.handleListRuns(ctx, args)
 	case "bahia_get_run":
 		return s.handleGetRun(ctx, args)
-	case "bahia_list_secrets":
-		return s.handleListSecrets(ctx, args)
 	case "bahia_list_workers":
 		return s.handleListWorkers(ctx, args)
 	case "bahia_get_worker":

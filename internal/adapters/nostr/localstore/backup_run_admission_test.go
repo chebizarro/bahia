@@ -311,6 +311,41 @@ func TestBackupRunAdmissionRequiresQuorumAndRetainsACKAfterPrune(t *testing.T) {
 	require.True(t, prior.Delivered)
 }
 
+func TestBackupRunAdmissionRejectsCallerPublisherRoundMarker(t *testing.T) {
+	outbox, _ := openTempOutbox(t)
+	coordinate := "backup-run:" + uuid.NewString()
+	actor := nostr.Generate().Public().Hex()
+	requestID := nostr.Generate().Public().Hex()
+	event := signed(t, nostr.Generate(), nostr.Kind(kinds.CASControlState), nostr.Now(), nostr.Tags{
+		{"d", coordinate}, {"t", kinds.CPStateTopicBackupRun},
+		{"legacy_kind", strconv.Itoa(kinds.BackupRunState)}, {"deleted", "false"},
+	}, `{"deleted":false}`)
+	entry := OutboxEntry{Event: event, Target: "control-plane", PublisherRoundCommitted: true}
+	_, inserted, err := outbox.EnqueueBackupRun(entry, "intent-marker", coordinate, requestID, actor)
+	require.ErrorContains(t, err, "canonical run-state")
+	require.False(t, inserted)
+	_, found, err := outbox.Get(event.ID)
+	require.NoError(t, err)
+	require.False(t, found, "rejected provenance must not persist an outbox row")
+	admission, err := outbox.GetBackupRunAdmission("intent-marker", coordinate, requestID)
+	require.NoError(t, err)
+	require.Nil(t, admission, "rejected provenance must not reserve admission keys")
+
+	entry.PublisherRoundCommitted = false
+	_, inserted, err = outbox.EnqueueBackupRun(entry, "intent-marker", coordinate, requestID, actor)
+	require.NoError(t, err)
+	require.True(t, inserted, "rejection must leave the exact request eligible for clean admission")
+	stored, found, err := outbox.Get(event.ID)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, OutboxPending, stored.State)
+	require.False(t, stored.Delivered)
+	require.False(t, stored.PublisherRoundCommitted)
+	_, found, err = outbox.GetDeliveryProof(event.ID)
+	require.NoError(t, err)
+	require.False(t, found, "admission cannot establish relay delivery proof")
+}
+
 func TestBackupRunAdmissionRejectsWrongEnvelopeWithoutMutation(t *testing.T) {
 	outbox, err := OpenOutbox(filepath.Join(t.TempDir(), "outbox.db"))
 	require.NoError(t, err)

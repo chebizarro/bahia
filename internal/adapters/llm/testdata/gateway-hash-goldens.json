@@ -1,0 +1,83 @@
+[
+  {
+    "name": "minimal",
+    "spec": {
+      "route_name": "chat",
+      "public_model": "public",
+      "target_url": "https://backend.example/"
+    },
+    "canonical_json": "{\"route_name\":\"chat\",\"public_model\":\"public\",\"path\":\"/v1/models/chat\",\"target_url\":\"https://backend.example\"}",
+    "sha256": "1a4cf3e65fcf762fc550998472637275c24c1152904d8ab368a43218561c5bf0"
+  },
+  {
+    "name": "empty-optional",
+    "spec": {
+      "route_name": " chat ",
+      "public_model": " public ",
+      "target_url": " https://backend.example/// "
+    },
+    "canonical_json": "{\"route_name\":\"chat\",\"public_model\":\"public\",\"path\":\"/v1/models/chat\",\"target_url\":\"https://backend.example\"}",
+    "sha256": "1a4cf3e65fcf762fc550998472637275c24c1152904d8ab368a43218561c5bf0"
+  },
+  {
+    "name": "headers-and-path",
+    "spec": {
+      "route_name": "r",
+      "public_model": "m",
+      "path": " custom/path ",
+      "target_url": "https://backend.example/v1/",
+      "timeout_seconds": 30,
+      "headers": {
+        " X-Zeta ": " a ",
+        "Authorization": "Bearer sample",
+        "x-alpha": "b"
+      }
+    },
+    "canonical_json": "{\"route_name\":\"r\",\"public_model\":\"m\",\"path\":\"/custom/path\",\"target_url\":\"https://backend.example/v1\",\"timeout_seconds\":30,\"headers\":[[\"authorization\",\"Bearer sample\"],[\"x-alpha\",\"b\"],[\"x-zeta\",\" a \"]]}",
+    "sha256": "1e7c8b195140febbe4a4c45706fe68079bb4a8891174d5aa7b44becd82c3540f"
+  },
+  {
+    "name": "unicode-html-nested",
+    "spec": {
+      "route_name": "música",
+      "public_model": "模型\u003c\u0026\u003e",
+      "path": "/路径",
+      "target_url": "https://backend.example",
+      "metadata": {
+        "a": {
+          "first": 1,
+          "second": 2
+        },
+        "z": [
+          "\u003ctag\u003e\u0026",
+          true,
+          null,
+          {
+            "a": "quote\"slash\\\n",
+            "β": "line\u2028para\u2029"
+          }
+        ]
+      }
+    },
+    "canonical_json": "{\"route_name\":\"música\",\"public_model\":\"模型\\u003c\\u0026\\u003e\",\"path\":\"/路径\",\"target_url\":\"https://backend.example\",\"metadata\":{\"a\":{\"first\":1,\"second\":2},\"z\":[\"\\u003ctag\\u003e\\u0026\",true,null,{\"a\":\"quote\\\"slash\\\\\\n\",\"β\":\"line\\u2028para\\u2029\"}]}}",
+    "sha256": "466f82c8f7e3ecb1963b3a759af46905a9dab80e558133fe96b48b4a661f9082"
+  },
+  {
+    "name": "numbers",
+    "spec": {
+      "route_name": "n",
+      "public_model": "n",
+      "target_url": "https://backend.example",
+      "metadata": {
+        "decimal": 1.25,
+        "fixed": 0.000001,
+        "integer": 1234567,
+        "large": 1e+21,
+        "negative": -2.5,
+        "small": 1e-7
+      }
+    },
+    "canonical_json": "{\"route_name\":\"n\",\"public_model\":\"n\",\"path\":\"/v1/models/n\",\"target_url\":\"https://backend.example\",\"metadata\":{\"decimal\":1.25,\"fixed\":0.000001,\"integer\":1234567,\"large\":1e+21,\"negative\":-2.5,\"small\":1e-7}}",
+    "sha256": "030ef2c2653414438ae96092ca0f27a1aa0c901ce41c5d7dfeecff4577e6323b"
+  }
+]

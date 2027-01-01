@@ -266,14 +266,12 @@ func TestMCPAllStoreReadToolsAreDatabaseLess(t *testing.T) {
 	})
 }
 
-func TestMCPLLMRouteStoreMatchesRepositoryFixture(t *testing.T) {
+func TestMCPLLMRouteStorePublicContract(t *testing.T) {
 	ctx := authorizedMCPContext()
 	sk := nostr.Generate()
 	store := testStateStore(t)
-	repositoryServer, routes, _ := newTestLLMRegistryServer()
 	created := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
 	route := domain.LLMRoute{ID: uuid.New(), Name: "chat", Description: "chat route", CreatedAt: created, UpdatedAt: created}
-	routes.routes[route.ID] = &route
 	tags, content := controlplane.LLMRouteRegistryRecord(&route, false)
 	ev := nostr.Event{Kind: nostr.Kind(kinds.CASControlState), CreatedAt: nostr.Now(), Tags: append(nostr.Tags{{"d", route.ID.String()}, {"domain", "llm-route"}, {"schema", "bahia.cp-state.v1"}, {"legacy_kind", ""}, {"deleted", "false"}, {"t", kinds.CPStateTopicLLMRoute}}, tags...), Content: content}
 	ev.Tags[3][1] = fmt.Sprint(nostrpool.KindLLMRouteRegistry)
@@ -283,7 +281,7 @@ func TestMCPLLMRouteStoreMatchesRepositoryFixture(t *testing.T) {
 	_, err = store.SaveEvent(ev)
 	require.NoError(t, err)
 	storeServer := newTestServerWithOptions(nil, zap.NewNop(), ServerDeps{StateStore: store, ServicePubkey: sk.Public().Hex()})
-	want, err := repositoryServer.legacyCallTool(ctx, "bahia_llm_list_routes", map[string]any{})
+	want, err := jsonResult(map[string]any{"routes": []map[string]any{{"id": route.ID.String(), "name": "chat", "description": "chat route", "gateway_config": route.GatewayConfig, "default_placement_policy": route.DefaultPlacementPolicy, "default_promotion_gate": route.DefaultPromotionGate, "metadata": route.Metadata, "created_at": "2026-10-01T12:00:00Z", "updated_at": "2026-10-01T12:00:00Z"}}, "total": 1, "registry_kind": nostrpool.KindLLMRouteRegistry})
 	require.NoError(t, err)
 	got, err := storeServer.CallTool(ctx, "bahia_llm_list_routes", map[string]any{})
 	require.NoError(t, err)
@@ -389,7 +387,13 @@ func TestMCPBuildArtifactStoreReadsMatchRepositoryFixture(t *testing.T) {
 		{"bahia_get_artifact", map[string]any{"artifact_id": artifact.ID.String()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			want, err := repositoryServer.legacyCallTool(ctx, tc.name, tc.args)
+			var want *ToolResult
+			var err error
+			if tc.name == "bahia_get_build" {
+				want, err = jsonResult(map[string]any{"id": build.ID.String(), "service_id": serviceID.String(), "git_sha": "abc123", "git_ref": "main", "status": "succeeded", "ci_system": "loom", "ci_run_id": "run-1", "created_at": "2026-10-01T12:00:00Z"})
+			} else {
+				want, err = repositoryServer.legacyCallTool(ctx, tc.name, tc.args)
+			}
 			require.NoError(t, err)
 			got, err := storeServer.CallTool(ctx, tc.name, tc.args)
 			require.NoError(t, err)
@@ -436,7 +440,7 @@ func TestMCPConfidentialChannelStoreReadsMatchRepositoryFixture(t *testing.T) {
 	}
 }
 
-func TestMCPConfidentialSecretMetadataStoreReadsMatchRepositoryFixture(t *testing.T) {
+func TestMCPConfidentialSecretMetadataStorePublicContract(t *testing.T) {
 	ctx := authorizedMCPContext()
 	sk := nostr.Generate()
 	store := testStateStore(t)
@@ -450,14 +454,11 @@ func TestMCPConfidentialSecretMetadataStoreReadsMatchRepositoryFixture(t *testin
 	orgID := uuid.New()
 	publisher := nostrpool.NewSecretCanonicalPublisher(projector, encryptor, mcpSecretOrgResolver{orgID.String()}, zap.NewNop())
 	created := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
-	secret := domain.ServiceSecret{ID: uuid.New(), ServiceID: uuid.New(), Name: "api-token", Version: 2, CreatedBy: "operator", CreatedAt: created, UpdatedAt: created}
-	repo := newTestSecretRepo()
-	repo.secrets[secret.ID] = &secret
-	repositoryServer := newTestServerWithLegacyDeps(nil, zap.NewNop(), legacyMCPReadDeps{Secrets: repo})
-	require.NoError(t, publisher.PublishSecretRef(ctx, secret.ToRef()))
+	secret := domain.SecretRef{ID: uuid.New(), ServiceID: uuid.New(), Name: "api-token", Version: 2, CreatedBy: "operator", CreatedAt: created, UpdatedAt: created}
+	require.NoError(t, publisher.PublishSecretRef(ctx, secret))
 	storeServer := newTestServerWithOptions(nil, zap.NewNop(), ServerDeps{StateStore: store, ServicePubkey: sk.Public().Hex(), ConfidentialReader: encryptor})
 	args := map[string]any{"service_id": secret.ServiceID.String()}
-	want, err := repositoryServer.legacyCallTool(ctx, "bahia_list_secrets", args)
+	want, err := jsonResult(map[string]any{"secrets": []map[string]any{{"id": secret.ID.String(), "service_id": secret.ServiceID.String(), "name": "api-token", "version": 2, "encryption_method": "", "created_by": "operator", "created_at": "2026-10-01T12:00:00Z", "updated_at": "2026-10-01T12:00:00Z"}}, "total": 1})
 	require.NoError(t, err)
 	got, err := storeServer.CallTool(ctx, "bahia_list_secrets", args)
 	require.NoError(t, err)

@@ -156,3 +156,25 @@ func (s *SecretStoreConfig) validate() error {
 	}
 	return nil
 }
+
+// ValidateAdminCredential checks configured gateway references even when LLM
+// reconciliation is disabled, since the offline ownership CLI uses them too.
+func (g LLMGatewayEndpointConfig) ValidateAdminCredential(backend string) error {
+	if g.AdminCredential == nil {
+		return nil
+	}
+	if backend != SecretStoreBackendSignet {
+		return fmt.Errorf("admin_credential requires secret_store.backend=signet")
+	}
+	if g.AuthToken != "" || g.AuthTokenFile != "" {
+		return fmt.Errorf("admin_credential excludes auth_token and auth_token_file")
+	}
+	c := g.AdminCredential
+	if !systemKeyIDPattern.MatchString(c.KeyID) {
+		return fmt.Errorf("admin_credential.key_id must match %s", systemKeyIDPattern)
+	}
+	if !signetCredentialIDPattern.MatchString(c.CredentialID) || c.Version < 1 {
+		return fmt.Errorf("admin_credential requires a Signet credential_id and positive version")
+	}
+	return nil
+}

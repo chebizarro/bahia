@@ -599,11 +599,13 @@ type LLMControlplaneConfig struct {
 
 // LLMGatewayEndpointConfig describes one inference gateway admin endpoint.
 type LLMGatewayEndpointConfig struct {
-	Type          string        `koanf:"type" secret:"false"`
-	BaseURL       string        `koanf:"base_url" secret:"false"`
-	AuthToken     string        `koanf:"auth_token" secret:"true"`
-	AuthTokenFile string        `koanf:"auth_token_file" secret:"false"`
-	Timeout       time.Duration `koanf:"timeout" secret:"false"`
+	// AdminCredential pins bahia-system/gateway-admin/<key_id> in the Signet owner.
+	AdminCredential *SystemKeyConfig `koanf:"admin_credential"`
+	Type            string           `koanf:"type" secret:"false"`
+	BaseURL         string           `koanf:"base_url" secret:"false"`
+	AuthToken       string           `koanf:"auth_token" secret:"true"`
+	AuthTokenFile   string           `koanf:"auth_token_file" secret:"false"`
+	Timeout         time.Duration    `koanf:"timeout" secret:"false"`
 }
 
 // RegistryAdapterConfig holds OCI registry adapter settings for multi-registry support.
@@ -3190,16 +3192,13 @@ func normalizePubkeyList(values []string) ([]string, error) {
 }
 
 func (c *Config) validateLLM() error {
-	if !c.LLM.Enabled {
-		return nil
-	}
-	if c.LLM.RecoveryPollInterval <= 0 {
+	if c.LLM.Enabled && c.LLM.RecoveryPollInterval <= 0 {
 		return fmt.Errorf("config validation failed: llm.recovery_poll_interval must be > 0 when llm.enabled=true")
 	}
-	if c.LLM.StaleRunTimeout <= 0 {
+	if c.LLM.Enabled && c.LLM.StaleRunTimeout <= 0 {
 		return fmt.Errorf("config validation failed: llm.stale_run_timeout must be > 0 when llm.enabled=true")
 	}
-	if c.LLM.ReconcileInterval <= 0 {
+	if c.LLM.Enabled && c.LLM.ReconcileInterval <= 0 {
 		return fmt.Errorf("config validation failed: llm.reconcile_interval must be > 0 when llm.enabled=true")
 	}
 	for name, gateway := range c.LLM.Gateways {
@@ -3212,6 +3211,12 @@ func (c *Config) validateLLM() error {
 		if strings.TrimSpace(gateway.BaseURL) == "" {
 			return fmt.Errorf("config validation failed: llm.gateways.%s.base_url is required", name)
 		}
+		if gateway.Timeout < 0 {
+			return fmt.Errorf("config validation failed: llm gateway timeout must not be negative")
+		}
+		if err := gateway.ValidateAdminCredential(c.SecretStore.Backend); err != nil {
+			return fmt.Errorf("config validation failed: llm.gateways.%s: %w", name, err)
+		}
 		if strings.TrimSpace(gateway.AuthToken) != "" && strings.TrimSpace(gateway.AuthTokenFile) != "" {
 			return fmt.Errorf("config validation failed: llm.gateways.%s must set only one of auth_token or auth_token_file", name)
 		}
@@ -3219,11 +3224,12 @@ func (c *Config) validateLLM() error {
 			return fmt.Errorf("config validation failed: llm.gateways.%s.auth_token_file must be an absolute path", name)
 		}
 		parsed, err := url.Parse(gateway.BaseURL)
-		if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-			return fmt.Errorf("config validation failed: llm.gateways.%s.base_url must be a valid URL", name)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return fmt.Errorf("config validation failed: llm.gateways.%s.base_url must be an HTTP(S) URL without userinfo, query or fragment", name)
 		}
 	}
-	if ref := strings.TrimSpace(c.LLM.DefaultGatewayRef); ref != "" {
+	c.LLM.DefaultGatewayRef = strings.TrimSpace(c.LLM.DefaultGatewayRef)
+	if ref := c.LLM.DefaultGatewayRef; ref != "" {
 		if _, ok := c.LLM.Gateways[ref]; !ok {
 			return fmt.Errorf("config validation failed: llm.default_gateway_ref %q is not configured", ref)
 		}

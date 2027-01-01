@@ -52,7 +52,7 @@ func (s *WebhookSender) Send(ctx context.Context, ch *domain.NotificationChannel
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return fmt.Errorf("creating webhook request: %w", err)
+		return fmt.Errorf("invalid webhook request configuration")
 	}
 
 	// Channel-supplied headers are applied first so they cannot overwrite the
@@ -78,23 +78,18 @@ func (s *WebhookSender) Send(ctx context.Context, ch *domain.NotificationChannel
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("webhook request failed: %w", err)
+		return fmt.Errorf("webhook request failed")
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		if err != nil {
-			return fmt.Errorf("reading webhook error response: %w", err)
-		}
-		if detail := string(bytes.TrimSpace(body)); detail != "" {
-			return fmt.Errorf("webhook returned %d: %s", resp.StatusCode, detail)
-		}
+		// A destination can reflect credentials in its body. Persist only status.
+
 		return fmt.Errorf("webhook returned %d", resp.StatusCode)
 	}
 
 	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-		return fmt.Errorf("draining webhook response: %w", err)
+		return fmt.Errorf("draining webhook response failed")
 	}
 
 	return nil

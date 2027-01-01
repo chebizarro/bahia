@@ -49,7 +49,7 @@ Pass `idempotency_key` in the arguments or `_meta.progressToken` in the `tools/c
 
 ### Builds, artifacts, SBOMs, and signatures
 
-- Builds (read-only; Hive-CI evidence creates them): `bahia_list_builds`, `bahia_get_build`
+- Builds (read-only; Hive-CI evidence creates them): `bahia_list_builds`, `bahia_get_build`. These authenticate before reading canonical build state and require `services:read` in the owning service organization (explicit system admins retain their bypass); they do not enqueue builds.
 - Artifacts: `bahia_list_artifacts`, `bahia_get_artifact`, `bahia_register_artifact` (`artifact/register` intent; `build_id`, `service_id`, `image_repo`, `image_tag`, `image_digest` required)
 - SBOM: `bahia_get_sbom`, `bahia_get_sbom_packages`, `bahia_search_sbom_packages`, `bahia_ingest_sbom` (`sbom/import` with inline SPDX or CycloneDX JSON up to 360 KiB; acknowledges the request, follow the SBOM reference and availability events for completion)
 - Signatures: `bahia_list_signatures`, `bahia_get_signature`, `bahia_list_verified_signatures`, `bahia_has_verified_signature`, `bahia_verify_signatures` (`artifact/signature-verify`; the bounded status carries counts, canonical signature records carry the durable result)
@@ -60,7 +60,7 @@ Pass `idempotency_key` in the arguments or `_meta.progressToken` in the `tools/c
 
 ### Secrets
 
-`bahia_list_secrets`, `bahia_create_secret`, `bahia_update_secret`, `bahia_delete_secret`. Listing returns metadata only; values are never sent to or returned by MCP. Create and update require `credential_id` and `credential_version` (a Signet credential the operator imported, labelled `<org-id>/<service-id>/<name>`); a `value` argument is refused. The three write tools publish signed intents and need the daemon's intent processor.
+`bahia_list_secrets`, `bahia_create_secret`, `bahia_update_secret`, `bahia_delete_secret`. Listing uses a fixed metadata allowlist; values, resolved headers and internal record fields are never returned. Decryption or decoding failures return a fixed error rather than echoing protected record contents. Values are never sent to or returned by MCP. Create and update require `credential_id` and `credential_version` (a Signet credential the operator imported, labelled `<org-id>/<service-id>/<name>`); a `value` argument is refused. The three write tools publish signed intents and need the daemon's intent processor.
 
 ```json
 {"name": "bahia_update_secret", "arguments": {"secret_id": "<uuid>", "credential_id": "cred_<64 hex>", "credential_version": 3}}
@@ -77,11 +77,13 @@ Pass `idempotency_key` in the arguments or `_meta.progressToken` in the `tools/c
 - Channels: `bahia_list_notification_channels`, `bahia_get_notification_channel`, `bahia_create_notification_channel`, `bahia_update_notification_channel`, `bahia_delete_notification_channel`, `bahia_test_notification_channel`
 - Delivery log: `bahia_list_notifications`, `bahia_get_notification`, `bahia_mark_notification_read`, `bahia_dismiss_notification`
 
-Channel reads and write results redact credentials and webhook URLs. The delivery log is the canonical latest-50-per-channel window; `bahia_list_notifications` returns at most 50 entries sorted across channels, `bahia_get_notification` resolves IDs inside that window, `bahia_mark_notification_read` rewrites a recent entry's delivery status to `sent`, and `bahia_dismiss_notification` always reports unsupported because delivery logs are immutable.
+Channel reads and write results redact credentials and webhook URLs. The delivery log is a canonical, at-most-50-per-channel window that protects every unresolved attempt before reclaiming terminal history. `bahia_list_notifications` returns at most 50 entries sorted across channels and `bahia_get_notification` resolves IDs inside retained windows. `bahia_mark_notification_read` and `bahia_dismiss_notification` report unsupported mutations: read acknowledgments cannot change delivery status or release retention/deletion holds. New delivery admission reports backpressure when unresolved state and the mutation target cannot fit; channel deletion refuses while any attempt remains unresolved.
 
 ### LLM routes
 
 `bahia_llm_list_routes`, `bahia_llm_create_route`, `bahia_llm_update_route`, `bahia_llm_register_release`, `bahia_llm_list_releases`, `bahia_llm_deploy`, `bahia_llm_approve_deployment`, `bahia_llm_reject_deployment`, `bahia_llm_rollback`; assistant receipts `bahia_assistant_llm_deploy`, `bahia_assistant_llm_approve_deployment`, `bahia_assistant_llm_rollback`.
+
+Route listing reads the canonical local event store without an LLM SQL registry. Route create/update go through the intent processor: a disabled LLM domain, missing handler or unavailable registry refuses the mutation. The existing fleet-operator or organization `services:write` policy applies.
 
 The eight LLM release/lifecycle tools in that list (register release, deploy,
 rollback, approve, reject, and the three assistant variants) currently refuse

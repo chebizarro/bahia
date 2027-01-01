@@ -26,6 +26,8 @@ const llmRouteReceiptFamily = "canonical-llm-route-v1"
 // only for the external-API gateway subset; runtime-managed release execution
 // is refused until a worker-placement and backend-observation fence exists.
 type LLMEffectInput struct {
+	GatewayNamespaceID         string            `json:"gateway_namespace_id,omitempty"`
+	GatewayOwnershipRevision   uint64            `json:"gateway_ownership_revision,omitempty"`
 	RequestEventID             string            `json:"request_event_id"`
 	GatewayRef                 string            `json:"gateway_ref"`
 	GatewayAdminRevision       string            `json:"gateway_admin_revision"`
@@ -35,6 +37,7 @@ type LLMEffectInput struct {
 }
 
 type LLMCanonicalSource struct {
+	Ownership            GatewayOwnership
 	Runtime              *CanonicalRuntimeSource
 	Outbox               *localstore.Outbox
 	DeliveryTarget       string
@@ -85,7 +88,7 @@ func (s *LLMCanonicalSource) signed(id nostr.ID) (*controlplane.Intent, error) {
 }
 
 func (s *LLMCanonicalSource) accepted(ctx context.Context, intent *controlplane.Intent) error {
-	if s.Outbox == nil || s.DeliveryTarget == "" {
+	if s.Outbox == nil {
 		return fmt.Errorf("bahia-4f10q.2.2: LLM acceptance proof store unavailable")
 	}
 	d := kinds.IntentStatusCoordinate(intent.Actor, intent.Coordinate)
@@ -107,12 +110,15 @@ func (s *LLMCanonicalSource) accepted(ctx context.Context, intent *controlplane.
 			return nil
 		}
 	}
-	return fmt.Errorf("%w: exact LLM intent lacks relay-ACKed acceptance", ErrFreshDecisionRequired)
+	return fmt.Errorf("%w: exact LLM intent lacks relay-ACKed acceptance", errAcceptanceProofPending)
 }
 
 func (s *LLMCanonicalSource) winner(ctx context.Context, kind int, coordinate string) (nostr.Event, error) {
 	events, err := s.Runtime.records(ctx, kind, coordinate)
-	if err != nil || len(events) == 0 {
+	if err != nil {
+		return nostr.Event{}, err
+	}
+	if len(events) == 0 {
 		return nostr.Event{}, ErrFreshDecisionRequired
 	}
 	winner := events[0]
@@ -301,7 +307,10 @@ func (s *LLMCanonicalSource) LoadAutoApplySnapshot(ctx context.Context, serviceI
 		return ApplySnapshot{}, ErrFreshDecisionRequired
 	}
 	releaseEvent, release, err := s.release(ctx, s.ReleaseID)
-	if err != nil || release.RouteID != s.RouteID || !supportedLLMExternalRelease(release) {
+	if err != nil {
+		return ApplySnapshot{}, err
+	}
+	if release.RouteID != s.RouteID || !supportedLLMExternalRelease(release) {
 		return ApplySnapshot{}, fmt.Errorf("%w: only credential-reference-only external API releases have a gateway effect fence", ErrFreshDecisionRequired)
 	}
 	pins, err := s.secretPins(ctx, envRecord.Value.Environment, routeRecord.Value)
@@ -313,7 +322,7 @@ func (s *LLMCanonicalSource) LoadAutoApplySnapshot(ctx context.Context, serviceI
 		return ApplySnapshot{}, err
 	}
 	hash := sha256.Sum256([]byte(routeEvent.ID.Hex() + releaseEvent.ID.Hex() + envEvent.ID.Hex() + s.GatewayRef + s.GatewayAdminRevision))
-	return ApplySnapshot{IntentID: s.IntentID, DecisionEventID: decision.Event.ID.Hex(),
+	snapshot := ApplySnapshot{IntentID: s.IntentID, DecisionEventID: decision.Event.ID.Hex(),
 		DecisionCoordinate: decision.Coordinate, DecisionActor: decision.Actor,
 		EnvironmentEventID: envEvent.ID.Hex(), RouteEventID: routeEvent.ID.Hex(),
 		RouteUpdatedAt: routeRecord.Value.UpdatedAt, ReleaseEventID: releaseEvent.ID.Hex(),
@@ -322,7 +331,11 @@ func (s *LLMCanonicalSource) LoadAutoApplySnapshot(ctx context.Context, serviceI
 			DesiredHash: fmt.Sprintf("sha256:%x", hash)}, SecretPins: pins,
 		LLM: &LLMEffectInput{RequestEventID: request.Event.ID.Hex(), GatewayRef: s.GatewayRef,
 			GatewayAdminRevision: s.GatewayAdminRevision,
-			Route:                routeRecord.Value, Release: release, PreviousTerminalCheckpoint: previous}}, nil
+			Route:                routeRecord.Value, Release: release, PreviousTerminalCheckpoint: previous}}
+	if err := s.Ownership.Pin(ctx, &snapshot, s.SkipDecisionProof); err != nil {
+		return ApplySnapshot{}, err
+	}
+	return snapshot, nil
 }
 
 func (s *LLMCanonicalSource) secretPins(ctx context.Context, env domain.Environment, route domain.LLMRoute) ([]ApplySecretPin, error) {
@@ -343,13 +356,19 @@ func (s *LLMCanonicalSource) secretPins(ctx context.Context, env domain.Environm
 			return nil, ErrFreshDecisionRequired
 		}
 		ref, err := s.Records.CurrentSecretRef(ctx, id)
-		if err != nil || ref == nil || ref.CredentialRef == nil ||
+		if err != nil {
+			return nil, err
+		}
+		if ref == nil || ref.CredentialRef == nil ||
 			(ref.EnvironmentID != nil && *ref.EnvironmentID != env.ID) ||
 			secretstore.ValidateRef(*ref.CredentialRef) != nil {
 			return nil, ErrFreshDecisionRequired
 		}
 		orgID, err := s.Records.ServiceOrgID(ctx, ref.ServiceID)
-		if err != nil || orgID != env.OrgID.String() {
+		if err != nil {
+			return nil, err
+		}
+		if orgID != env.OrgID.String() {
 			return nil, ErrFreshDecisionRequired
 		}
 		pins = append(pins, ApplySecretPin{SecretID: id, EnvVar: item.scope + ":" + item.name,
@@ -380,16 +399,23 @@ func (e LLMGatewayEffect) spec(snapshot ApplySnapshot, secrets map[string]string
 		}
 		headers[header] = value
 	}
-	return llmadapter.GatewayRouteSpec{RouteName: snapshot.LLM.Route.ID.String(),
+	spec := llmadapter.GatewayRouteSpec{RouteName: snapshot.LLM.Route.ID.String(),
 		PublicModel: config.PublicModel, Path: config.Path,
 		TargetURL:      snapshot.LLM.Release.ExternalBackend.BaseURL,
 		TimeoutSeconds: config.TimeoutSeconds, Headers: headers,
-		Metadata: map[string]any{"release_id": snapshot.LLM.Release.ID.String()}}, nil
+		Metadata: map[string]any{"release_id": snapshot.LLM.Release.ID.String()}}
+	if err := spec.Validate(); err != nil {
+		return llmadapter.GatewayRouteSpec{}, err
+	}
+	return spec, nil
 }
 
 func (e LLMGatewayEffect) Observe(ctx context.Context, snapshot ApplySnapshot) (bool, *domain.RuntimeObservation, error) {
 	if e.Gateway == nil || e.Source == nil || snapshot.LLM == nil {
 		return false, nil, fmt.Errorf("bahia-4f10q.2.2: LLM gateway observer unavailable")
+	}
+	if err := e.Source.Ownership.Validate(ctx, snapshot); err != nil {
+		return false, nil, err
 	}
 	values, release, err := e.Source.ResolvePinnedSecrets(ctx, snapshot)
 	if err != nil {
@@ -415,6 +441,12 @@ func (e LLMGatewayEffect) Observe(ctx context.Context, snapshot ApplySnapshot) (
 func (e LLMGatewayEffect) Apply(ctx context.Context, snapshot ApplySnapshot, secrets map[string]string) error {
 	if e.Gateway == nil || snapshot.LLM == nil {
 		return fmt.Errorf("bahia-4f10q.2.2: LLM gateway effect unavailable")
+	}
+	if e.Source == nil {
+		return llmadapter.ErrGatewayInspectionUnavailable
+	}
+	if err := e.Source.Ownership.Validate(ctx, snapshot); err != nil {
+		return err
 	}
 	spec, err := e.spec(snapshot, secrets)
 	if err != nil {

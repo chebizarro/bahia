@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -37,8 +38,41 @@ func (s GatewayRouteSpec) CanonicalPath() string {
 	return "/v1/models/" + name
 }
 
-// ManagedConfigHash returns a stable hash over Bahia-managed route fields.
+// Validate rejects ambiguous normalized header names and metadata which cannot
+// be represented as JSON. Errors never include header values or metadata.
+func (s GatewayRouteSpec) Validate() error {
+	seen := make(map[string]struct{}, len(s.Headers))
+	for name := range s.Headers {
+		normalized := strings.ToLower(strings.TrimSpace(name))
+		if normalized == "" {
+			return fmt.Errorf("gateway header name is empty")
+		}
+		if _, exists := seen[normalized]; exists {
+			return fmt.Errorf("gateway header names collide after normalization")
+		}
+		seen[normalized] = struct{}{}
+	}
+	if _, err := json.Marshal(s.Metadata); err != nil {
+		return fmt.Errorf("gateway metadata is not valid JSON")
+	}
+	return nil
+}
+
+// ManagedConfigHash returns the existing Go struct-ordered JSON hash. Invalid
+// specs have no hash; they must be refused rather than hashed as an empty input.
 func (s GatewayRouteSpec) ManagedConfigHash() string {
+	b, err := s.managedConfigJSON()
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func (s GatewayRouteSpec) managedConfigJSON() ([]byte, error) {
+	if err := s.Validate(); err != nil {
+		return nil, err
+	}
 	headers := make(map[string]string, len(s.Headers))
 	for k, v := range s.Headers {
 		headers[strings.ToLower(strings.TrimSpace(k))] = v
@@ -69,9 +103,7 @@ func (s GatewayRouteSpec) ManagedConfigHash() string {
 		Headers:        orderedHeaders,
 		Metadata:       s.Metadata,
 	}
-	b, _ := json.Marshal(payload)
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
+	return json.Marshal(payload)
 }
 
 // GatewayRouteObservation is a normalized view of route state returned by a gateway.

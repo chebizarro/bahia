@@ -84,10 +84,10 @@ func TestCanonicalAutoApplyProcessCrashReplay(t *testing.T) {
 		require.NoError(t, err)
 		lock, err := service.NewRuntimeApplyLock(path)
 		require.NoError(t, err)
-		executor := &CanonicalAutoApplyExecutor{
+		executor := &CanonicalAutoApplyExecutor{DeliveryTarget: "default",
 			Source: &autoSnapshotStub{snapshot: snapshot}, Effect: processCrashEffect{marker: marker, mode: mode},
 			Lock: lock, Outbox: outbox, Signer: keyer.NewPlainKeySigner(key),
-			Family: os.Getenv("BAHIA_AUTO_APPLY_FAMILY"),
+			Family: os.Getenv("BAHIA_AUTO_APPLY_FAMILY"), StatusScope: checkpointTestScope(os.Getenv("BAHIA_AUTO_APPLY_FAMILY")),
 			Enqueue: func(_ context.Context, event nostr.Event) error {
 				if mode == "publish" {
 					var content struct {
@@ -98,6 +98,9 @@ func TestCanonicalAutoApplyProcessCrashReplay(t *testing.T) {
 					}
 				}
 				_, err := outbox.Enqueue(localstore.OutboxEntry{Event: event, Target: "default"})
+				if err == nil {
+					commitCheckpointTestRound(t, outbox, event)
+				}
 				return err
 			},
 		}
@@ -156,11 +159,14 @@ func TestCanonicalAutoApplyProcessCrashReplay(t *testing.T) {
 			})
 			lock, err := service.NewRuntimeApplyLock(path)
 			require.NoError(t, err)
-			executor := &CanonicalAutoApplyExecutor{
+			executor := &CanonicalAutoApplyExecutor{DeliveryTarget: "default",
 				Source: &autoSnapshotStub{snapshot: snapshot}, Effect: processCrashEffect{marker: marker},
-				Lock: lock, Outbox: outbox, Signer: keyer.NewPlainKeySigner(key), Family: tc.family,
+				Lock: lock, Outbox: outbox, Signer: keyer.NewPlainKeySigner(key), Family: tc.family, StatusScope: checkpointTestScope(tc.family),
 				Enqueue: func(_ context.Context, event nostr.Event) error {
 					_, err := outbox.Enqueue(localstore.OutboxEntry{Event: event, Target: "default"})
+					if err == nil {
+						commitCheckpointTestRound(t, outbox, event)
+					}
 					return err
 				},
 			}
@@ -197,11 +203,12 @@ func (e *autoEffectStub) Apply(_ context.Context, _ ApplySnapshot, _ map[string]
 }
 
 type autoApplyFixture struct {
-	source   *autoSnapshotStub
-	effect   *autoEffectStub
-	outbox   *localstore.Outbox
-	executor *CanonicalAutoApplyExecutor
-	enqueued []nostr.Event
+	outboxPath string
+	source     *autoSnapshotStub
+	effect     *autoEffectStub
+	outbox     *localstore.Outbox
+	executor   *CanonicalAutoApplyExecutor
+	enqueued   []nostr.Event
 }
 
 func newAutoApplyFixture(t *testing.T) *autoApplyFixture {
@@ -224,13 +231,16 @@ func newAutoApplyFixture(t *testing.T) *autoApplyFixture {
 			ServiceID: serviceID, EnvironmentID: envID, DesiredHash: "sha256:desired",
 		},
 	}}
-	f := &autoApplyFixture{source: source, effect: &autoEffectStub{}, outbox: outbox}
-	f.executor = &CanonicalAutoApplyExecutor{
+	f := &autoApplyFixture{outboxPath: outboxPath, source: source, effect: &autoEffectStub{}, outbox: outbox}
+	f.executor = &CanonicalAutoApplyExecutor{DeliveryTarget: "default",
 		Source: source, Effect: f.effect, Lock: lock, Outbox: outbox,
 		Signer: keyer.NewPlainKeySigner(key),
 		Enqueue: func(_ context.Context, ev nostr.Event) error {
 			f.enqueued = append(f.enqueued, ev)
 			_, err := outbox.Enqueue(localstore.OutboxEntry{Event: ev, Target: "default"})
+			if err == nil {
+				commitCheckpointTestRound(t, outbox, ev)
+			}
 			return err
 		},
 	}
@@ -319,7 +329,7 @@ func TestCanonicalAutoApplyStartupReconcilesTerminalWithoutAnotherEffect(t *test
 	require.Equal(t, "terminal", receipt.Phase)
 	_, found, err := f.outbox.Get(receipt.Checkpoint.ID)
 	require.NoError(t, err)
-	require.False(t, found)
+	require.True(t, found, "receipt eligibility is admitted before the publisher wake callback")
 
 	f.executor.Enqueue = original
 	require.NoError(t, f.executor.ReconcileReceipts(context.Background()))
@@ -354,7 +364,7 @@ func TestCanonicalAutoApplyRefusesEachMovedRevisionAndSecretPin(t *testing.T) {
 			require.NoError(t, err)
 			receipt, err := f.executor.checkpoint(context.Background(), f.source.snapshot, digest, "", "accepted", "")
 			require.NoError(t, err)
-			require.NoError(t, f.executor.deliverCheckpoint(context.Background(), receipt.Checkpoint))
+			require.NoError(t, f.executor.queueCheckpoint(context.Background(), receipt.Checkpoint))
 			tc.change(&f.source.snapshot)
 			_, err = f.run()
 			require.ErrorIs(t, err, ErrFreshDecisionRequired)
@@ -385,4 +395,28 @@ func TestCanonicalAutoApplyPublishesFreshDecisionForRejectedCanonicalWinner(t *t
 	require.NoError(t, err)
 	require.Equal(t, "refused", receipt.Phase)
 	require.Equal(t, "rejected", tagValue(receipt.Checkpoint.Tags, "status"))
+}
+
+// commitCheckpointTestRound models the existing trusted publisher-round boundary.
+// Real relay OK/quorum behavior is covered by the Nostr publisher integration tests.
+func commitCheckpointTestRound(t *testing.T, outbox *localstore.Outbox, event nostr.Event) {
+	t.Helper()
+	_, err := outbox.CommitPublisherRound(event.ID, localstore.OutboxRound{Target: "default", Rounds: 1,
+		Delivered: true, State: localstore.OutboxPublished,
+		Policy: localstore.DeliveryPolicy{WriteRelays: []string{"wss://relay.example"}, Required: 1},
+		Relays: map[string]localstore.RelayDelivery{"wss://relay.example": {Accepted: true}}})
+	require.NoError(t, err)
+}
+
+func checkpointTestScope(family string) string {
+	switch family {
+	case toolBuildReceiptFamily:
+		return "tool-build"
+	case toolDeployReceiptFamily:
+		return "tool-deploy"
+	case llmRouteReceiptFamily:
+		return "llm-route"
+	default:
+		return "auto-apply"
+	}
 }

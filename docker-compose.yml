@@ -60,6 +60,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./config.compose.yaml:/etc/bahia/config.yaml:ro
       - nostrarchive:/var/lib/bahia/nostr-archive
+      - daemonstate:/var/lib/bahia/daemon
       - signetshared:/run/signet-dev:ro
       - ./deploy/signet-dev/with-signet-env.sh:/opt/bahia-dev/with-signet-env.sh:ro
     environment:
@@ -154,6 +155,7 @@ services:
     restart: unless-stopped
 
 volumes:
+  daemonstate:
   pgdata:
   relaydata:
   nostrarchive:

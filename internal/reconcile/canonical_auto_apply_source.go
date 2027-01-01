@@ -151,7 +151,10 @@ func (s *CanonicalAutoApplySource) LoadAutoApplySnapshot(ctx context.Context, se
 			return ApplySnapshot{}, err
 		}
 		current, err := s.Records.CurrentSecretRef(ctx, desired.SecretID)
-		if err != nil || current == nil || current.CredentialRef == nil || current.ServiceID != serviceID ||
+		if err != nil {
+			return ApplySnapshot{}, err
+		}
+		if current == nil || current.CredentialRef == nil || current.ServiceID != serviceID ||
 			current.Name != desired.Name || (current.EnvironmentID != nil && *current.EnvironmentID != envID) ||
 			*current.CredentialRef != *desired.CredentialRef {
 			return ApplySnapshot{}, fmt.Errorf("%w: secret %s credential/version moved", ErrFreshDecisionRequired, desired.SecretID)
@@ -227,7 +230,7 @@ func (s *CanonicalAutoApplySource) acceptedDecision(ctx context.Context, intent 
 		}
 	}
 	if selected.ID == nostr.ZeroID {
-		return nostr.Event{}, fmt.Errorf("bahia-4f10q.2: no exact accepted signed deployment decision; fresh decision required")
+		return nostr.Event{}, fmt.Errorf("%w: no exact accepted signed deployment decision", ErrFreshDecisionRequired)
 	}
 	return selected, nil
 }

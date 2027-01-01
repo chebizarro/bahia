@@ -140,10 +140,9 @@ func TestSettledAbandonedDeliveryReportsAbandonedToLateCaller(t *testing.T) {
 	require.False(t, late.delivered)
 }
 
-// A runner discovery pass that lists a freshly recorded row while its first
-// inline round is still in flight must not start a second delivery: the
-// delivery is tracked before the row is durable.
-func TestEnqueueTracksDeliveryBeforeRowIsDiscoverable(t *testing.T) {
+// Discovery may win after durable admission and before inline tracking. The
+// inline path must hydrate the stored outcome rather than redeliver it.
+func TestDurableAdmissionDiscoveryAndInlineShareStoredOutcome(t *testing.T) {
 	ctx := context.Background()
 	outbox := newSignalingOutbox()
 	relays := newScriptedRelays(map[string][]PublishResult{relayA: {{Accepted: true}}})
@@ -169,7 +168,7 @@ func TestEnqueueTracksDeliveryBeforeRowIsDiscoverable(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, attempt.err)
 	require.True(t, discoveredDuringRecord)
-	require.Equal(t, []string{relayA}, relays.nextCall(t), "only the inline round contacts the relay")
+	require.Equal(t, []string{relayA}, relays.nextCall(t), "the winning discovery round is not repeated inline")
 	relays.requireNoPendingCalls(t)
 }
 

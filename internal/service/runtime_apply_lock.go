@@ -15,7 +15,34 @@ import (
 
 // RuntimeApplyLock serializes runtime mutations for an environment on the
 // daemon's local filesystem. It is independent of the PostgreSQL index.
-type RuntimeApplyLock struct{ directory string }
+type RuntimeApplyLock struct {
+	directory string
+	releaseMu sync.Mutex
+	releases  map[*func(uuid.UUID)]func(uuid.UUID)
+}
+
+// SubscribeRelease provides a local coordination wake, never delivery evidence.
+func (l *RuntimeApplyLock) SubscribeRelease(fn func(uuid.UUID)) func() {
+	l.releaseMu.Lock()
+	if l.releases == nil {
+		l.releases = make(map[*func(uuid.UUID)]func(uuid.UUID))
+	}
+	key := &fn
+	l.releases[key] = fn
+	l.releaseMu.Unlock()
+	return func() { l.releaseMu.Lock(); delete(l.releases, key); l.releaseMu.Unlock() }
+}
+func (l *RuntimeApplyLock) released(id uuid.UUID) {
+	l.releaseMu.Lock()
+	listeners := make([]func(uuid.UUID), 0, len(l.releases))
+	for _, fn := range l.releases {
+		listeners = append(listeners, fn)
+	}
+	l.releaseMu.Unlock()
+	for _, fn := range listeners {
+		fn(id)
+	}
+}
 
 // NewRuntimeApplyLock uses a directory next to the durable outbox so every
 // application instance sharing that outbox also shares the effect fence.
@@ -67,6 +94,7 @@ func (l *RuntimeApplyLock) acquire(ctx context.Context, environmentID uuid.UUID,
 				once.Do(func() {
 					_ = unix.Flock(int(file.Fd()), unix.LOCK_UN)
 					_ = file.Close()
+					l.released(environmentID)
 				})
 			}, nil
 		}

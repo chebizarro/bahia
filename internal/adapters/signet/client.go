@@ -338,13 +338,13 @@ func signetManagementRelays(config Config) []string {
 
 // newManagementPool returns the provisioner management pool for one bunker
 // connection.
-func (c *Client) newManagementPool(bunker *nostrout.Bunker) *nostrpool.RelayPool {
+func (c *Client) newManagementPool(identity managementIdentity) *nostrpool.RelayPool {
 	if len(c.managementRelays) == 0 {
 		return nil
 	}
 	logger := c.logger.With(zap.String("relay_pool", "signet-management"))
 	opts := []nostrpool.RelayPoolOption{
-		nostrpool.WithAuthSignFunc(bunker.SignEvent),
+		nostrpool.WithAuthSignFunc(identity.SignEvent),
 		nostrpool.WithOutboundAdmission(c.admission),
 	}
 	if c.closedRetryBudget > 0 {
@@ -999,48 +999,9 @@ func (c *Client) callManagement(ctx context.Context, method string, params map[s
 		return fmt.Errorf("encode Signet management request: %w", err)
 	}
 
-	rumor := nostr.Event{
-		// Signet carries ContextVM JSON inside a NIP-17 private direct
-		// message, then NIP-59 gift-wraps that event. The outer subscription
-		// includes kind 25910 for direct intents, but gift-wrapped intents must
-		// use the NIP-17 inner kind or Signet's decoder rejects them.
-		Kind:      nostr.KindDirectMessage,
-		Content:   string(body),
-		Tags:      nostr.Tags{nostr.Tag{"p", bunkerPK.Hex()}},
-		CreatedAt: nostr.Now(),
-		PubKey:    provisionerPK,
-	}
-	rumor.ID = rumor.GetID()
-	rumorCiphertext, err := bunker.NIP44Encrypt(ctx, bunkerPK, rumor.String())
+	gift, err := newManagementGiftWrap(ctx, bunker, bunkerPK, provisionerPK, body)
 	if err != nil {
-		return fmt.Errorf("encrypt Signet management rumor: %w", err)
-	}
-	seal := nostr.Event{
-		Kind:      nostr.KindSeal,
-		Content:   rumorCiphertext,
-		CreatedAt: nostr.Now(),
-		Tags:      nostr.Tags{},
-	}
-	if err := bunker.SignEvent(ctx, &seal); err != nil {
-		return fmt.Errorf("sign Signet management seal: %w", err)
-	}
-	nonceKey := nostr.Generate()
-	conversationKey, err := nip44.GenerateConversationKey(bunkerPK, nonceKey)
-	if err != nil {
-		return fmt.Errorf("derive Signet gift-wrap key: %w", err)
-	}
-	sealCiphertext, err := nip44.Encrypt(seal.String(), conversationKey)
-	if err != nil {
-		return fmt.Errorf("encrypt Signet management seal: %w", err)
-	}
-	gift := nostr.Event{
-		Kind:      signetKindGiftWrap,
-		Content:   sealCiphertext,
-		CreatedAt: nostr.Now(),
-		Tags:      nostr.Tags{nostr.Tag{"p", bunkerPK.Hex()}},
-	}
-	if err := gift.Sign(nonceKey); err != nil {
-		return fmt.Errorf("sign Signet management gift-wrap: %w", err)
+		return err
 	}
 
 	// The connection-scoped subscription is caught up before this request is

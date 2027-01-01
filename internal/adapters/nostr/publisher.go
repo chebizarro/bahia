@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -141,15 +142,10 @@ type Publisher struct {
 	// localOutbox owns the delivery of every event this publisher is asked
 	// to publish. Required for redelivery-enabled publishers.
 	localOutbox *localstore.Outbox
-	// ownEvents is the daemon's local event store. Each published event is
-	// kept there as the daemon's latest output (the Projector hydrates its
-	// dedupe from it). An event abandoned in the round its caller was
-	// waiting on is removed again (the caller is told and commits nothing);
-	// one abandoned after the caller was told it was queued stays there,
-	// marked undelivered on its coordinate (localstore.Undelivered), until a
-	// publish on the coordinate reaches the quorum: canonical reads keep
-	// answering with the state the daemon committed to, and nothing is lost
-	// silently (docs/architecture/outbox-delivery.md).
+	// ownEvents stages coordinate candidates for own-echo dedupe without
+	// replacing their committed predecessor. A queued or delivered outcome
+	// commits the head; first-round abandonment rejects only the candidate.
+	// Later abandonment keeps locally committed output with an undelivered marker.
 	ownEvents *localstore.Store
 	// archive mirrors locally delivered events into eventRepo.
 	archive      *postgresArchive
@@ -387,7 +383,36 @@ func (p *Publisher) markOutbound(rec *repository.NostrEventRecord) {
 // configured).
 func (p *Publisher) publishOutboxEvent(ctx context.Context, ev nostr.Event) publishAttempt {
 	d, _ := p.trackDelivery(ev, 0)
-	d.mu.Lock()
+	if !d.mu.TryLock() {
+		if d.relayFirstDone != nil {
+			// Relay-first admission already contains real historical OKs,
+			// but is not the owner's completed receipt/head transaction.
+			select {
+			case <-ctx.Done():
+				return publishAttempt{err: ctx.Err()}
+			case <-d.relayFirstDone:
+			}
+			d.mu.Lock()
+			report := d.lastReport
+			d.mu.Unlock()
+			// A later runner round on this tracker may be incomplete. Keep
+			// the ordinary queued-commit invariant before acknowledging it.
+			if p.localOutbox != nil && errors.Is(report.err, ErrPublishIncomplete) {
+				report = p.joinLocalDelivery(ctx, ev)
+			}
+			return publishAttempt{results: report.results, accepted: report.accepted, rateLimited: report.rateLimited, settled: report.settled, err: report.err}
+		}
+		if p.localOutbox != nil {
+			// Do not mutate the owner's tracker or start another round. The
+			// shared guard covers both its disposition and our queued commit.
+			report := p.joinLocalDelivery(ctx, ev)
+			return publishAttempt{results: report.results, accepted: report.accepted, rateLimited: report.rateLimited, settled: report.settled, err: report.err}
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		report := d.lastReport
+		return publishAttempt{results: report.results, accepted: report.accepted, rateLimited: report.rateLimited, settled: report.settled, err: report.err}
+	}
 	d.callerWaiting = true
 	report := p.deliverRound(ctx, d)
 	d.callerWaiting = false
@@ -487,6 +512,9 @@ func (p *Publisher) Run(ctx context.Context) error {
 	}
 	p.running.Store(true)
 	defer p.running.Store(false)
+	if err := p.restoreOwnPublications(ctx); err != nil {
+		return err
+	}
 	p.restoreUndelivered()
 
 	discoveryBackoff := p.newBackoff()
@@ -559,7 +587,7 @@ func (p *Publisher) PublishSignedEvent(ctx context.Context, ev *nostr.Event) err
 // The local outbox and event cache retain the status; the optional PostgreSQL
 // archive deliberately does not receive this proof-sensitive event.
 func (p *Publisher) EnqueueSignedEvent(ctx context.Context, ev *nostr.Event) error {
-	if p == nil || ev == nil || !p.redeliveryEnabled() {
+	if p == nil || ev == nil || p.localOutbox == nil || !p.redeliveryEnabled() {
 		return fmt.Errorf("nostr signed event queue is not configured")
 	}
 	if p.signer == nil {
@@ -574,10 +602,33 @@ func (p *Publisher) EnqueueSignedEvent(ctx context.Context, ev *nostr.Event) err
 	if !ev.CheckID() || !ev.VerifySignature() {
 		return fmt.Errorf("nostr event %s has an invalid id or signature", ev.ID.Hex())
 	}
-	if err := p.enqueueLocalOutbox(*ev, signedEventAuditLabel(*ev), nil, nil); err != nil {
+	release, err := p.localOutbox.LockDelivery(ctx, ev.ID)
+	if err != nil {
 		return err
 	}
-	p.keepOwnEvent(*ev)
+	defer release()
+	if err := p.prepareOwnEvent(*ev); err != nil {
+		return err
+	}
+	entry, err := p.enqueueLocalOutbox(*ev, signedEventAuditLabel(*ev), nil, nil)
+	if err != nil {
+		return errors.Join(err, p.forgetOwnEvent(*ev))
+	}
+	if entry.State == localstore.OutboxFailed {
+		var cleanupErr error
+		if ev.Kind.IsAddressable() || ev.Kind.IsReplaceable() {
+			cleanupErr = p.forgetOwnEvent(*ev)
+		}
+		return errors.Join(&PublishAbandonedError{EventID: ev.ID.Hex(), Detail: entry.LastError}, cleanupErr)
+	}
+	if entry.Delivered {
+		if err := p.verifyOwnDelivery(entry); err != nil {
+			return err
+		}
+	}
+	if err := p.keepOwnEvent(*ev); err != nil {
+		return err
+	}
 	p.nudge()
 	return nil
 }
@@ -686,18 +737,16 @@ func (p *Publisher) latestRetainedCoordinate(ctx context.Context, kind int, auth
 // Admission is idempotent by event id: re-enqueueing an event that is already
 // held adds nothing. The returned error covers only admission; the delivery
 // outcome is in the attempt.
-//
-// The in-memory delivery is registered before the entry becomes durable, so a
-// concurrent runner discovery pass that lists the new entry sees it as tracked
-// and skips it, instead of starting a second delivery with empty per-relay
-// state that would resend to relays the first round has already covered.
 func (p *Publisher) enqueueAndDeliver(ctx context.Context, ev nostr.Event, entityType string, entityID *uuid.UUID) (publishAttempt, error) {
-	d, created := p.trackDelivery(ev, 0)
-	if err := p.admit(ctx, ev, entityType, entityID, nil); err != nil {
-		if created {
-			p.forgetDelivery(d)
-		}
+	if !ev.CheckID() || !ev.VerifySignature() {
+		return publishAttempt{}, fmt.Errorf("nostr event %s has an invalid id or signature", ev.ID.Hex())
+	}
+	entry, err := p.admit(ctx, ev, entityType, entityID, nil)
+	if err != nil {
 		return publishAttempt{}, err
+	}
+	if p.localOutbox != nil {
+		p.trackStoredDelivery(entry)
 	}
 	return p.publishOutboxEvent(ctx, ev), nil
 }
@@ -714,7 +763,24 @@ func (p *Publisher) Enqueue(ctx context.Context, ev nostr.Event, entityType stri
 	if !ev.CheckID() || !ev.VerifySignature() {
 		return fmt.Errorf("nostr event %s has an invalid id or signature", ev.ID.Hex())
 	}
-	if err := p.admit(ctx, ev, entityType, entityID, nil); err != nil {
+	release, err := p.localOutbox.LockDelivery(ctx, ev.ID)
+	if err != nil {
+		return err
+	}
+	defer release()
+	entry, err := p.admit(ctx, ev, entityType, entityID, nil)
+	if err != nil {
+		return err
+	}
+	if entry.State == localstore.OutboxFailed {
+		return &PublishAbandonedError{EventID: ev.ID.Hex(), Detail: entry.LastError}
+	}
+	if entry.Delivered {
+		if err := p.verifyOwnDelivery(entry); err != nil {
+			return err
+		}
+	}
+	if err := p.keepOwnEvent(ev); err != nil {
 		return err
 	}
 	p.nudge()
@@ -728,13 +794,23 @@ func (p *Publisher) Enqueue(ctx context.Context, ev nostr.Event, entityType stri
 // PublishBeforeCommit): the local outbox entry starts from its per-relay
 // state, round count and delivered flag, so no relay that accepted is
 // contacted again.
-func (p *Publisher) admit(ctx context.Context, ev nostr.Event, entityType string, entityID *uuid.UUID, prior *outboxDelivery) error {
+func (p *Publisher) admit(ctx context.Context, ev nostr.Event, entityType string, entityID *uuid.UUID, prior *outboxDelivery) (localstore.OutboxEntry, error) {
+	var stored localstore.OutboxEntry
 	switch {
 	case p.localOutbox != nil:
-		if err := p.enqueueLocalOutbox(ev, entityType, entityID, prior); err != nil {
-			return err
+		if err := p.prepareOwnEvent(ev); err != nil {
+			return localstore.OutboxEntry{}, err
 		}
-		p.keepOwnEvent(ev)
+		var err error
+		stored, err = p.enqueueLocalOutbox(ev, entityType, entityID, prior)
+		if err != nil {
+			return localstore.OutboxEntry{}, errors.Join(err, p.forgetOwnEvent(ev))
+		}
+		if stored.State == localstore.OutboxFailed && (ev.Kind.IsAddressable() || ev.Kind.IsReplaceable()) {
+			if err := p.forgetOwnEvent(ev); err != nil {
+				return localstore.OutboxEntry{}, err
+			}
+		}
 		p.archive.write(ctx, "outbound event", ev.ID.Hex(), func(ctx context.Context, repo repository.NostrEventRepository) error {
 			rec := nostrEventRecordFromEvent(ev, entityType, entityID)
 			rec.PublishState = repository.NostrPublishStatePending
@@ -746,15 +822,15 @@ func (p *Publisher) admit(ctx context.Context, ev nostr.Event, entityType string
 		rec := nostrEventRecordFromEvent(ev, entityType, entityID)
 		p.markOutbound(rec)
 		if _, err := p.eventRepo.Record(ctx, rec); err != nil {
-			return fmt.Errorf("persist signed nostr event before publish: %w", err)
+			return localstore.OutboxEntry{}, fmt.Errorf("persist signed nostr event before publish: %w", err)
 		}
 	}
-	return nil
+	return stored, nil
 }
 
-func (p *Publisher) enqueueLocalOutbox(ev nostr.Event, entityType string, entityID *uuid.UUID, prior *outboxDelivery) error {
+func (p *Publisher) enqueueLocalOutbox(ev nostr.Event, entityType string, entityID *uuid.UUID, prior *outboxDelivery) (localstore.OutboxEntry, error) {
 	if p.localOutbox == nil {
-		return fmt.Errorf("nostr publisher has no local outbox")
+		return localstore.OutboxEntry{}, fmt.Errorf("nostr publisher has no local outbox")
 	}
 	entry := localstore.OutboxEntry{Event: ev, Target: p.target, EntityType: entityType, EnqueuedAt: p.now()}
 	if entityID != nil {
@@ -767,51 +843,62 @@ func (p *Publisher) enqueueLocalOutbox(ev nostr.Event, entityType string, entity
 		entry.Relays = prior.relayDeliveries()
 	}
 	var err error
+	var stored localstore.OutboxEntry
 	if prior != nil && prior.delivered {
 		_, err = p.localOutbox.EnqueuePublisherDelivery(entry)
+		if err == nil {
+			stored, _, err = p.localOutbox.Get(ev.ID)
+		}
 	} else {
-		_, err = p.localOutbox.Enqueue(entry)
+		stored, _, err = p.localOutbox.Admit(entry)
 	}
 	if err != nil {
-		return fmt.Errorf("persist signed nostr event before publish: %w", err)
+		return localstore.OutboxEntry{}, fmt.Errorf("persist signed nostr event before publish: %w", err)
 	}
-	return nil
+	return stored, nil
 }
 
-// keepOwnEvent stores ev in the daemon's local event store as its latest
-// output. The store is a cache, so a failure is only logged.
-func (p *Publisher) keepOwnEvent(ev nostr.Event) {
+// prepareOwnEvent establishes the durable own-echo barrier before relay I/O.
+// Coordinate candidates do not replace the canonical head at admission.
+func (p *Publisher) prepareOwnEvent(ev nostr.Event) error {
 	if p.ownEvents == nil {
-		return
+		return nil
 	}
-	if _, err := p.ownEvents.SaveEvent(ev); err != nil {
-		p.logger.Warn("failed to keep published event in the local event store", zap.String("event_id", ev.ID.Hex()), zap.Error(err))
-	}
+	return p.ownEvents.StageOwnEvent(ev)
 }
 
-// forgetOwnEvent removes an event abandoned in the round its publisher was
-// waiting on from the local event store: the caller is told, treats the
-// operation as failed and commits nothing, so the event is not the daemon's
-// output.
-func (p *Publisher) forgetOwnEvent(ev nostr.Event) {
+// keepOwnEvent commits an eligible publisher outcome, preserving a concurrent
+// newer coordinate winner. Local persistence is part of the caller's outcome.
+func (p *Publisher) keepOwnEvent(ev nostr.Event) error {
 	if p.ownEvents == nil {
-		return
+		return nil
 	}
-	if err := p.ownEvents.DeleteEvent(ev.ID); err != nil {
-		p.logger.Warn("failed to drop abandoned event from the local event store", zap.String("event_id", ev.ID.Hex()), zap.Error(err))
+	return p.ownEvents.CommitOwnEvent(ev)
+}
+
+// forgetOwnEvent rejects a candidate, not the previously committed head.
+func (p *Publisher) forgetOwnEvent(ev nostr.Event) error {
+	if p.ownEvents == nil {
+		return nil
 	}
+	return p.ownEvents.AbortOwnEvent(ev)
 }
 
 // markOwnEventUndelivered keeps an abandoned event in the local event store
 // and marks its coordinate undelivered: the event is the daemon's committed
-// state and must stay readable, but no quorum holds it. The event is
-// saved again first, so a marker never points at an event the store lost.
+// state and must stay readable, but no quorum holds it. Only an event still
+// committed locally is marked; a failed row cannot reconstruct lost output.
 func (p *Publisher) markOwnEventUndelivered(ev nostr.Event, detail string) {
 	if p.ownEvents == nil {
 		return
 	}
-	if _, err := p.ownEvents.SaveEvent(ev); err != nil {
-		p.logger.Warn("failed to keep abandoned event in the local event store", zap.String("event_id", ev.ID.Hex()), zap.Error(err))
+	committed, err := p.ownEvents.OwnEventCommitted(ev)
+	if err != nil {
+		p.logger.Warn("failed to read abandoned event commitment", zap.String("event_id", ev.ID.Hex()), zap.Error(err))
+		return
+	}
+	if !committed {
+		return
 	}
 	marked, err := p.ownEvents.MarkUndelivered(ev, detail, p.now())
 	if err != nil {
@@ -840,16 +927,64 @@ func (p *Publisher) clearOwnEventUndelivered(ev nostr.Event) {
 	}
 }
 
+// restoreOwnPublications repairs a crash after durable quorum but before local
+// installation. It performs no relay I/O and never promotes an unproven or
+// failed candidate. Unresolved candidates keep their echo barrier.
+func (p *Publisher) restoreOwnPublications(ctx context.Context) error {
+	if p.ownEvents == nil || p.localOutbox == nil {
+		return nil
+	}
+	candidates, err := p.ownEvents.PendingOwnEvents()
+	if err != nil {
+		return err
+	}
+	for _, ev := range candidates {
+		if err := p.restoreOwnPublication(ctx, ev); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Publisher) restoreOwnPublication(ctx context.Context, ev nostr.Event) error {
+	release, err := p.localOutbox.LockDelivery(ctx, ev.ID)
+	if err != nil {
+		return err
+	}
+	defer release()
+	entry, found, err := p.localOutbox.Get(ev.ID)
+	if err != nil {
+		return err
+	}
+	if !found || entry.Target != p.target {
+		return nil
+	}
+	if err := p.validateOwnEntry(entry, ev); err != nil {
+		return err
+	}
+	if entry.State == localstore.OutboxFailed {
+		return p.forgetOwnEvent(ev)
+	}
+	if entry.Delivered {
+		if err := p.verifyOwnDelivery(entry); err != nil {
+			return err
+		}
+		if err := p.keepOwnEvent(ev); err != nil {
+			return err
+		}
+		p.clearOwnEventUndelivered(ev)
+	}
+	return nil
+}
+
 // restoreUndeliveredLimit bounds how many retained failed outbox entries a
 // runner re-marks at start.
 const restoreUndeliveredLimit = 10_000
 
-// restoreUndelivered re-marks the coordinates of the outbox's retained failed
-// entries in the local event store at runner start. The store is a cache that
-// may have been deleted and rebuilt from relays, which do not hold abandoned
-// events; the outbox keeps them for failedOutboxRetention, so for that long an
-// abandonment outlives the store file. Entries a newer version has superseded
-// are skipped by MarkUndelivered.
+// restoreUndelivered re-marks retained failed entries only when the event
+// store still holds the locally committed output. A failed row cannot promote
+// an inline-refused candidate or reconstruct lost local commitment evidence.
+// MarkUndelivered skips coordinates superseded by a newer version.
 func (p *Publisher) restoreUndelivered() {
 	if p.localOutbox == nil || p.ownEvents == nil {
 		return
@@ -890,6 +1025,9 @@ func (p *Publisher) DeliveryOutcome(ctx context.Context, id string) (nostrutil.D
 			case entry.State == localstore.OutboxFailed:
 				return nostrutil.DeliveryAbandoned, nil
 			case entry.State == localstore.OutboxPublished || entry.Delivered:
+				if err := p.verifyOwnDelivery(entry); err != nil {
+					return nostrutil.DeliveryUnknown, err
+				}
 				return nostrutil.DeliveryDelivered, nil
 			default:
 				return nostrutil.DeliveryPending, nil

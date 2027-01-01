@@ -509,3 +509,15 @@ relay-synced event store, never PostgreSQL. It waits for the initial canonical
 catch-up before accepting a mutation. Its `set`, `preserve`, and `remove`
 operations and recovery receipts are specified in the [event spec](../event-spec.md#public-hostname-reservations).
 The signer is the sole service-identity writer; no database lease is involved.
+
+### Safe canonical operational retries
+
+Canonical tool/LLM controllers use post-commit local-store/outbox notifications
+and local lock-release wakes, subscribed before initial admission discovery.
+Intent-keyed exponential backoff retries only explicitly typed safe operational
+failures; unknown errors, malformed canonical data and permanent secret-access
+denials wait without a deadline or a newly signed refusal. It is not relay
+completion polling. Exact acceptance proofs and final checkpoint proofs
+wait for delivery events. Terminal/refused/recovery-required effects retain their
+exact checkpoints; retry never resets a failed outbox entry or repeats an
+uncertain effect. See the [gateway recovery runbook](../runbooks/llm-gateway-ownership.md).

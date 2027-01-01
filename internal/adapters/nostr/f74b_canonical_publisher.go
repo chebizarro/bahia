@@ -6,8 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"sync"
 
+	"fiatjaf.com/nostr/eventstore/codec/betterbinary"
 	"github.com/google/uuid"
 	"github.com/openagentsinc/bahia/internal/domain"
 	"github.com/openagentsinc/bahia/internal/kinds"
@@ -15,9 +15,9 @@ import (
 )
 
 const (
-	// One replaceable notification record per channel retains only the newest
-	// 50 delivery attempts. Payloads are capped independently, then the oldest
-	// entries are dropped if the NIP-44 plaintext budget would be exceeded.
+	// One replaceable notification record per channel retains every unresolved
+	// attempt and the current mutation target. Only terminal history is
+	// reclaimable; admission fails when protected attempts cannot fit.
 	NotificationLogWindowLimit = 50
 	notificationPayloadLimit   = 512
 	notificationErrorLimit     = 256
@@ -45,6 +45,9 @@ func (p *F74bCanonicalPublisher) SetEncryptor(encryptor ConfidentialStateEncrypt
 
 func (p *F74bCanonicalPublisher) publish(ctx context.Context, kind int, dTag string, deleted bool, value any, entityType string, entityID *uuid.UUID) error {
 	if p == nil || p.projector == nil || !p.projector.Enabled() {
+		if kind == KindNotificationLogState {
+			return fmt.Errorf("canonical notifications unavailable: publisher is not configured")
+		}
 		return nil
 	}
 	if p.encryptor == nil {
@@ -61,6 +64,9 @@ func (p *F74bCanonicalPublisher) publish(ctx context.Context, kind int, dTag str
 	ciphertext, err := p.encryptor.EncryptConfidential(ctx, kinds.FleetOCKScope, body, kind, dTag, family.topic, nil)
 	if err != nil {
 		return fmt.Errorf("encrypt %s: %w", entityType, err)
+	}
+	if kind == KindNotificationLogState {
+		return p.projector.publishCanonicalFirst(ctx, kind, dTag, deleted, nil, string(body), ciphertext, entityType, entityID)
 	}
 	return p.projector.publishControlState(ctx, kind, dTag, deleted, nil, ciphertext, entityType, entityID)
 }
@@ -166,20 +172,47 @@ func (p *F74bCanonicalPublisher) PublishToolProfile(ctx context.Context, profile
 		value, "tool_profile.projection", nil)
 }
 
-// PublishNotificationWindow replaces one channel's bounded index. The channel
-// coordinate is tombstoned when the channel is removed. Historical log rows
-// beyond this window remain in the optional DB cache, never on the relay.
+// PublishNotificationWindow replaces the encrypted canonical window, preserving
+// unresolved attempts. There is no SQL history behind this record. Deletion is
+// refused until every retained attempt has a terminal delivery outcome.
 func (p *F74bCanonicalPublisher) PublishNotificationWindow(ctx context.Context, channelID uuid.UUID, logs []domain.NotificationLog, deleted bool) error {
-	if deleted {
-		return p.publish(ctx, KindNotificationLogState, notificationLogDTag(channelID), true,
-			map[string]any{"channel_id": channelID.String(), "deleted": true}, "notification_log.projection", &channelID)
+	return p.publishNotificationWindow(ctx, channelID, logs, deleted, uuid.Nil)
+}
+
+func notificationLogTerminal(log domain.NotificationLog) bool {
+	return log.Status == domain.NotificationStatusSent || log.Status == domain.NotificationStatusFailed
+}
+
+func (p *F74bCanonicalPublisher) publishNotificationWindow(ctx context.Context, channelID uuid.UUID, logs []domain.NotificationLog, deleted bool, target uuid.UUID) error {
+	previous, err := NewCanonicalNotificationRepository(p).channelLogs(ctx, channelID)
+	if err != nil {
+		return err
 	}
-	bounded := make([]domain.NotificationLog, 0, min(len(logs), NotificationLogWindowLimit))
-	for _, log := range logs {
-		if len(bounded) >= NotificationLogWindowLimit {
-			break
+	protected := map[uuid.UUID]bool{}
+	for _, log := range previous {
+		if !notificationLogTerminal(log) {
+			if deleted {
+				return fmt.Errorf("notification deletion held: unresolved delivery attempts remain")
+			}
+			protected[log.ID] = true
 		}
-		if body, err := json.Marshal(log.Payload); err == nil && len(body) > notificationPayloadLimit {
+	}
+	if deleted {
+		return p.publish(ctx, KindNotificationLogState, notificationLogDTag(channelID), true, map[string]any{"channel_id": channelID.String(), "deleted": true}, "notification_log.projection", &channelID)
+	}
+	if target != uuid.Nil {
+		protected[target] = true
+	}
+	present := make(map[uuid.UUID]bool, len(logs))
+	bounded := make([]domain.NotificationLog, 0, len(logs))
+	for _, log := range logs {
+		if present[log.ID] {
+			return fmt.Errorf("notification retention window contains duplicate attempts")
+		}
+		present[log.ID] = true
+		if !notificationLogTerminal(log) {
+			protected[log.ID] = true
+		} else if body, err := json.Marshal(log.Payload); err == nil && len(body) > notificationPayloadLimit {
 			log.Payload = map[string]any{"truncated": true, "original_bytes": len(body)}
 		}
 		if chars := []rune(log.LastError); len(chars) > notificationErrorLimit {
@@ -187,17 +220,56 @@ func (p *F74bCanonicalPublisher) PublishNotificationWindow(ctx context.Context, 
 		}
 		bounded = append(bounded, log)
 	}
+	for id := range protected {
+		if !present[id] {
+			return fmt.Errorf("notification retention cannot erase an unresolved attempt or mutation target")
+		}
+	}
+	sortNotificationLogs(bounded)
+	// Trimming only terminal, unprotected entries preserves accepted payloads
+	// and keeps an older mutation target addressable after a successful update.
+	reclaim := func() bool {
+		for i := len(bounded) - 1; i >= 0; i-- {
+			if notificationLogTerminal(bounded[i]) && !protected[bounded[i].ID] {
+				bounded = append(bounded[:i], bounded[i+1:]...)
+				return true
+			}
+		}
+		return false
+	}
+	capacityError := func() error {
+		return fmt.Errorf("notification retention capacity exceeded: unresolved attempts and mutation target cannot fit")
+	}
+	for len(bounded) > NotificationLogWindowLimit {
+		if !reclaim() {
+			return capacityError()
+		}
+	}
 	for {
-		value := map[string]any{"channel_id": channelID.String(), "logs": bounded}
-		body, err := json.Marshal(value)
+		body, err := json.Marshal(notificationWindow{ChannelID: channelID, Logs: bounded})
 		if err != nil {
 			return err
 		}
-		if len(body) <= canonicalPlaintextLimit || len(bounded) == 0 {
-			return p.publish(ctx, KindNotificationLogState, notificationLogDTag(channelID), false,
-				value, "notification_log.projection", &channelID)
+		if len(body) > canonicalPlaintextLimit {
+			if !reclaim() {
+				return capacityError()
+			}
+			continue
 		}
-		bounded = bounded[:len(bounded)-1]
+		d := notificationLogDTag(channelID)
+		encrypted, err := p.encryptor.EncryptConfidential(ctx, kinds.FleetOCKScope, body, KindNotificationLogState, d, cpStateFamilies[KindNotificationLogState].topic, nil)
+		if err != nil {
+			return fmt.Errorf("encrypt notification delivery window: %w", err)
+		}
+		// The local store bounds encoded content, not plaintext. AEAD and base64
+		// overhead must be checked before admitting a signed/outbox event.
+		if len(encrypted) > betterbinary.MaxContentSize {
+			if !reclaim() {
+				return capacityError()
+			}
+			continue
+		}
+		return p.projector.publishCanonicalFirst(ctx, KindNotificationLogState, d, false, nil, string(body), encrypted, "notification_log.projection", &channelID)
 	}
 }
 
@@ -294,81 +366,4 @@ func (r *CanonicalToolRepository) RemoveFromDenylist(ctx context.Context, packag
 		return err
 	}
 	return r.publisher.PublishToolDenylist(ctx, &domain.ToolDenylistEntry{PackageName: packageName, Manager: manager}, true)
-}
-
-// CanonicalNotificationRepository serializes the DB write and window query so
-// concurrent deliveries cannot publish an older snapshot after a newer one.
-type CanonicalNotificationRepository struct {
-	repository.NotificationRepository
-	publisher *F74bCanonicalPublisher
-	mu        sync.Mutex
-}
-
-func NewCanonicalNotificationRepository(inner repository.NotificationRepository, publisher *F74bCanonicalPublisher) *CanonicalNotificationRepository {
-	return &CanonicalNotificationRepository{NotificationRepository: inner, publisher: publisher}
-}
-func (r *CanonicalNotificationRepository) publishWindow(ctx context.Context, channelID uuid.UUID) error {
-	logs, err := r.ListLogsByChannel(ctx, channelID, NotificationLogWindowLimit)
-	if err != nil {
-		return err
-	}
-	return r.publisher.PublishNotificationWindow(ctx, channelID, logs, false)
-}
-func (r *CanonicalNotificationRepository) CreateLog(ctx context.Context, log *domain.NotificationLog) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if err := r.NotificationRepository.CreateLog(ctx, log); err != nil {
-		return err
-	}
-	return r.publishWindow(ctx, log.ChannelID)
-}
-func (r *CanonicalNotificationRepository) UpdateLog(ctx context.Context, log *domain.NotificationLog) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if err := r.NotificationRepository.UpdateLog(ctx, log); err != nil {
-		return err
-	}
-	return r.publishWindow(ctx, log.ChannelID)
-}
-func (r *CanonicalNotificationRepository) DeleteChannel(ctx context.Context, channelID uuid.UUID) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if err := r.NotificationRepository.DeleteChannel(ctx, channelID); err != nil {
-		return err
-	}
-	return r.publisher.PublishNotificationWindow(ctx, channelID, nil, true)
-}
-
-// Tenant-scoped notification methods preserve the encrypted ContextVM handler
-// contract while sharing the same mutation-bound log publisher.
-type tenantNotificationStore interface {
-	GetChannelByIDForOrg(context.Context, uuid.UUID, uuid.UUID) (*domain.NotificationChannel, error)
-	ListChannelsByOrg(context.Context, uuid.UUID, bool) ([]domain.NotificationChannel, error)
-	UpdateChannelForOrg(context.Context, *domain.NotificationChannel, uuid.UUID) error
-	DeleteChannelForOrg(context.Context, uuid.UUID, uuid.UUID) error
-	ListRecentLogsByOrg(context.Context, uuid.UUID, int) ([]domain.NotificationLog, error)
-}
-
-func (r *CanonicalNotificationRepository) tenant() tenantNotificationStore {
-	return r.NotificationRepository.(tenantNotificationStore)
-}
-func (r *CanonicalNotificationRepository) GetChannelByIDForOrg(ctx context.Context, id, orgID uuid.UUID) (*domain.NotificationChannel, error) {
-	return r.tenant().GetChannelByIDForOrg(ctx, id, orgID)
-}
-func (r *CanonicalNotificationRepository) ListChannelsByOrg(ctx context.Context, orgID uuid.UUID, enabledOnly bool) ([]domain.NotificationChannel, error) {
-	return r.tenant().ListChannelsByOrg(ctx, orgID, enabledOnly)
-}
-func (r *CanonicalNotificationRepository) UpdateChannelForOrg(ctx context.Context, channel *domain.NotificationChannel, orgID uuid.UUID) error {
-	return r.tenant().UpdateChannelForOrg(ctx, channel, orgID)
-}
-func (r *CanonicalNotificationRepository) DeleteChannelForOrg(ctx context.Context, id, orgID uuid.UUID) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if err := r.tenant().DeleteChannelForOrg(ctx, id, orgID); err != nil {
-		return err
-	}
-	return r.publisher.PublishNotificationWindow(ctx, id, nil, true)
-}
-func (r *CanonicalNotificationRepository) ListRecentLogsByOrg(ctx context.Context, orgID uuid.UUID, limit int) ([]domain.NotificationLog, error) {
-	return r.tenant().ListRecentLogsByOrg(ctx, orgID, limit)
 }

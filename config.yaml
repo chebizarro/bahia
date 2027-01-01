@@ -87,6 +87,38 @@ runtime:
   endpoints: {}
   environments: {}
 
+# Optional gateway credential reference example; comments only, no activation.
+# See docs/user-guide/getting-started.md#llm-gateway-administration and
+# docs/user-guide/features/llm-routes.md#gateway-credentials.
+# Operator-provisioned credentials/grants are required; config creates neither.
+# Canonical administration has no static auth_token/auth_token_file,
+# latest-version or unauthenticated fallback. The HTTP manager implements
+# authenticated GET /api/v1/namespace through the same per-request boundary as
+# route operations. Provisioning requires a deployed compatible companion and
+# approved pinned LiteLLM extension with complete physical namespace/alias witness
+# and effective public-model/path observations; config alone is not readiness.
+# secret_store:
+#   backend: signet
+#   signet:
+#     pubkey: "<signet-management-64-hex-pubkey>"
+#     relays: ["wss://signet-relay.example.com"]
+#     client_key_file: /run/secrets/bahia-secret-store.key
+#     owner: bahia-vault
+#     request_timeout: 30s
+# llm:
+#   enabled: false
+#   default_gateway_ref: fleet
+#   gateways:
+#     fleet:
+#       type: http
+#       base_url: https://gateway-admin.example
+#       timeout: 10s
+#       admin_credential:
+#         key_id: fleet # SystemScope("gateway-admin", "fleet"); exact label below
+#         credential_id: cred_<64 lowercase hex>
+#         version: 1    # exact positive version, never latest
+# Exact label: bahia-system/gateway-admin/fleet in secret_store.signet.owner.
+
 auth:
   enabled: false
   bootstrap_owner_pubkeys: []

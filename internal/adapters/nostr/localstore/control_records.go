@@ -150,12 +150,14 @@ func (o *Outbox) UpdateControlRecord(family, id string, update func([]byte) ([]b
 		return nil, ErrReadOnly
 	}
 	var result []byte
+	changed := false
 	err := o.shared.db.Update(func(tx *bbolt.Tx) error {
 		bucket, err := tx.CreateBucketIfNotExists(controlRecordsBucket)
 		if err != nil {
 			return err
 		}
-		next, err := update(bytes.Clone(bucket.Get(controlRecordKey(family, id))))
+		before := bytes.Clone(bucket.Get(controlRecordKey(family, id)))
+		next, err := update(before)
 		if err != nil {
 			return err
 		}
@@ -166,7 +168,11 @@ func (o *Outbox) UpdateControlRecord(family, id string, update func([]byte) ([]b
 			return err
 		}
 		result = bytes.Clone(next)
+		changed = !bytes.Equal(before, next)
 		return nil
 	})
+	if err == nil && changed {
+		o.shared.changes.emit(Change{Family: family, Key: id})
+	}
 	return result, err
 }

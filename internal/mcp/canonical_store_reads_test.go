@@ -75,6 +75,9 @@ func TestMCPStoreReadParityWithoutDatabase(t *testing.T) {
 	result, err := server.CallTool(ctx, "bahia_tool_denylist_list", map[string]any{})
 	require.NoError(t, err)
 	require.JSONEq(t, `{"entries":[],"total":0}`, result.Content[0].Text)
+	require.ErrorContains(t, pub.PublishNotificationWindow(ctx, channelID, nil, true), "unresolved")
+	log.Status = domain.NotificationStatusSent
+	require.NoError(t, pub.PublishNotificationWindow(ctx, channelID, []domain.NotificationLog{log}, false))
 	require.NoError(t, pub.PublishNotificationWindow(context.Background(), channelID, nil, true))
 	result, err = server.CallTool(ctx, "bahia_list_notifications", map[string]any{})
 	require.NoError(t, err)

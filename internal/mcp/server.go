@@ -1638,7 +1638,7 @@ func (s *Server) GetTools() []Tool {
 		},
 		{
 			Name:        "bahia_mark_notification_read",
-			Description: "Mark a notification as read",
+			Description: "Read acknowledgments cannot modify delivery status; delivery transitions belong to the dispatcher",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -1800,28 +1800,6 @@ func (s *Server) authorizeServicePermission(ctx context.Context, serviceID uuid.
 		return errorResult("access denied")
 	}
 	return nil
-}
-
-func (s *Server) authorizeBuildPermission(ctx context.Context, buildID uuid.UUID, permission domain.Permission) (*domain.Build, *ToolResult) {
-	principal := auth.GetPrincipal(ctx)
-	if principal == nil || !principal.IsAuthenticated() {
-		return nil, errorResult("authentication required")
-	}
-	systemAdmin := principal.Method == auth.MethodSystem && principal.HasRole(string(domain.RoleAdmin))
-	if s.registry == nil || (!systemAdmin && s.rbac == nil) {
-		return nil, errorResult("service authorization is not configured")
-	}
-	build, err := s.registry.GetBuild(ctx, buildID)
-	if err != nil {
-		return nil, errorResult(fmt.Sprintf("failed to get build: %v", err))
-	}
-	if build == nil {
-		return nil, errorResult("build not found")
-	}
-	if denied := s.authorizeServicePermission(ctx, build.ServiceID, permission, "service"); denied != nil {
-		return nil, denied
-	}
-	return build, nil
 }
 
 func (s *Server) CallTool(ctx context.Context, name string, arguments map[string]interface{}) (*ToolResult, error) {
@@ -2026,13 +2004,6 @@ func (s *Server) handleApproveDeployment(ctx context.Context, args map[string]in
 
 func (s *Server) handleRejectDeployment(ctx context.Context, args map[string]interface{}) (*ToolResult, error) {
 	return s.invokeIntentWrite(ctx, "bahia_reject_deployment", args)
-}
-
-func (s *Server) requireLLMRegistry() (*service.LLMRegistryService, *ToolResult) {
-	if s.llmRegistry == nil {
-		return nil, errorResult("LLM registry is not configured")
-	}
-	return s.llmRegistry, nil
 }
 
 func (s *Server) handleLLMCreateRoute(ctx context.Context, args map[string]interface{}) (*ToolResult, error) {
@@ -2834,29 +2805,6 @@ func isTerminalRunStatus(status domain.DeploymentRunStatus) bool {
 	}
 }
 
-func secretsToMaps(secrets []domain.ServiceSecret) []map[string]interface{} {
-	result := make([]map[string]interface{}, len(secrets))
-	for i, s := range secrets {
-		// Convert to SecretRef to strip encrypted value
-		ref := s.ToRef()
-		m := map[string]interface{}{
-			"id":                ref.ID.String(),
-			"service_id":        ref.ServiceID.String(),
-			"name":              ref.Name,
-			"encryption_method": string(ref.EncryptionMethod),
-			"version":           ref.Version,
-			"created_by":        ref.CreatedBy,
-			"created_at":        ref.CreatedAt.Format("2006-01-02T15:04:05Z"),
-			"updated_at":        ref.UpdatedAt.Format("2006-01-02T15:04:05Z"),
-		}
-		if ref.EnvironmentID != nil {
-			m["environment_id"] = ref.EnvironmentID.String()
-		}
-		result[i] = m
-	}
-	return result
-}
-
 // --- Policy Handlers ---
 
 func (s *Server) handleCreatePolicy(ctx context.Context, args map[string]interface{}) (*ToolResult, error) {
@@ -3061,8 +3009,7 @@ func (s *Server) handleMarkNotificationRead(ctx context.Context, args map[string
 		return errorResult(fmt.Sprintf("invalid notification_id: %v", err)), nil
 	}
 
-	// Since we don't have GetLogByID, we need to search through recent logs
-	// This is a workaround until the repository interface is extended
+	// Resolve the retained record before applying channel read authorization.
 	logs, err := s.notificationRepo.ListRecentLogs(ctx, 200)
 	if err != nil {
 		return errorResult(fmt.Sprintf("failed to find notification: %v", err)), nil
@@ -3084,19 +3031,7 @@ func (s *Server) handleMarkNotificationRead(ctx context.Context, args map[string
 		return errorResult("access denied"), nil
 	}
 
-	// Mark as read by updating status to sent
-	notification.Status = domain.NotificationStatusSent
-	if err := s.notificationRepo.UpdateLog(ctx, notification); err != nil {
-		return errorResult(fmt.Sprintf("failed to mark notification as read: %v", err)), nil
-	}
-
-	s.logger.Info("notification marked as read", zap.String("notification_id", notificationID.String()))
-
-	result := map[string]interface{}{
-		"status":          "marked_read",
-		"notification_id": notificationID.String(),
-	}
-	return jsonResult(result)
+	return errorResult("read acknowledgments cannot modify delivery status; delivery transitions belong to the dispatcher"), nil
 }
 
 func (s *Server) handleDismissNotification(ctx context.Context, args map[string]interface{}) (*ToolResult, error) {

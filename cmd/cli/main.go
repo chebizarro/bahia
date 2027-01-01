@@ -110,6 +110,7 @@ func newRootCommand() *cobra.Command {
 		soulFactoryCommands(),
 		appCommands(),
 		outboxCommands(),
+		llmGatewayOwnershipCommands(),
 	)
 	deploymentAliases := deployCommands()
 	for _, alias := range append([]*cobra.Command(nil), deploymentAliases.Commands()...) {

@@ -166,6 +166,9 @@ func newToolFixture(t *testing.T, action string, withSecret ...bool) *toolFixtur
 		Builder: builder, DeployEffect: deploy, Lock: lock, Signer: keyer.NewPlainKeySigner(serviceKey),
 		Enqueue: func(_ context.Context, event nostr.Event) error {
 			_, err := outbox.Enqueue(localstore.OutboxEntry{Event: event, Target: "default"})
+			if err == nil {
+				commitCheckpointTestRound(t, outbox, event)
+			}
 			return err
 		}}
 	return &toolFixture{controller: controller, store: store, outbox: outbox, serviceKey: serviceKey,
@@ -219,11 +222,11 @@ func TestCanonicalToolApprovalReplayAndDeniedWithoutDatabase(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			f := newToolFixture(t, action)
 			require.NoError(t, f.controller.Decide(t.Context(), f.approval))
-			require.NoError(t, f.controller.ReconcilePending(t.Context()))
+			require.NoError(t, f.controller.reconcilePending(t.Context()))
 			require.Zero(t, f.build.calls+f.deploy.calls, "unacknowledged approval cannot cause an effect")
 			toolStatusProof(t, f.store, f.outbox, f.serviceKey, f.approval)
-			require.NoError(t, f.controller.ReconcilePending(t.Context()))
-			require.NoError(t, f.controller.ReconcilePending(t.Context()))
+			require.NoError(t, f.controller.reconcilePending(t.Context()))
+			require.NoError(t, f.controller.reconcilePending(t.Context()))
 			if action == "approve" {
 				require.Equal(t, 1, f.build.calls)
 				require.Equal(t, 1, f.deploy.calls)
@@ -255,7 +258,7 @@ func TestCanonicalToolMovedEnvironmentRefusesBeforeEffect(t *testing.T) {
 	toolStatusProof(t, f.store, f.outbox, f.serviceKey, f.approval)
 	env := canonicalEnvironment{Environment: domain.Environment{ID: f.envID, OrgID: uuid.New(), Name: "different"}}
 	saveCanonicalRuntimeJSON(t, f.store, f.serviceKey, kinds.EnvironmentRegistry, f.envID.String(), env, 301)
-	require.NoError(t, f.controller.ReconcilePending(t.Context()))
+	require.NoError(t, f.controller.reconcilePending(t.Context()))
 	require.Zero(t, f.build.calls+f.deploy.calls)
 	denial, err := f.controller.executor(nil, nil, toolDecisionFamily, "tool-decision").readReceipt(f.controllerID())
 	require.NoError(t, err)
@@ -289,7 +292,7 @@ func TestCanonicalToolEachBoundRevisionMovedRefusesBeforeEffect(t *testing.T) {
 				found = true
 			}
 			require.True(t, found)
-			require.NoError(t, f.controller.ReconcilePending(t.Context()))
+			require.NoError(t, f.controller.reconcilePending(t.Context()))
 			require.Zero(t, f.build.calls+f.deploy.calls)
 			denial, err := f.controller.executor(nil, nil, toolDecisionFamily, "tool-decision").readReceipt(f.controllerID())
 			require.NoError(t, err)
@@ -303,7 +306,7 @@ func TestCanonicalToolPinnedSignetVersionMovedRefusesBeforeEffect(t *testing.T) 
 	require.NoError(t, f.controller.Decide(t.Context(), f.approval))
 	toolStatusProof(t, f.store, f.outbox, f.serviceKey, f.approval)
 	f.secret.activeVersion = 8
-	require.NoError(t, f.controller.ReconcilePending(t.Context()))
+	require.NoError(t, f.controller.reconcilePending(t.Context()))
 	require.Equal(t, 1, f.secret.deliveries, "Signet expected_version is checked at execution")
 	require.Zero(t, f.build.calls+f.deploy.calls)
 	denial, err := f.controller.executor(nil, nil, toolDecisionFamily, "tool-decision").readReceipt(f.controllerID())
@@ -342,11 +345,76 @@ func TestCanonicalToolAdmissionSurvivesRestartBeforeApprovalReceipt(t *testing.T
 	}
 	restarted.Enqueue = func(_ context.Context, event nostr.Event) error {
 		_, err := outbox.Enqueue(localstore.OutboxEntry{Event: event, Target: "default"})
+		if err == nil {
+			commitCheckpointTestRound(t, outbox, event)
+		}
 		return err
 	}
-	require.NoError(t, restarted.ReconcilePending(t.Context()))
+	require.NoError(t, restarted.reconcilePending(t.Context()))
 	require.Equal(t, 1, f.build.calls)
 	require.Equal(t, 1, f.deploy.calls)
-	require.NoError(t, restarted.ReconcilePending(t.Context()))
+	require.NoError(t, restarted.reconcilePending(t.Context()))
 	require.Equal(t, 1, f.build.calls+0)
+}
+
+type recoveringToolDenylistDecryptor struct {
+	unavailable bool
+	blocked     bool
+}
+
+func (d *recoveringToolDenylistDecryptor) DecryptConfidential(context.Context, string, int, string, string) ([]byte, error) {
+	if d.unavailable {
+		return nil, fmt.Errorf("denylist key temporarily unavailable")
+	}
+	if d.blocked {
+		return []byte(`{"package_name":"jq","manager":"apt"}`), nil
+	}
+	return []byte(`{"package_name":"not-jq","manager":"apt"}`), nil
+}
+
+func TestCanonicalToolRefusalRemainsFinalAfterSourceRecoveryAndRestart(t *testing.T) {
+	f := newToolFixture(t, "approve")
+	decryptor := &recoveringToolDenylistDecryptor{}
+	f.controller.Decryptor = decryptor
+	saveCanonicalRuntimeEvent(t, f.store, f.serviceKey, kinds.ToolDenylistState, "tool-denylist:test", false, "encrypted-denylist", 100, nil)
+	require.NoError(t, f.controller.Decide(t.Context(), f.approval))
+	toolStatusProof(t, f.store, f.outbox, f.serviceKey, f.approval)
+	decryptor.blocked = true
+	require.NoError(t, f.controller.reconcilePending(t.Context()))
+	decision := f.controller.executor(nil, nil, toolDecisionFamily, "tool-decision")
+	refused, err := decision.readReceipt(f.controllerID())
+	require.NoError(t, err)
+	require.NotNil(t, refused)
+	require.Equal(t, "refused", refused.Phase)
+	require.Zero(t, f.build.calls+f.deploy.calls)
+	decryptor.blocked = false
+	require.NoError(t, f.controller.reconcilePending(t.Context()))
+	require.Zero(t, f.build.calls+f.deploy.calls, "recovering a dependency cannot execute an already refused decision")
+	require.NoError(t, f.store.Close())
+	require.NoError(t, f.outbox.Close())
+	store, err := localstore.Open(f.eventsPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	outbox, err := localstore.OpenOutbox(f.outboxPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, outbox.Close()) })
+	runtimeSource, err := NewCanonicalRuntimeSource(store, f.serviceKey.Public().Hex())
+	require.NoError(t, err)
+	restarted := &ToolCanonicalController{Base: &CanonicalAutoApplySource{Runtime: runtimeSource}, Outbox: outbox,
+		DeliveryTarget: f.controller.DeliveryTarget, AllowedAuthors: f.controller.AllowedAuthors,
+		ImageRepo: f.controller.ImageRepo, InstallerVersion: f.controller.InstallerVersion,
+		Decryptor: decryptor, Builder: f.build, DeployEffect: f.deploy, Lock: f.controller.Lock, Signer: f.controller.Signer,
+		Enqueue: func(_ context.Context, event nostr.Event) error {
+			_, err := outbox.Enqueue(localstore.OutboxEntry{Event: event, Target: "default"})
+			if err == nil {
+				commitCheckpointTestRound(t, outbox, event)
+			}
+			return err
+		}}
+	require.NoError(t, restarted.reconcilePending(t.Context()))
+	require.Zero(t, f.build.calls+f.deploy.calls, "restart must replay refusal, never the external effect")
+	retained, err := restarted.executor(nil, nil, toolDecisionFamily, "tool-decision").readReceipt(f.controllerID())
+	require.NoError(t, err)
+	require.Equal(t, refused.Checkpoint.ID, retained.Checkpoint.ID)
+	require.Equal(t, refused.Sequence, retained.Sequence)
 }

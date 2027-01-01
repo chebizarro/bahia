@@ -3,7 +3,6 @@ package mcp
 import (
 	"context"
 	"fmt"
-	nostrpool "github.com/openagentsinc/bahia/internal/adapters/nostr"
 	"time"
 
 	"github.com/google/uuid"
@@ -135,23 +134,6 @@ func (s *Server) handleGetDeploymentStatus(ctx context.Context, args map[string]
 	return jsonResult(result)
 }
 
-func (s *Server) handleLLMListRoutes(ctx context.Context, args map[string]interface{}) (*ToolResult, error) {
-	registry, errResult := s.requireLLMRegistry()
-	if errResult != nil {
-		return errResult, nil
-	}
-	limit, offset := limitOffsetArgs(args, 100)
-	routes, err := registry.ListRoutes(ctx, limit, offset)
-	if err != nil {
-		return errorResult(fmt.Sprintf("failed to list LLM routes: %v", err)), nil
-	}
-	out := make([]map[string]interface{}, 0, len(routes))
-	for i := range routes {
-		out = append(out, llmRouteToMap(&routes[i]))
-	}
-	return jsonResult(map[string]interface{}{"routes": out, "total": len(out), "registry_kind": nostrpool.KindLLMRouteRegistry})
-}
-
 func (s *Server) handleListArtifacts(ctx context.Context, args map[string]interface{}) (*ToolResult, error) {
 	serviceIDStr, _ := args["service_id"].(string)
 	limit := 20
@@ -228,32 +210,6 @@ func (s *Server) handleListBuilds(ctx context.Context, args map[string]interface
 	result := map[string]interface{}{
 		"builds": buildsToMaps(builds),
 		"total":  len(builds),
-	}
-	return jsonResult(result)
-}
-
-func (s *Server) handleGetBuild(ctx context.Context, args map[string]interface{}) (*ToolResult, error) {
-	buildIDStr, _ := args["build_id"].(string)
-
-	buildID, err := uuid.Parse(buildIDStr)
-	if err != nil {
-		return errorResult(fmt.Sprintf("invalid build_id: %v", err)), nil
-	}
-
-	build, denied := s.authorizeBuildPermission(ctx, buildID, domain.PermReadServices)
-	if denied != nil {
-		return denied, nil
-	}
-
-	result := map[string]interface{}{
-		"id":         build.ID.String(),
-		"service_id": build.ServiceID.String(),
-		"git_sha":    build.GitSHA,
-		"git_ref":    build.GitRef,
-		"status":     build.Status,
-		"ci_system":  build.CISystem,
-		"ci_run_id":  build.CIRunID,
-		"created_at": build.CreatedAt.Format("2006-01-02T15:04:05Z"),
 	}
 	return jsonResult(result)
 }
@@ -365,31 +321,6 @@ func (s *Server) handleGetRun(ctx context.Context, args map[string]interface{}) 
 	}
 
 	result := runToMap(run)
-	return jsonResult(result)
-}
-
-func (s *Server) handleListSecrets(ctx context.Context, args map[string]interface{}) (*ToolResult, error) {
-	secretsRepo := legacyFor(s).Secrets
-	if secretsRepo == nil {
-		return errorResult("secret management tools are not configured"), nil
-	}
-
-	serviceIDStr, _ := args["service_id"].(string)
-
-	serviceID, err := uuid.Parse(serviceIDStr)
-	if err != nil {
-		return errorResult(fmt.Sprintf("invalid service_id: %v", err)), nil
-	}
-
-	secrets, err := secretsRepo.ListByService(ctx, serviceID)
-	if err != nil {
-		return errorResult(fmt.Sprintf("failed to list secrets: %v", err)), nil
-	}
-
-	result := map[string]interface{}{
-		"secrets": secretsToMaps(secrets),
-		"total":   len(secrets),
-	}
 	return jsonResult(result)
 }
 

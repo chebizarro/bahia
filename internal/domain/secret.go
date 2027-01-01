@@ -74,18 +74,3 @@ type SecretRef struct {
 	CreatedAt        time.Time            `json:"created_at"`
 	UpdatedAt        time.Time            `json:"updated_at"`
 }
-
-// ToRef converts a ServiceSecret to a SecretRef (strips the encrypted value).
-func (s *ServiceSecret) ToRef() SecretRef {
-	return SecretRef{
-		ID:               s.ID,
-		ServiceID:        s.ServiceID,
-		EnvironmentID:    s.EnvironmentID,
-		Name:             s.Name,
-		EncryptionMethod: s.EncryptionMethod,
-		Version:          s.Version,
-		CreatedBy:        s.CreatedBy,
-		CreatedAt:        s.CreatedAt,
-		UpdatedAt:        s.UpdatedAt,
-	}
-}

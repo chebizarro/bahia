@@ -107,7 +107,7 @@ func TestF74bNotificationWindowIsBoundedAndTombstoned(t *testing.T) {
 	channelID := uuid.New()
 	logs := make([]domain.NotificationLog, 80)
 	for i := range logs {
-		logs[i] = domain.NotificationLog{ID: uuid.New(), ChannelID: channelID, Payload: map[string]any{"recipient": strings.Repeat("secret", 200)}, LastError: strings.Repeat("x", 600)}
+		logs[i] = domain.NotificationLog{ID: uuid.New(), ChannelID: channelID, Status: domain.NotificationStatusSent, Payload: map[string]any{"recipient": strings.Repeat("secret", 200)}, LastError: strings.Repeat("x", 600)}
 	}
 	if err := pub.PublishNotificationWindow(ctx, channelID, logs, false); err != nil {
 		t.Fatal(err)
@@ -230,46 +230,17 @@ func TestF74bPackageIntentAndApprovalMutationPublishing(t *testing.T) {
 	}
 }
 
-type f74bNotificationRepo struct {
-	repository.NotificationRepository
-	logs    []domain.NotificationLog
-	deletes int
-}
-
-func (r *f74bNotificationRepo) CreateLog(_ context.Context, log *domain.NotificationLog) error {
-	r.logs = append(r.logs, *log)
-	return nil
-}
-func (r *f74bNotificationRepo) UpdateLog(_ context.Context, log *domain.NotificationLog) error {
-	for i := range r.logs {
-		if r.logs[i].ID == log.ID {
-			r.logs[i] = *log
-			return nil
-		}
-	}
-	return nil
-}
-func (r *f74bNotificationRepo) ListLogsByChannel(_ context.Context, id uuid.UUID, _ int) ([]domain.NotificationLog, error) {
-	out := []domain.NotificationLog{}
-	for _, log := range r.logs {
-		if log.ChannelID == id {
-			out = append(out, log)
-		}
-	}
-	return out, nil
-}
-func (r *f74bNotificationRepo) DeleteChannel(context.Context, uuid.UUID) error {
-	r.deletes++
-	return nil
-}
-
 func TestF74bNotificationRepositoryPublishesOnCreateUpdateDelete(t *testing.T) {
 	ctx := context.Background()
-	pub, sink, _ := f74bTestPublisher(t)
-	inner := &f74bNotificationRepo{}
-	repo := NewCanonicalNotificationRepository(inner, pub)
-	channelID := uuid.New()
-	log := &domain.NotificationLog{ID: uuid.New(), ChannelID: channelID, Status: domain.NotificationStatusPending}
+	script := newRelayScript()
+	daemon := startLocalHistoryDaemon(t, t.TempDir(), script)
+	pub := NewF74bCanonicalPublisher(daemon.projector, &mockConfidentialEncryptor{})
+	repo := NewCanonicalNotificationRepository(pub)
+	channel := &domain.NotificationChannel{ID: uuid.New(), OrgID: uuid.New(), Name: "alerts", ChannelType: domain.ChannelTypeWebhook, Enabled: true}
+	if err := repo.CreateChannel(ctx, channel); err != nil {
+		t.Fatal(err)
+	}
+	log := &domain.NotificationLog{ID: uuid.New(), ChannelID: channel.ID, Status: domain.NotificationStatusPending}
 	if err := repo.CreateLog(ctx, log); err != nil {
 		t.Fatal(err)
 	}
@@ -277,20 +248,22 @@ func TestF74bNotificationRepositoryPublishesOnCreateUpdateDelete(t *testing.T) {
 	if err := repo.UpdateLog(ctx, log); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.DeleteChannel(ctx, channelID); err != nil {
+	if err := repo.DeleteChannel(ctx, channel.ID); err != nil {
 		t.Fatal(err)
 	}
-	if len(inner.logs) != 1 || inner.logs[0].Status != domain.NotificationStatusSent || inner.deletes != 1 {
-		t.Fatal("notification mutations did not reach repository")
+	events := script.sent(cpRelayA)
+	if len(events) != 5 {
+		t.Fatalf("expected channel, pending, sent and two tombstones, got %d", len(events))
 	}
-	events := sink.byKind(KindCASControlState)
-	if len(events) != 3 || !hasTag(events[2].Tags, "deleted", "true") {
-		t.Fatalf("expected create/update/tombstone, got %d", len(events))
+	record, err := NewLocalEventRepository(daemon.store, nil).LatestByCoordinate(ctx, KindCASControlState, notificationLogDTag(channel.ID))
+	if err != nil || record == nil || !hasTag(recordTags(*record), "deleted", "true") {
+		t.Fatalf("notification tombstone missing: %v", err)
 	}
-	for _, ev := range events {
-		if !hasTag(ev.Tags, "d", notificationLogDTag(channelID)) {
-			t.Fatal("notification coordinate drifted")
-		}
+	if channels, err := repo.ListChannels(ctx, false); err != nil || len(channels) != 0 {
+		t.Fatalf("deleted channel remains: %v %v", channels, err)
+	}
+	if logs, err := repo.ListRecentLogs(ctx, 50); err != nil || len(logs) != 0 {
+		t.Fatalf("deleted log window remains: %v %v", logs, err)
 	}
 }
 
@@ -320,5 +293,22 @@ func TestF74bToolIntentAndProfileTombstones(t *testing.T) {
 	}
 	if !hasTag(events[3].Tags, "deleted", "true") || !hasTag(events[3].Tags, "d", toolProfileDTag(profile.ServiceID, profile.EnvironmentID)) {
 		t.Fatal("tool profile tombstone mismatched")
+	}
+}
+
+func TestF74bNotificationSnapshotCannotEraseUnresolved(t *testing.T) {
+	pub, sink, _ := f74bTestPublisher(t)
+	channel := uuid.New()
+	log := domain.NotificationLog{ID: uuid.New(), ChannelID: channel, Status: domain.NotificationStatusRetrying, Payload: map[string]any{"body": "accepted payload"}}
+	if err := pub.PublishNotificationWindow(t.Context(), channel, []domain.NotificationLog{log}, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, deleted := range []bool{false, true} {
+		if err := pub.PublishNotificationWindow(t.Context(), channel, nil, deleted); err == nil {
+			t.Fatalf("snapshot erased unresolved state (deleted=%t)", deleted)
+		}
+	}
+	if got := len(sink.byKind(KindCASControlState)); got != 1 {
+		t.Fatalf("refusal published a new head: %d", got)
 	}
 }

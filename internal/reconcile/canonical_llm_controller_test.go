@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	llmadapter "github.com/openagentsinc/bahia/internal/adapters/llm"
 	"github.com/openagentsinc/bahia/internal/adapters/nostr/localstore"
+	"github.com/openagentsinc/bahia/internal/config"
 	"github.com/openagentsinc/bahia/internal/controlplane"
 	"github.com/openagentsinc/bahia/internal/domain"
 	"github.com/openagentsinc/bahia/internal/kinds"
@@ -41,13 +42,21 @@ type llmGatewayStub struct {
 	blackhole bool
 }
 
+func (g *llmGatewayStub) InspectNamespace(context.Context, string) (llmadapter.GatewayNamespaceInspection, error) {
+	inventory := llmadapter.GatewayNamespaceInspection{NamespaceID: "fixture-physical-gateway", Complete: true}
+	if g.obs != nil {
+		inventory.Routes = []llmadapter.GatewayResource{{RouteName: g.obs.RouteName, PublicModel: g.obs.PublicModel, Path: g.obs.Path, ManagedConfigHash: g.obs.GatewayConfigHash}}
+	}
+	return inventory, nil
+}
+
 func (g *llmGatewayStub) UpsertRoute(_ context.Context, _ string, spec llmadapter.GatewayRouteSpec) (*llmadapter.GatewayRouteObservation, error) {
 	g.calls++
 	if g.blackhole {
 		return nil, nil
 	}
 	g.obs = &llmadapter.GatewayRouteObservation{RouteName: spec.RouteName, Status: domain.GatewayRouteStatusSynced,
-		GatewayConfigHash: spec.ManagedConfigHash()}
+		GatewayConfigHash: spec.ManagedConfigHash(), PublicModel: spec.PublicModel, Path: spec.CanonicalPath()}
 	return g.obs, nil
 }
 func (g *llmGatewayStub) GetRoute(context.Context, string, string) (*llmadapter.GatewayRouteObservation, error) {
@@ -166,6 +175,9 @@ func newLLMFixture(t *testing.T, protected, withSecret bool) *llmFixture {
 		},
 		Enqueue: func(_ context.Context, event nostr.Event) error {
 			_, err := outbox.Enqueue(localstore.OutboxEntry{Event: event, Target: "default"})
+			if err == nil {
+				commitCheckpointTestRound(t, outbox, event)
+			}
 			return err
 		},
 	}
@@ -301,14 +313,14 @@ func TestCanonicalLLMDeployApprovalReplayAndDenialWithoutDatabase(t *testing.T) 
 		t.Run(action, func(t *testing.T) {
 			f := newLLMFixture(t, action != "direct", false)
 			f.deploy(t)
-			require.NoError(t, f.controller.ReconcilePending(t.Context()))
+			require.NoError(t, f.controller.reconcilePending(t.Context()))
 			var decision *controlplane.Intent
 			if action != "direct" {
 				require.Zero(t, f.gateway.calls, "protected deployment waits for approval")
 				decision = f.decide(t, action)
 			}
-			require.NoError(t, f.controller.ReconcilePending(t.Context()))
-			require.NoError(t, f.controller.ReconcilePending(t.Context()))
+			require.NoError(t, f.controller.reconcilePending(t.Context()))
+			require.NoError(t, f.controller.reconcilePending(t.Context()))
 			receipt, err := f.controller.executor(nil, nil).readReceipt(uuid.MustParse(f.request.IntentID))
 			require.NoError(t, err)
 			require.NotNil(t, receipt)
@@ -325,7 +337,7 @@ func TestCanonicalLLMDeployApprovalReplayAndDenialWithoutDatabase(t *testing.T) 
 			if decision != nil {
 				require.NoError(t, f.controller.HandleLLMIntent(t.Context(), decision))
 			}
-			require.NoError(t, f.controller.ReconcilePending(t.Context()))
+			require.NoError(t, f.controller.reconcilePending(t.Context()))
 			if action == "reject" {
 				require.Zero(t, f.gateway.calls)
 			} else {
@@ -346,13 +358,13 @@ func TestCanonicalLLMApprovalWaitsForExactRequestQuorumProof(t *testing.T) {
 		map[string]any{"deployment_intent_id": f.request.IntentID})
 	_, err = f.store.SaveEvent(*approval.Event)
 	require.NoError(t, err)
-	require.ErrorIs(t, f.controller.HandleLLMIntent(t.Context(), approval), ErrFreshDecisionRequired)
-	require.NoError(t, f.controller.ReconcilePending(t.Context()))
+	require.ErrorIs(t, f.controller.HandleLLMIntent(t.Context(), approval), errAcceptanceProofPending)
+	require.NoError(t, f.controller.reconcilePending(t.Context()))
 	require.Zero(t, f.gateway.calls)
 	f.accept(t, f.request)
 	require.NoError(t, f.controller.HandleLLMIntent(t.Context(), approval))
 	f.accept(t, approval)
-	require.NoError(t, f.controller.ReconcilePending(t.Context()))
+	require.NoError(t, f.controller.reconcilePending(t.Context()))
 	require.Equal(t, 1, f.gateway.calls)
 }
 
@@ -384,7 +396,7 @@ func TestCanonicalLLMRefusesMovedWinnersAndPinnedSignetVersion(t *testing.T) {
 			case "gateway-admin":
 				f.controller.GatewayAdminRevision = "gateway-admin-v2"
 			}
-			require.NoError(t, f.controller.ReconcilePending(t.Context()))
+			require.NoError(t, f.controller.reconcilePending(t.Context()))
 			require.Zero(t, f.gateway.calls)
 			receipt, err := f.controller.executor(nil, nil).readReceipt(uuid.MustParse(f.request.IntentID))
 			require.NoError(t, err)
@@ -407,7 +419,7 @@ func TestCanonicalLLMBindsSignetVersionWithoutPersistingValue(t *testing.T) {
 	require.Equal(t, "llm-credential", admission.Snapshot.SecretPins[0].CredentialID)
 	require.Equal(t, 7, admission.Snapshot.SecretPins[0].Version)
 	require.NotContains(t, string(staged), "private-value")
-	require.NoError(t, f.controller.ReconcilePending(t.Context()))
+	require.NoError(t, f.controller.reconcilePending(t.Context()))
 	require.Equal(t, 1, f.gateway.calls)
 	stored, err := f.outbox.GetControlRecord(llmRouteReceiptFamily, f.request.IntentID)
 	require.NoError(t, err)
@@ -429,7 +441,7 @@ func TestCanonicalLLMRefusesObservedRequestOrApprovalConflict(t *testing.T) {
 			require.NoError(t, moved.Sign(f.actorKey))
 			_, err := f.store.SaveEvent(moved)
 			require.NoError(t, err)
-			require.NoError(t, f.controller.ReconcilePending(t.Context()))
+			require.NoError(t, f.controller.reconcilePending(t.Context()))
 			require.Zero(t, f.gateway.calls)
 			receipt, err := f.controller.executor(nil, nil).readReceipt(uuid.MustParse(f.request.IntentID))
 			require.NoError(t, err)
@@ -441,7 +453,7 @@ func TestCanonicalLLMRefusesObservedRequestOrApprovalConflict(t *testing.T) {
 func TestCanonicalLLMRollbackUsesPreviousTerminalRelease(t *testing.T) {
 	f := newLLMFixture(t, false, false)
 	f.deploy(t)
-	require.NoError(t, f.controller.ReconcilePending(t.Context()))
+	require.NoError(t, f.controller.reconcilePending(t.Context()))
 	first := f.releaseID
 	second := uuid.New()
 	secondRelease := llmSignedIntentAt(t, f.actorKey, f.orgID, "release-register", "llm-release:"+second.String(),
@@ -460,7 +472,7 @@ func TestCanonicalLLMRollbackUsesPreviousTerminalRelease(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.controller.HandleLLMIntent(t.Context(), secondRequest))
 	f.accept(t, secondRequest)
-	require.NoError(t, f.controller.ReconcilePending(t.Context()))
+	require.NoError(t, f.controller.reconcilePending(t.Context()))
 	require.Equal(t, 2, f.gateway.calls)
 	rollback := llmSignedIntentAt(t, f.actorKey, f.orgID, "rollback", f.routeID.String()+":"+f.envID.String(),
 		map[string]any{"route_id": f.routeID.String(), "environment_id": f.envID.String()},
@@ -469,13 +481,13 @@ func TestCanonicalLLMRollbackUsesPreviousTerminalRelease(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.controller.HandleLLMIntent(t.Context(), rollback))
 	f.accept(t, rollback)
-	require.NoError(t, f.controller.ReconcilePending(t.Context()))
+	require.NoError(t, f.controller.reconcilePending(t.Context()))
 	require.Equal(t, 3, f.gateway.calls)
 	receipt, err := f.controller.executor(nil, nil).readReceipt(uuid.MustParse(rollback.IntentID))
 	require.NoError(t, err)
 	require.Equal(t, "terminal", receipt.Phase)
 	require.Equal(t, first, receipt.Snapshot.LLM.Release.ID)
-	require.NoError(t, f.controller.ReconcilePending(t.Context()))
+	require.NoError(t, f.controller.reconcilePending(t.Context()))
 	require.Equal(t, 3, f.gateway.calls)
 }
 
@@ -483,7 +495,7 @@ func TestCanonicalLLMAmbiguousPriorEffectBlocksLaterRouteDecision(t *testing.T) 
 	f := newLLMFixture(t, false, false)
 	f.gateway.blackhole = true
 	f.deploy(t)
-	require.ErrorIs(t, f.controller.ReconcilePending(t.Context()), ErrAutoApplyRecoveryRequired)
+	require.ErrorIs(t, f.controller.reconcilePending(t.Context()), ErrAutoApplyRecoveryRequired)
 	first, err := f.controller.executor(nil, nil).readReceipt(uuid.MustParse(f.request.IntentID))
 	require.NoError(t, err)
 	require.Equal(t, "recovery_required", first.Phase)
@@ -497,4 +509,67 @@ func TestCanonicalLLMAmbiguousPriorEffectBlocksLaterRouteDecision(t *testing.T) 
 	require.NoError(t, err)
 	require.ErrorIs(t, f.controller.HandleLLMIntent(t.Context(), newRequest), ErrAutoApplyRecoveryRequired)
 	require.Equal(t, 1, f.gateway.calls)
+}
+
+func TestCanonicalLLMPhysicalOwnerRejectsSecondEnvironmentThroughAdmission(t *testing.T) {
+	f := newLLMFixture(t, false, false)
+	f.deploy(t)
+	other := uuid.New()
+	saveCanonicalRuntimeJSON(t, f.store, f.serviceKey, kinds.EnvironmentRegistry, other.String(), canonicalEnvironment{Environment: domain.Environment{ID: other, OrgID: f.orgID, Name: "staging"}}, 101)
+	request := llmSignedIntent(t, f.actorKey, f.orgID, "deploy", f.routeID.String()+":"+other.String(), map[string]any{"route_id": f.routeID.String(), "environment_id": other.String(), "release_id": f.releaseID.String()})
+	_, err := f.store.SaveEvent(*request.Event)
+	require.NoError(t, err)
+	require.ErrorIs(t, f.controller.HandleLLMIntent(t.Context(), request), ErrGatewayTransitionRequired)
+	raw, err := f.outbox.GetControlRecord(llmPendingFamily, request.IntentID)
+	require.NoError(t, err)
+	require.Nil(t, raw)
+	require.NoError(t, f.controller.reconcilePending(t.Context()))
+	require.Equal(t, 1, f.gateway.calls)
+}
+
+func TestCanonicalLLMRealGatewayAuthorityRevisionFencesPendingEffect(t *testing.T) {
+	for _, change := range []string{"version", "requester", "owner", "label", "signet", "relays", "endpoint", "timeout"} {
+		t.Run(change, func(t *testing.T) {
+			f := newLLMFixture(t, false, false)
+			ep := config.LLMGatewayEndpointConfig{BaseURL: "https://gateway.internal", Timeout: time.Second, AdminCredential: &config.SystemKeyConfig{KeyID: "fleet", CredentialID: "cred_" + strings.Repeat("a", 64), Version: 1}}
+			authority := config.SecretStoreConfig{Backend: "signet", Signet: config.SecretStoreSignetConfig{Pubkey: nostr.Generate().Public().Hex(), Owner: "vault", Relays: []string{"wss://signet.internal"}, RequestTimeout: time.Second}}
+			requester := nostr.Generate().Public().Hex()
+			_, revision, err := llmadapter.SignetGatewayEndpoint(ep, authority, requester, f.secret)
+			require.NoError(t, err)
+			f.controller.GatewayAdminRevision = revision
+			f.deploy(t)
+			retained, err := f.outbox.GetControlRecord(llmPendingFamily, f.request.IntentID)
+			require.NoError(t, err)
+			require.Contains(t, string(retained), revision)
+			require.NotContains(t, string(retained), "canary")
+			switch change {
+			case "version":
+				ep.AdminCredential.Version++
+			case "requester":
+				requester = nostr.Generate().Public().Hex()
+			case "owner":
+				authority.Signet.Owner = "other-vault"
+			case "label":
+				ep.AdminCredential.KeyID = "other"
+			case "signet":
+				authority.Signet.Pubkey = nostr.Generate().Public().Hex()
+			case "relays":
+				authority.Signet.Relays = []string{"wss://other-signet.internal"}
+			case "endpoint":
+				ep.BaseURL = "https://other-gateway.internal"
+			case "timeout":
+				ep.Timeout++
+			}
+			_, changed, err := llmadapter.SignetGatewayEndpoint(ep, authority, requester, f.secret)
+			require.NoError(t, err)
+			require.NotEqual(t, revision, changed)
+			f.controller.GatewayAdminRevision = changed
+			require.NoError(t, f.controller.reconcilePending(t.Context()))
+			require.Zero(t, f.gateway.calls)
+			receipt, err := f.controller.executor(nil, nil).readReceipt(uuid.MustParse(f.request.IntentID))
+			require.NoError(t, err)
+			require.NotNil(t, receipt)
+			require.Equal(t, "refused", receipt.Phase)
+		})
+	}
 }

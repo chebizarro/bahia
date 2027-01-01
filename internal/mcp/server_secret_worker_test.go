@@ -1,109 +1,14 @@
 package mcp
 
 import (
-	"context"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/openagentsinc/bahia/internal/domain"
-	"github.com/openagentsinc/bahia/internal/repository"
 	"go.uber.org/zap"
 )
-
-type testSecretRepo struct {
-	secrets map[uuid.UUID]*domain.ServiceSecret
-}
-
-func newTestSecretRepo() *testSecretRepo {
-	return &testSecretRepo{secrets: make(map[uuid.UUID]*domain.ServiceSecret)}
-}
-
-func (r *testSecretRepo) Create(_ context.Context, s *domain.ServiceSecret) error {
-	copy := *s
-	r.secrets[s.ID] = &copy
-	return nil
-}
-
-func (r *testSecretRepo) GetByID(_ context.Context, id uuid.UUID) (*domain.ServiceSecret, error) {
-	secret, ok := r.secrets[id]
-	if !ok {
-		return nil, nil
-	}
-	copy := *secret
-	return &copy, nil
-}
-
-func (r *testSecretRepo) ListByService(_ context.Context, serviceID uuid.UUID) ([]domain.ServiceSecret, error) {
-	out := make([]domain.ServiceSecret, 0)
-	for _, secret := range r.secrets {
-		if secret.ServiceID == serviceID {
-			out = append(out, *secret)
-		}
-	}
-	return out, nil
-}
-
-func (r *testSecretRepo) ListByServiceAndEnv(_ context.Context, serviceID, envID uuid.UUID) ([]domain.ServiceSecret, error) {
-	out := make([]domain.ServiceSecret, 0)
-	for _, secret := range r.secrets {
-		if secret.ServiceID == serviceID && secret.EnvironmentID != nil && *secret.EnvironmentID == envID {
-			out = append(out, *secret)
-		}
-	}
-	return out, nil
-}
-
-func (r *testSecretRepo) ListEffective(_ context.Context, serviceID, envID uuid.UUID) ([]domain.ServiceSecret, error) {
-	out := make([]domain.ServiceSecret, 0)
-	for _, secret := range r.secrets {
-		if secret.ServiceID != serviceID {
-			continue
-		}
-		if secret.EnvironmentID == nil || *secret.EnvironmentID == envID {
-			out = append(out, *secret)
-		}
-	}
-	return out, nil
-}
-
-func (r *testSecretRepo) Update(_ context.Context, s *domain.ServiceSecret) error {
-	current, ok := r.secrets[s.ID]
-	if !ok {
-		return repository.ErrNotFound
-	}
-	if s.Version != current.Version {
-		return repository.ErrConflict
-	}
-	copy := *s
-	copy.Version++ // PgSecretRepository increments only after matching current version.
-	s.Version = copy.Version
-	r.secrets[s.ID] = &copy
-	return nil
-}
-
-func (r *testSecretRepo) RecordSecretAccessAudit(context.Context, *domain.SecretAccessAudit) error {
-	return nil
-}
-
-func (r *testSecretRepo) Delete(_ context.Context, id uuid.UUID) error {
-	delete(r.secrets, id)
-	return nil
-}
-
-func (r *testSecretRepo) DeleteByName(_ context.Context, serviceID uuid.UUID, envID *uuid.UUID, name string) error {
-	for id, secret := range r.secrets {
-		if secret.ServiceID != serviceID || secret.Name != name {
-			continue
-		}
-		if (envID == nil && secret.EnvironmentID == nil) || (envID != nil && secret.EnvironmentID != nil && *envID == *secret.EnvironmentID) {
-			delete(r.secrets, id)
-			return nil
-		}
-	}
-	return nil
-}
 
 func TestGetTools_IncludesSecretCRUD(t *testing.T) {
 	server := newTestServerWithOptions(nil, zap.NewNop(), ServerDeps{})

@@ -3,7 +3,6 @@ package app
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -60,7 +59,6 @@ import (
 	"github.com/openagentsinc/bahia/internal/mcp"
 	"github.com/openagentsinc/bahia/internal/nostrout"
 	"github.com/openagentsinc/bahia/internal/nostrutil"
-	"github.com/openagentsinc/bahia/internal/notifications"
 	"github.com/openagentsinc/bahia/internal/pipeline"
 	"github.com/openagentsinc/bahia/internal/reconcile"
 	"github.com/openagentsinc/bahia/internal/relayguard"
@@ -712,7 +710,7 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 		autoApplySource = &reconcile.CanonicalAutoApplySource{Runtime: canonicalRuntime, Secrets: secretResolver}
 		autoApplyExecutor = &reconcile.CanonicalAutoApplyExecutor{
 			Source: autoApplySource, Effect: reconcile.DockerAutoApplyEffect{Resolver: runtimeResolver},
-			Lock: runtimeApplyLock, Outbox: localOutbox, Signer: serviceKeyer,
+			Lock: runtimeApplyLock, Outbox: localOutbox, Signer: serviceKeyer, DeliveryTarget: nostrPub.Target(),
 			Enqueue: func(ctx context.Context, ev nostr.Event) error {
 				return nostrPub.Enqueue(ctx, ev, "auto-apply-status", nil)
 			},
@@ -2599,13 +2597,7 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 	}
 
 	// Notification system.
-	notifRepo := nostrAdapter.NewCanonicalNotificationRepository(repository.NewPgNotificationRepository(pool), f74bCanonical)
-	notifDispatcher := notifications.NewDispatcher(notifRepo, logger)
-	notifDispatcher.RegisterSender(domain.ChannelTypeWebhook, notifications.NewWebhookSender())
-	if serviceKeyer != nil {
-		notifDispatcher.RegisterSender(domain.ChannelTypeNostrDM, notifications.NewNostrDMSender(relayPool, serviceKeyer, logger))
-	}
-	notifDispatcher.SetupSubscriptions(publisher)
+	notifRepo, notifDispatcher := newNotificationSystem(f74bCanonical, relayPool, serviceKeyer, publisher, logger)
 
 	// --- Secret and notification intent handlers ---
 	// Sensitive domains whose intents arrive as NIP-59 gift wraps (kind 1059)
@@ -2660,11 +2652,6 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 		logger.Info("secret intent handler registered", zap.Bool("secret_store", secretValues != nil), zap.Bool("sql_secret_index", secretRepo != nil))
 	}
 
-	// NotificationCanonicalPublisher strips sensitive fields (webhook URLs,
-	// secrets, credentials) from published content.
-	notifOrgResolver := controlplane.NewRepoBackedNotificationOrgResolver(notifRepo)
-	notifCanonical := nostrAdapter.NewNotificationCanonicalPublisher(nostrProjector, confidentialEncryptor, notifOrgResolver, logger)
-
 	// Register the notification intent handler when the notification domain is
 	// enabled. The dispatcher's OnChannelChanged method is the event-driven
 	// channel-change notifier; no DB polling runs.
@@ -2677,7 +2664,6 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 			controlplane.NotificationIntentHandlerConfig{
 				Registry:       notifRepo,
 				Owners:         notifOwners,
-				Publisher:      notifCanonical,
 				Notifier:       notifDispatcher,
 				TestDispatcher: notifDispatcher,
 				Status:         intentStatus,
@@ -2717,22 +2703,23 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 		}
 		bgManager.RegisterWithOptions(canonicalTool, RunnerRequired(false))
 	}
-	// Only the observable, idempotent external-API gateway effect is enabled.
-	// Unversioned gateway admin tokens cannot be atomically bound to a decision.
+	// Canonical gateway effects require fresh complete physical namespace evidence
+	// and exact-version administration credentials through the shared HTTP manager.
 	var canonicalLLM *reconcile.LLMCanonicalController
 	if cfg.LLM.Enabled && enabledDomains["llm"] && canonicalRuntime != nil &&
 		confidentialEncryptor != nil && serviceKeyer != nil && nostrPub != nil && llmIntentHandler != nil {
 		gatewayRef := strings.TrimSpace(cfg.LLM.DefaultGatewayRef)
 		gatewayAdminRevision := ""
 		var gateway llmadapter.GatewayRouteManager
-		if endpoint, ok := cfg.LLM.Gateways[gatewayRef]; ok && gatewayRef != "" &&
-			strings.TrimSpace(endpoint.AuthToken) == "" && strings.TrimSpace(endpoint.AuthTokenFile) == "" {
+		if endpoint, ok := cfg.LLM.Gateways[gatewayRef]; ok && gatewayRef != "" && endpoint.AdminCredential != nil && secretStore != nil {
+			configured, revision, bindingErr := llmadapter.SignetGatewayEndpoint(endpoint, cfg.SecretStore, secretStore.RequesterPubkey(), secretValues)
+			if bindingErr != nil {
+				return nil, fmt.Errorf("configure canonical gateway admin: %w", bindingErr)
+			}
 			gateway = llmadapter.NewHTTPGatewayRouteManager(llmadapter.GatewayHTTPConfig{
-				Endpoints: map[string]llmadapter.GatewayHTTPEndpointConfig{gatewayRef: {
-					Type: endpoint.Type, BaseURL: endpoint.BaseURL, Timeout: endpoint.Timeout,
-				}},
+				Endpoints: map[string]llmadapter.GatewayHTTPEndpointConfig{gatewayRef: configured},
 			}, nil)
-			gatewayAdminRevision = fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d", endpoint.Type, endpoint.BaseURL, endpoint.Timeout))))
+			gatewayAdminRevision = revision
 		} else {
 			gatewayRef = ""
 		}
@@ -2785,7 +2772,7 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 		} else {
 			message := "encrypted canonical LLM release receipts enabled; external route effect paused until an observable credential-pinned gateway is configured (bahia-4f10q.2.2)"
 			if canonicalLLM.Gateway != nil {
-				message = "encrypted canonical LLM release receipts and external-API route effects enabled; runtime-managed provisioning and unversioned gateway-admin credentials remain paused (bahia-4f10q.2.2)"
+				message = "encrypted canonical LLM release receipts and Signet-pinned gateway administration configured; each external route effect requires authenticated complete physical namespace evidence and matching effective route observation (bahia-4f10q.2.2)"
 			}
 			healthProvider.RegisterCheck("llm_provisioning_recovery", func() HealthCheck {
 				return HealthCheck{Name: "llm_provisioning_recovery", Status: HealthStatusWarn,
@@ -3339,11 +3326,11 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 	var nip98Validator *auth.NIP98Validator
 	var nip05Resolver *auth.NIP05Resolver
 	if cfg.Auth.Enabled {
+		var sharedReplays auth.NIP98ReplayStore
 		if dbAvailable {
-			nip98Validator = auth.NewNIP98Validator(auth.DefaultNIP98Config(), auth.NewPGNIP98ReplayStore(pool))
-		} else {
-			logger.Error("NIP-98 authentication unavailable without durable replay storage")
+			sharedReplays = auth.NewPGNIP98ReplayStore(pool)
 		}
+		nip98Validator = auth.NewNIP98Validator(auth.DefaultNIP98Config(), auth.NewDurableNIP98ReplayStore(localOutbox, sharedReplays))
 		if len(cfg.Adoption.AllowedEmails) > 0 || len(cfg.DirectRuntime.AllowedEmails) > 0 || len(cfg.LLM.AllowedEmails) > 0 {
 			nip05Resolver = auth.NewNIP05Resolver()
 		}
@@ -5088,25 +5075,6 @@ func compactBootstrapAuthors(groups ...[]string) []string {
 		return nil
 	}
 	return authors
-}
-
-func llmGatewayHTTPConfig(cfg config.LLMControlplaneConfig) (llmadapter.GatewayHTTPConfig, error) {
-	endpoints := make(map[string]llmadapter.GatewayHTTPEndpointConfig, len(cfg.Gateways))
-	for ref, ep := range cfg.Gateways {
-		authToken := strings.TrimSpace(ep.AuthToken)
-		if file := strings.TrimSpace(ep.AuthTokenFile); file != "" {
-			raw, err := os.ReadFile(file)
-			if err != nil {
-				return llmadapter.GatewayHTTPConfig{}, fmt.Errorf("read llm.gateways.%s.auth_token_file %q: %w", ref, file, err)
-			}
-			authToken = strings.TrimSpace(string(raw))
-			if authToken == "" {
-				return llmadapter.GatewayHTTPConfig{}, fmt.Errorf("llm.gateways.%s.auth_token_file %q is empty", ref, file)
-			}
-		}
-		endpoints[ref] = llmadapter.GatewayHTTPEndpointConfig{Type: ep.Type, BaseURL: ep.BaseURL, AuthToken: authToken, Timeout: ep.Timeout}
-	}
-	return llmadapter.GatewayHTTPConfig{Endpoints: endpoints}, nil
 }
 
 type fipsSubscriberLifecycle interface {
