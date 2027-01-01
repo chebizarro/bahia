@@ -1,7 +1,9 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"runtime/pprof"
 	"sync"
 	"time"
 
@@ -381,6 +383,18 @@ func (m *BackgroundManager) WaitUntil(ctx context.Context) []string {
 		}
 	}
 	return running
+}
+
+// goroutineStacks returns what every goroutine of the process is doing, with
+// identical stacks counted once. It is logged when runners outlive shutdown:
+// the stack a runner is parked on is the only record of why it did not stop,
+// and the process is about to exit.
+func goroutineStacks() string {
+	var stacks bytes.Buffer
+	if err := pprof.Lookup("goroutine").WriteTo(&stacks, 1); err != nil {
+		return "goroutine stacks unavailable: " + err.Error()
+	}
+	return stacks.String()
 }
 
 // Count returns the number of registered runners.

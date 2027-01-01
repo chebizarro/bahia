@@ -4250,7 +4250,8 @@ func (a *App) RunContext(ctx context.Context) error {
 	cancelWait()
 	if len(stuck) > 0 {
 		a.Logger.Error("background runners did not stop; exiting so the process is restarted",
-			zap.Strings("runners", stuck), zap.Duration("waited", a.Config.Server.ShutdownTimeout))
+			zap.Strings("runners", stuck), zap.Duration("waited", a.Config.Server.ShutdownTimeout),
+			zap.String("goroutines", goroutineStacks()))
 		return fmt.Errorf("shutdown: background runners still running after %s: %s",
 			a.Config.Server.ShutdownTimeout, strings.Join(stuck, ", "))
 	}

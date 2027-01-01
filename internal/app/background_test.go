@@ -293,6 +293,7 @@ func TestBackgroundManagerWaitNamesTheRunnerThatDoesNotStop(t *testing.T) {
 	// The polite runner may or may not have returned yet; the deaf one cannot have.
 	stuck := mgr.WaitUntil(expired)
 	require.Contains(t, stuck, "deaf")
+	require.Contains(t, goroutineStacks(), "(*deafRunner).Run", "the report shows where the runner is parked")
 
 	close(deaf.release)
 	require.Empty(t, mgr.WaitUntil(context.Background()), "every runner has returned")
