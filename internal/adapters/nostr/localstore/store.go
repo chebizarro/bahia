@@ -433,6 +433,17 @@ func (s *Store) repairCoordinates() error {
 // A filter on a tag value the eventstore does not index (empty, or over 100
 // bytes) is read through the tag index (boltcoord.Store.Query).
 func (s *Store) QueryEvents(filter nostr.Filter) iter.Seq[nostr.Event] {
+	return s.QueryEventsContext(context.Background(), filter)
+}
+
+// QueryEventsContext is QueryEvents that stops reading, and yields nothing
+// more, when ctx ends. The store is consulted between single events, inside a
+// page as well as between pages: on a slow disk one page of a long scan takes
+// longer than a stopping daemon waits.
+func (s *Store) QueryEventsContext(ctx context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
+	paged := func(filter nostr.Filter, limit int) iter.Seq[nostr.Event] {
+		return s.pagedQueryContext(ctx, filter, limit)
+	}
 	if len(filter.IDs) > 0 {
 		return func(yield func(nostr.Event) bool) {
 			for _, ev := range slices.Collect(s.backend().QueryEvents(filter, len(filter.IDs))) {
@@ -446,14 +457,22 @@ func (s *Store) QueryEvents(filter nostr.Filter) iter.Seq[nostr.Event] {
 		return func(func(nostr.Event) bool) {}
 	}
 	if boltcoord.NeedsTagIndex(filter) {
-		return s.coords().Query(s.pagedQuery, filter, filter.Limit)
+		return s.coords().Query(paged, filter, filter.Limit)
 	}
-	return s.pagedQuery(filter, filter.Limit)
+	return paged(filter, filter.Limit)
 }
 
 // pagedQuery reads up to limit (<= 0: all) events matching filter, newest
 // first, from the eventstore's own indexes, a page at a time.
 func (s *Store) pagedQuery(filter nostr.Filter, limit int) iter.Seq[nostr.Event] {
+	return s.pagedQueryContext(context.Background(), filter, limit)
+}
+
+// pagedQueryContext is pagedQuery that ends with ctx. It looks at ctx before
+// every event it takes from the eventstore, so a page under way is abandoned
+// (its read transaction ends) instead of read to its end first; a page that
+// only widens, yielding nothing, is covered the same way.
+func (s *Store) pagedQueryContext(ctx context.Context, filter nostr.Filter, limit int) iter.Seq[nostr.Event] {
 	return func(yield func(nostr.Event) bool) {
 		remaining := math.MaxInt
 		if limit > 0 {
@@ -464,7 +483,17 @@ func (s *Store) pagedQuery(filter nostr.Filter, limit int) iter.Seq[nostr.Event]
 		pageSize := queryPageSize
 		seen := make(map[nostr.ID]struct{})
 		for {
-			events := slices.Collect(s.backend().QueryEvents(page, pageSize))
+			var events []nostr.Event
+			ended := false
+			for ev := range s.backend().QueryEvents(page, pageSize) {
+				if ended = ctx.Err() != nil; ended {
+					break
+				}
+				events = append(events, ev)
+			}
+			if ended {
+				return
+			}
 			fresh := 0
 			for _, ev := range events {
 				if _, dup := seen[ev.ID]; dup {
@@ -529,13 +558,15 @@ func (s *Store) PruneRegularEventsContext(ctx context.Context, cutoff time.Time)
 		return 0, nil
 	}
 	var expired []nostr.ID
-	for ev := range s.QueryEvents(nostr.Filter{Until: until - 1}) {
-		if ctx.Err() != nil {
-			return 0, nil
-		}
+	for ev := range s.QueryEventsContext(ctx, nostr.Filter{Until: until - 1}) {
 		if ev.Kind.IsRegular() && ev.Kind != nostr.KindDeletion && !assistantCheckpointEvent(ev) {
 			expired = append(expired, ev.ID)
 		}
+	}
+	if ctx.Err() != nil {
+		// The read was cut short: what it found is not the whole answer, and
+		// a stopping daemon removes nothing.
+		return 0, nil
 	}
 	for i, id := range expired {
 		if s.shared.evidenceHold.Load() || ctx.Err() != nil {

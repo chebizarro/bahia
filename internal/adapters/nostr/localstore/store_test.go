@@ -309,3 +309,43 @@ func TestPruneRegularEventsStopsReadingWhenItsContextEnds(t *testing.T) {
 		t.Fatalf("the store holds %d events after the stopped prune, want all 6", kept)
 	}
 }
+
+// A scan that is told to stop in the middle of a page stops there. It used to
+// read the page to its end first, and on the daemon's store one page of the
+// prune's scan outlasted the 15 s a stopping daemon waits (production,
+// 2027-01-01 13:49 UTC: the stack was inside the page read).
+func TestAScanEndsInsideAPageWhenItsContextEnds(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "events.bolt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	const stored = 40 // one page: far fewer than queryPageSize
+	for i := 0; i < stored; i++ {
+		ev := nostr.Event{Kind: 1, CreatedAt: nostr.Timestamp(100 + i), Content: "old"}
+		ev.ID[0], ev.ID[20] = byte(i+1), byte(i+1)
+		if _, err := store.SaveEvent(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if stored >= queryPageSize {
+		t.Fatalf("the test needs its events in one page; page size is %d", queryPageSize)
+	}
+
+	// The consumer below never looks at the context, so every check counted
+	// is the read's own. It ends at the third event taken from the page.
+	ending := &endsAtCheck{Context: context.Background(), left: 3}
+	yielded := 0
+	for range store.QueryEventsContext(ending, nostr.Filter{}) {
+		yielded++
+	}
+	if yielded != 0 {
+		t.Fatalf("a scan whose context ended inside its first page yielded %d events, want none of that page", yielded)
+	}
+	if ending.left < -1 {
+		t.Fatalf("the scan looked at its context %d more times after it had ended, want it to stop at once", -ending.left)
+	}
+	if all := len(slices.Collect(store.QueryEvents(nostr.Filter{}))); all != stored {
+		t.Fatalf("a plain scan reads %d events, want all %d", all, stored)
+	}
+}
