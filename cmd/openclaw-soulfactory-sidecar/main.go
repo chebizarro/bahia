@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -181,28 +182,46 @@ func main() {
 			}
 		}
 	}()
-	healthServer := newHealthServer(*healthAddr, sidecar)
-	healthErr := make(chan error, 1)
-	go func() {
-		if err := healthServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			healthErr <- err
-			stop()
-		}
-	}()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = healthServer.Shutdown(shutdownCtx)
-	runErr := sidecar.Run(ctx)
-	select {
-	case err := <-healthErr:
-		fmt.Fprintf(os.Stderr, "sidecar health server stopped: %v\n", err)
+	listener, err := net.Listen("tcp", strings.TrimSpace(*healthAddr))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listen for health checks: %v\n", err)
 		os.Exit(1)
-	default:
+	}
+	runErr, healthErr := runWithHealth(ctx, stop, newHealthServer(*healthAddr, sidecar), listener, sidecar.Run)
+	if healthErr != nil {
+		fmt.Fprintf(os.Stderr, "sidecar health server stopped: %v\n", healthErr)
+		os.Exit(1)
 	}
 	if err := runErr; err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(os.Stderr, "sidecar stopped: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// runWithHealth answers health checks for as long as run runs, and stops
+// answering when it returns. A health server that fails stops run.
+func runWithHealth(ctx context.Context, stop func(), server *http.Server, listener net.Listener, run func(context.Context) error) (runErr, healthErr error) {
+	served := make(chan error, 1)
+	go func() {
+		err := server.Serve(listener)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		if err != nil {
+			stop()
+		}
+		served <- err
+	}()
+	runErr = run(ctx)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		healthErr = err
+	}
+	if err := <-served; err != nil {
+		healthErr = err
+	}
+	return runErr, healthErr
 }
 
 type readinessProvider interface {

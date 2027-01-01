@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -60,5 +62,33 @@ func TestLoadPrivateKeyRejectsLegacyEnvironmentSource(t *testing.T) {
 	}
 	if _, err := config.LoadPrivateKey(path, "OPENCLAW_SOULFACTORY_PRIVATE_KEY"); err == nil {
 		t.Fatal("expected deprecated private-key environment source error")
+	}
+}
+
+// The health endpoints answer while the sidecar runs and stop when it stops.
+// They used to be shut down before the sidecar started.
+func TestHealthIsServedWhileTheSidecarRuns(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := "http://" + listener.Addr().String() + "/health"
+	server := newHealthServer("", staticReadiness{state: soulfactory.OpenClawSidecarReadiness{Ready: true}})
+	during := 0
+	runErr, healthErr := runWithHealth(t.Context(), func() {}, server, listener, func(context.Context) error {
+		resp, err := http.Get(url)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		during = resp.StatusCode
+		return nil
+	})
+	if runErr != nil || healthErr != nil || during != http.StatusOK {
+		t.Fatalf("while running: status %d, run %v, health %v", during, runErr, healthErr)
+	}
+	if resp, err := http.Get(url); err == nil {
+		resp.Body.Close()
+		t.Fatal("health was still served after the sidecar stopped")
 	}
 }
