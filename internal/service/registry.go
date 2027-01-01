@@ -2091,6 +2091,67 @@ type deploymentRunApplyMetadataUpdater interface {
 	UpdateApplyMetadata(context.Context, uuid.UUID, map[string]any) error
 }
 
+// RecordRefusedDeployment records a deployment Bahia was asked for and could
+// not plan: the intent is created already failed and carries one failed run
+// that says why. A refusal used to be a log line only, so a release that was
+// merged and built and then never deployed looked, from outside, like nothing
+// had happened. Recorded as a run it reaches whoever follows failed runs, the
+// same as a deployment that failed while it was applied.
+//
+// The intent never was approved: desired state does not advance and the
+// coordinator is not told of it.
+func (s *RegistryService) RecordRefusedDeployment(ctx context.Context, di *domain.DeploymentIntent, phase string, cause error) (*domain.DeploymentRun, error) {
+	if di == nil || cause == nil {
+		return nil, fmt.Errorf("a refused deployment needs its intent and the cause")
+	}
+	// The record names the service and environment: a refusal has no
+	// deployment unit to be known by.
+	failure := map[string]any{"code": "deployment_refused", "message": cause.Error(), "phase": phase}
+	if svc, err := s.services.GetByID(ctx, di.ServiceID); err == nil && svc != nil {
+		failure["service"] = svc.Name
+	}
+	if env, err := s.environments.GetByID(ctx, di.EnvironmentID); err == nil && env != nil {
+		failure["environment"] = env.Name
+	}
+	di.Status = domain.IntentStatusFailed
+	if di.Metadata == nil {
+		di.Metadata = map[string]any{}
+	}
+	di.Metadata["refused_phase"] = phase
+	if err := s.intents.Create(ctx, di); err != nil {
+		return nil, fmt.Errorf("record the refused deployment intent: %w", err)
+	}
+	now := time.Now().UTC()
+	exitCode := 1
+	run := &domain.DeploymentRun{
+		DeploymentIntentID: di.ID,
+		DeploymentUnitID:   di.DeploymentUnitID,
+		Status:             domain.RunStatusFailed,
+		ExitCode:           &exitCode,
+		StartedAt:          &now,
+		FinishedAt:         &now,
+		Metadata:           map[string]any{"failure_phase": phase},
+		ApplyMetadata: map[string]any{
+			"phase":   phase,
+			"failure": failure,
+		},
+	}
+	if err := s.runs.Create(ctx, run); err != nil {
+		return nil, fmt.Errorf("record the run of the refused deployment: %w", err)
+	}
+	s.publishDeploymentIntentCPState(ctx, di)
+	s.publishDeploymentRunCPState(ctx, run)
+	s.logger.Warn("deployment refused before it could run; recorded as a failed run",
+		zap.String("intent_id", di.ID.String()),
+		zap.String("run_id", run.ID.String()),
+		zap.String("service_id", di.ServiceID.String()),
+		zap.String("environment_id", di.EnvironmentID.String()),
+		zap.String("phase", phase),
+		zap.Error(cause),
+	)
+	return run, nil
+}
+
 func (s *RegistryService) CreateDeploymentRun(ctx context.Context, dr *domain.DeploymentRun) error {
 	// Guard: verify the intent exists and is in an approved state.
 	intent, err := s.intents.GetByID(ctx, dr.DeploymentIntentID)

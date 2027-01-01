@@ -32,6 +32,7 @@ type artifactRegistry interface {
 	UpdateBuildStatus(context.Context, uuid.UUID, domain.BuildStatus) error
 	RegisterVerifiedArtifact(context.Context, *domain.Artifact, service.ArtifactVerificationProof) error
 	CreateDeploymentIntent(context.Context, *domain.DeploymentIntent) error
+	RecordRefusedDeployment(context.Context, *domain.DeploymentIntent, string, error) (*domain.DeploymentRun, error)
 }
 
 type desiredStateBuilder interface {
@@ -623,11 +624,29 @@ func (b *Bridge) autoCreateStagingIntent(ctx context.Context, policy *domain.Hiv
 	var desiredHash string
 	if b.desiredState != nil {
 		snapshot, err := b.desiredState.BuildDesiredStateSnapshot(ctx, policy.ServiceID, env.ID, artifact.ID, nil)
-		if err != nil {
-			return fmt.Errorf("build staging desired state: %w", err)
+		if err == nil && snapshot == nil {
+			err = fmt.Errorf("empty snapshot")
 		}
-		if snapshot == nil {
-			return fmt.Errorf("build staging desired state: empty snapshot")
+		if err != nil {
+			err = fmt.Errorf("build staging desired state: %w", err)
+			if ctx.Err() != nil {
+				// Bahia is stopping, not refusing: the result stays pending.
+				return err
+			}
+			// The release is built and its policy says deploy it, and no
+			// deployment can be planned from the service as it is configured.
+			// That is a failed deployment, and it is recorded as one, once:
+			// the intent it leaves is what the lookup above finds next time.
+			refused := &domain.DeploymentIntent{
+				ServiceID: policy.ServiceID, EnvironmentID: env.ID, ArtifactID: artifact.ID,
+				RequestedBy: "hive-ci-bridge", SourceKind: domain.SourceKindEventTriggered,
+				ApprovalStatus: approval,
+				Metadata:       map[string]any{"hive_ci_result_event_id": result.ResultEventID},
+			}
+			if _, recordErr := b.registry.RecordRefusedDeployment(ctx, refused, "desired_state", err); recordErr != nil {
+				return errors.Join(err, recordErr)
+			}
+			return nil
 		}
 		deploymentUnitID = snapshot.DeploymentUnitID
 		desiredState = snapshot

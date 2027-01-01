@@ -437,6 +437,18 @@ func (r *RelayFirstRegistry) CreateDeploymentRun(ctx context.Context, dr *domain
 	}
 	return nil
 }
+
+// RecordRefusedDeployment records a deployment that could not be planned as
+// a failed intent with one failed run, and publishes both.
+func (r *RelayFirstRegistry) RecordRefusedDeployment(ctx context.Context, di *domain.DeploymentIntent, phase string, cause error) (*domain.DeploymentRun, error) {
+	run, err := r.delegate.RecordRefusedDeployment(ctx, di, phase, cause)
+	if err != nil {
+		return nil, err
+	}
+	r.publishDeploymentIntentCPState(ctx, di, false)
+	r.publishDeploymentRunCPState(ctx, run, false)
+	return run, nil
+}
 func (r *RelayFirstRegistry) GetDeploymentRun(ctx context.Context, id uuid.UUID) (*domain.DeploymentRun, error) {
 	return r.delegate.GetDeploymentRun(ctx, id)
 }

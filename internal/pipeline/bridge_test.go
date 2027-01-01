@@ -396,6 +396,7 @@ type mockCanonicalRegistry struct {
 	artifacts *mockArtifactRepo
 	intents   *mockIntentRepo
 	lastProof service.ArtifactVerificationProof
+	refused   []refusedDeployment
 }
 
 func (m *mockCanonicalRegistry) RegisterBuild(ctx context.Context, build *domain.Build) error {
@@ -420,6 +421,18 @@ func (m *mockCanonicalRegistry) RegisterVerifiedArtifact(ctx context.Context, ar
 }
 func (m *mockCanonicalRegistry) CreateDeploymentIntent(ctx context.Context, intent *domain.DeploymentIntent) error {
 	return m.intents.Create(ctx, intent)
+}
+
+func (m *mockCanonicalRegistry) RecordRefusedDeployment(ctx context.Context, intent *domain.DeploymentIntent, phase string, cause error) (*domain.DeploymentRun, error) {
+	intent.Status = domain.IntentStatusFailed
+	m.refused = append(m.refused, refusedDeployment{intent: intent, phase: phase, cause: cause})
+	return &domain.DeploymentRun{DeploymentIntentID: intent.ID, Status: domain.RunStatusFailed}, m.intents.Create(ctx, intent)
+}
+
+type refusedDeployment struct {
+	intent *domain.DeploymentIntent
+	phase  string
+	cause  error
 }
 
 func (m *mockCanonicalRegistry) RegisterReleaseArtifactWithAudit(
