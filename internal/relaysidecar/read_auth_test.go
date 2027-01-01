@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/khatru"
@@ -339,7 +340,7 @@ func TestReadAuthEnforce_LogsOnlyTheSignedInKeyItRefuses(t *testing.T) {
 	defer closeSidecarTest(t, server)
 	core, logs := observer.New(zap.WarnLevel)
 	server.readAuth.logger = zap.New(core)
-	filter := nostr.Filter{Kinds: []nostr.Kind{30900}}
+	filter := nostr.Filter{Kinds: []nostr.Kind{30900}, Tags: nostr.TagMap{"t": {"deployment-run"}}}
 
 	if reject, _ := server.readAuth.checkReadAuth(context.Background(), filter); !reject {
 		t.Fatal("an unauthenticated protected REQ was not refused")
@@ -367,6 +368,13 @@ func TestReadAuthEnforce_LogsOnlyTheSignedInKeyItRefuses(t *testing.T) {
 		fields := entries[i].ContextMap()
 		if fields["pubkey"] != stranger.Public().Hex() || fields["refusals_of_this_key"] != want {
 			t.Fatalf("line %d fields = %v, want the whole key and the count %d", i, fields, want)
+		}
+		// The kinds it asked for, not how many: they tell clients apart.
+		if kinds, ok := fields["filter_kinds"].([]interface{}); !ok || len(kinds) != 1 || kinds[0] != 30900 {
+			t.Fatalf("line %d filter_kinds = %#v, want [30900]", i, fields["filter_kinds"])
+		}
+		if topics, ok := fields["filter_topics"].([]interface{}); !ok || len(topics) != 1 || topics[0] != "deployment-run" {
+			t.Fatalf("line %d filter_topics = %#v, want [deployment-run]", i, fields["filter_topics"])
 		}
 	}
 	// Another key is counted on its own.
@@ -633,5 +641,27 @@ func TestTrustEpochHeadQueryNeedsNoAuth(t *testing.T) {
 		Authors: []nostr.PubKey{operator}, Tags: nostr.TagMap{"d": []string{"trust-epoch:bahia"}}}
 	if !filterNeedsAuth(byCoordinateOnly) {
 		t.Fatal("a cp-state query that names no public topic is served without AUTH")
+	}
+}
+
+func TestARefusedClientCannotFillTheLog(t *testing.T) {
+	var many nostr.Filter
+	for kind := range 500 {
+		many.Kinds = append(many.Kinds, nostr.Kind(kind))
+	}
+	if got := loggedKinds(many); len(got) != maxLoggedKinds || got[0] != 0 || got[maxLoggedKinds-1] != maxLoggedKinds-1 {
+		t.Fatalf("loggedKinds of 500 kinds = %v, want the first %d", got, maxLoggedKinds)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("User-Agent", "nostr-client/1.2")
+	if got := requestHeader(r, "User-Agent"); got != "nostr-client/1.2" {
+		t.Fatalf("requestHeader = %q, want the client's User-Agent", got)
+	}
+	r.Header.Set("User-Agent", strings.Repeat("é", 4000))
+	if got := requestHeader(r, "User-Agent"); len(got) > maxLoggedHeader || !utf8.ValidString(got) {
+		t.Fatalf("a 8000-byte header was logged as %d bytes (valid UTF-8: %v), want at most %d", len(got), utf8.ValidString(got), maxLoggedHeader)
+	}
+	if got := requestHeader(nil, "User-Agent"); got != "" {
+		t.Fatalf("requestHeader outside a connection = %q, want empty", got)
 	}
 }

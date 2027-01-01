@@ -3,6 +3,7 @@ package relaysidecar
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -364,11 +365,65 @@ func (r *readAuthPolicy) checkReadAuth(ctx context.Context, filter nostr.Filter)
 			r.logger.Warn("read auth refused a signed-in key that is not a reader",
 				zap.String("pubkey", authedPubkey.Hex()),
 				zap.String("remote_ip", khatru.GetIP(ctx)),
-				zap.Int("filter_kinds", len(filter.Kinds)),
+				zap.Ints("filter_kinds", loggedKinds(filter)),
+				zap.Strings("filter_topics", loggedTopics(filter)),
+				zap.String("user_agent", requestHeader(khatru.GetRequest(ctx), "User-Agent")),
+				zap.String("origin", requestHeader(khatru.GetRequest(ctx), "Origin")),
 				zap.Uint64("refusals_of_this_key", count))
 		}
 	}
 	return true, reason
+}
+
+// maxLoggedKinds and maxLoggedHeader bound what a refused client can put in
+// the log: it chooses both its filter and its headers.
+const (
+	maxLoggedKinds  = 8
+	maxLoggedHeader = 120
+)
+
+// loggedKinds is the kinds a refused filter asked for. The kinds, with the
+// client's User-Agent, are what tells one unknown client from another; the
+// first version of the line logged only how many there were.
+func loggedKinds(filter nostr.Filter) []int {
+	kinds := make([]int, 0, min(len(filter.Kinds), maxLoggedKinds))
+	for _, kind := range filter.Kinds {
+		if len(kinds) == maxLoggedKinds {
+			break
+		}
+		kinds = append(kinds, int(kind))
+	}
+	return kinds
+}
+
+// loggedTopics is the "t" tags a refused filter asked for: kind 30900 state
+// is told apart by topic, not by kind.
+func loggedTopics(filter nostr.Filter) []string {
+	topics := make([]string, 0, min(len(filter.Tags["t"]), maxLoggedKinds))
+	for _, topic := range filter.Tags["t"] {
+		if len(topics) == maxLoggedKinds {
+			break
+		}
+		topic = strings.ToValidUTF8(topic, "?")
+		if len(topic) > maxLoggedHeader {
+			topic = strings.ToValidUTF8(topic[:maxLoggedHeader], "")
+		}
+		topics = append(topics, topic)
+	}
+	return topics
+}
+
+// requestHeader is one header of the refused connection's opening request,
+// cut to a length fit for a log line. r is nil outside a connection.
+func requestHeader(r *http.Request, name string) string {
+	if r == nil {
+		return ""
+	}
+	value := strings.ToValidUTF8(r.Header.Get(name), "?")
+	if len(value) > maxLoggedHeader {
+		value = strings.ToValidUTF8(value[:maxLoggedHeader], "")
+	}
+	return value
 }
 
 // maxDeniedReaders bounds the keys whose refusals are counted. Any key can
