@@ -73,7 +73,7 @@ func TestComposeServiceReplacesItsOwnContainerThroughAHelper(t *testing.T) {
 	up := func(ctx context.Context, service, definition string) error {
 		return executor.applyRendered(ctx, composeApply{WorkingDir: managed, ComposeYAML: []byte(base + definition), Service: service}, true)
 	}
-	if err := up(ctx, "", "    command: [\"sh\", \"-c\", \"echo the-previous-daemon-said-this; exec sleep 600\"]\n"); err != nil {
+	if err := up(ctx, "", "    command: [\"sh\", \"-c\", \"trap 'echo and-this-while-it-was-stopped; exit 0' TERM; echo the-previous-daemon-said-this; sleep 600 & wait\"]\n"); err != nil {
 		t.Fatalf("project up: %v", err)
 	}
 	original := docker("inspect", "--format", "{{.Id}}", containerName)
@@ -95,8 +95,8 @@ func TestComposeServiceReplacesItsOwnContainerThroughAHelper(t *testing.T) {
 	if err != nil || len(kept) != 1 {
 		t.Fatalf("kept logs of the replaced container = %v, %v; want one file", kept, err)
 	}
-	if body, err := os.ReadFile(kept[0]); err != nil || !strings.Contains(string(body), "the-previous-daemon-said-this") {
-		t.Fatalf("kept log = %q, %v; want the replaced container's output", body, err)
+	if body, err := os.ReadFile(kept[0]); err != nil || !strings.Contains(string(body), "the-previous-daemon-said-this") || !strings.Contains(string(body), "and-this-while-it-was-stopped") {
+		t.Fatalf("kept log = %q, %v; want the replaced container's output, up to what it said while stopping", body, err)
 	}
 	// The helper was handed the project on its standard input: the kept log
 	// is all the swap left in the directory.

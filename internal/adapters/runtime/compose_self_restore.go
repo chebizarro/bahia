@@ -16,6 +16,7 @@ import (
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/network"
 	dockerclient "github.com/docker/docker/client"
+	"github.com/docker/docker/pkg/stdcopy"
 	"go.uber.org/zap"
 )
 
@@ -196,15 +197,16 @@ const (
 // container, and its log with it: what the daemon did before it was replaced
 // is the evidence for anything that went wrong on the way to this deploy. The
 // newest few files are kept. A failure here is logged and never stops the up.
-func (e *SDKComposeExecutor) keepPreviousDaemonLog(ctx context.Context, composeDir string, previous container.InspectResponse, now time.Time) {
+// It returns the file, or "" when nothing was kept.
+func (e *SDKComposeExecutor) keepPreviousDaemonLog(ctx context.Context, composeDir string, previous container.InspectResponse, now time.Time) string {
 	tail := e.containerLogTail(ctx, previous.ID, previousDaemonLogTail)
 	if tail == "" {
-		return
+		return ""
 	}
 	dir := filepath.Join(composeDir, bahiaMarkerDir, previousDaemonLogDir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		e.logger.Warn("compose self replace: previous daemon log not kept", zap.Error(err))
-		return
+		return ""
 	}
 	short := previous.ID
 	if len(short) > 12 {
@@ -213,16 +215,58 @@ func (e *SDKComposeExecutor) keepPreviousDaemonLog(ctx context.Context, composeD
 	name := filepath.Join(dir, now.UTC().Format("20060102T150405Z")+"-"+short+".log")
 	if err := os.WriteFile(name, []byte(tail+"\n"), 0o600); err != nil {
 		e.logger.Warn("compose self replace: previous daemon log not kept", zap.Error(err))
-		return
+		return ""
 	}
 	e.logger.Info("compose self replace: kept the end of the previous daemon's log", zap.String("file", name))
 	kept, err := filepath.Glob(filepath.Join(dir, "*.log"))
 	if err != nil {
-		return
+		return name
 	}
 	sort.Strings(kept) // the names start with the time
 	for len(kept) > previousDaemonLogsKept {
 		_ = os.Remove(kept[0])
 		kept = kept[1:]
+	}
+	return name
+}
+
+// followPreviousDaemon appends to file whatever the daemon's container logs
+// from since on, until that container stops: the tail kept before the up
+// cannot hold what the daemon says while it is being stopped, and that is
+// where a daemon that will not stop says why. The returned func is called
+// once the up is over and returns when the file is complete.
+func (e *SDKComposeExecutor) followPreviousDaemon(ctx context.Context, docker *dockerclient.Client, id, file string, since time.Time) (finish func()) {
+	if file == "" {
+		return func() {}
+	}
+	following, stop := context.WithCancel(ctx)
+	logs, err := docker.ContainerLogs(following, id, container.LogsOptions{
+		ShowStdout: true, ShowStderr: true, Timestamps: true, Follow: true, Since: since.Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		stop()
+		e.logger.Warn("compose self replace: previous daemon's last output not kept", zap.Error(err))
+		return func() {}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		out, err := os.OpenFile(file, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, err = stdcopy.StdCopy(out, out, logs)
+			err = errors.Join(err, out.Close())
+		}
+		if err = errors.Join(err, logs.Close()); err != nil && following.Err() == nil {
+			e.logger.Warn("compose self replace: previous daemon's last output not kept whole", zap.Error(err))
+		}
+	}()
+	return func() {
+		// Docker ends the stream when the container stops. A container the up
+		// left running would be followed for ever, so that one is cut off here.
+		if state, err := docker.ContainerInspect(ctx, id); err == nil && state.State != nil && state.State.Running {
+			stop()
+		}
+		<-done
+		stop()
 	}
 }

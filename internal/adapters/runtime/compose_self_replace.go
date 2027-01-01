@@ -306,7 +306,10 @@ func RunComposeUp(ctx context.Context, args []string, input io.Reader, logger *z
 	if err != nil {
 		return fmt.Errorf("%s: inspect the daemon's container before the up: %w", ComposeUpCommand, err)
 	}
-	executor.keepPreviousDaemonLog(ctx, in.WorkingDir, previous, time.Now())
 	since := time.Now().Add(-time.Second)
-	return executor.confirmOrRestoreOwn(ctx, previous, since, run())
+	kept := executor.keepPreviousDaemonLog(ctx, in.WorkingDir, previous, time.Now())
+	lastOutputKept := executor.followPreviousDaemon(ctx, docker, previous.ID, kept, time.Now())
+	upErr := run()
+	lastOutputKept()
+	return executor.confirmOrRestoreOwn(ctx, previous, since, upErr)
 }
