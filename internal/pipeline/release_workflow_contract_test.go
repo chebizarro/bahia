@@ -279,3 +279,20 @@ func TestWebBootstrapEntrypoint(t *testing.T) {
 		})
 	}
 }
+
+// The web image serves web/static as the build copied it. A checkout with a
+// private umask gave the favicon and the branding images owner-only modes and
+// nginx answered 403 for them in production. The image makes what it serves
+// readable itself, after the copy.
+func TestWebImageMakesItsStaticFilesReadable(t *testing.T) {
+	body, err := os.ReadFile("../../web/Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dockerfile := string(body)
+	copied := strings.Index(dockerfile, "COPY --from=builder /app/build /usr/share/nginx/html")
+	readable := strings.Index(dockerfile, "RUN chmod -R a+rX /usr/share/nginx/html")
+	if copied < 0 || readable < copied {
+		t.Fatalf("web/Dockerfile does not make the served files readable after copying them (copy at %d, chmod at %d)", copied, readable)
+	}
+}

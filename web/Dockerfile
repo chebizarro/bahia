@@ -39,6 +39,12 @@ RUN apk add --no-cache gettext-envsubst
 
 # Copy built static files
 COPY --from=builder /app/build /usr/share/nginx/html
+# The build copies web/static as it finds it, modes included. A checkout made
+# with a private umask (the release runner's) leaves those files readable by
+# their owner only, and nginx's worker then answers 403 for the favicon and the
+# branding images while the generated bundle loads. Whatever the checkout's
+# modes, everything served is readable and every directory traversable.
+RUN chmod -R a+rX /usr/share/nginx/html
 
 # Copy nginx configuration
 COPY nginx.conf /etc/nginx/conf.d/default.conf
