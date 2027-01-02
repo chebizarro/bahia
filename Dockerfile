@@ -99,13 +99,15 @@ RUN apk add --no-cache bash gettext python3 && adduser -D -u 10001 tester && \
     mkdir /report && chown -R tester /report /src
 USER tester
 ENV GOCACHE=/tmp/go-build GOFLAGS=-buildvcs=false
-# Every release workflow of a commit (backend, relay sidecar) runs this suite,
-# at the same time, on one build machine. Left alone, each run uses every CPU
-# and tests that must finish within a deadline fail for want of CPU time, a
-# different handful each time. Each run takes half the machine.
-RUN export GOMAXPROCS=$(( ($(nproc) + 1) / 2 )); \
-    (CGO_ENABLED=0 go test -count=1 -json ./... > /report/tests.json; echo $? > /report/exit); \
-    python3 scripts/go-test-report.py /report/tests.json /report && rm -rf "$GOCACHE"
+# The tests keep their temporary files in memory. Many of them write small
+# on-disk stores that sync on every write, and on a build machine's disk a
+# sync can take hundreds of milliseconds: a test that takes one second
+# elsewhere took eighty there, and tests that must finish within a deadline
+# failed, a different handful each release. The go command's own build files
+# are large and stay on disk.
+RUN --mount=type=tmpfs,target=/tmp/tests \
+    (mkdir -p /tmp/go-work && TMPDIR=/tmp/tests GOTMPDIR=/tmp/go-work CGO_ENABLED=0 go test -count=1 -json ./... > /report/tests.json; echo $? > /report/exit); \
+    python3 scripts/go-test-report.py /report/tests.json /report && rm -rf "$GOCACHE" /tmp/go-work
 
 # Runtime stage
 # alpine:3.24
