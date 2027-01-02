@@ -3,6 +3,8 @@ name: Release (Hive CI)
 # The seeded pipeline maps this path to the backend service. Loom checks out the
 # authorized commit and supplies registry credentials via its Docker profile.
 # One signed build result carries one artifact; this workflow does not deploy.
+# scripts/hive-release.sh runs the tests, builds and pushes the image, and
+# stores the SBOM and the provenance statement beside it.
 on:
   push:
     branches: [master]
@@ -16,44 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       IMAGE_REPO: harbor.sharegap.net/cascadia/bahia
+      REPO_ADDRESS: 30617:cdee943cbb19c51ab847a66d5d774373aa9f63d287246bb59b0827fa5e637400:bahia
+      WORKFLOW_PATH: .gitea/workflows/release.yml
     steps:
       - name: Build and publish immutable backend artifact
-        run: |
-          set -euo pipefail
-          # Hive CI checks out a commit, not a branch: LOOM_CI_REF is the commit
-          # ID. So ask the server: release only the commit that is the tip of
-          # master right now.
-          sha=$(git rev-parse HEAD)
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid checkout SHA" >&2; exit 1; }
-          ref="${LOOM_CI_REF:-$sha}"
-          [[ "$(git rev-parse "${ref}^{commit}")" == "$sha" ]] || { echo "ERROR: checkout does not match requested ref" >&2; exit 1; }
-          tip=$(git ls-remote "$(git remote get-url origin)" refs/heads/master | cut -f1)
-          [[ "$tip" == "$sha" ]] || { echo "ERROR: release requires the tip of master (master is ${tip:-unknown}, this is $sha)" >&2; exit 1; }
-
-          # Clone credentials and the result signer must not reach build scripts.
-          if [[ "${HIVE_CI_GIT_USERNAME+x}" == x || "${HIVE_CI_GIT_PASSWORD+x}" == x || "${HIVE_CI_NSEC+x}" == x ]]; then
-            echo "ERROR: Hive CI credentials reached workflow-visible environment" >&2
-            exit 1
-          fi
-          command -v docker >/dev/null
-          docker version >/dev/null
-          tag="master-${sha:0:7}"
-          image="${IMAGE_REPO}:${tag}"
-          docker build \
-            --build-arg VERSION_BASE=0.1.0 \
-            --build-arg GIT_COMMIT="$sha" \
-            --build-arg VERSION="0.1.0-${sha}" \
-            --tag "$image" .
-          docker push "$image"
-
-          repo_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image" 2>/dev/null || true)
-          digest="${repo_digest##*@}"
-          if [[ "$digest" == "$repo_digest" ]]; then
-            digest=""
-          fi
-          if [[ -z "$digest" ]] && docker buildx version >/dev/null 2>&1; then
-            digest=$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')
-          fi
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "ERROR: immutable digest unavailable" >&2; exit 1; }
-          printf 'BAHIA_ARTIFACT={"image_repo":"%s","image_tag":"%s","image_digest":"%s"}\n' \
-            "$IMAGE_REPO" "$tag" "$digest"
+        run: scripts/hive-release.sh --build-arg VERSION_BASE=0.1.0 --build-arg "VERSION=0.1.0-$(git rev-parse HEAD)"

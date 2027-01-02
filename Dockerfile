@@ -85,6 +85,22 @@ RUN VERSION_VALUE="${VERSION:-${VERSION_BASE}-${GIT_COMMIT}}" && \
     -ldflags "-X github.com/openagentsinc/bahia/internal/version.Base=${VERSION_BASE} -X github.com/openagentsinc/bahia/internal/version.Commit=${GIT_COMMIT} -X github.com/openagentsinc/bahia/internal/version.Full=${VERSION_VALUE}" \
     -o /bin/bahia-recover ./cmd/bahia-recover
 
+# Test stage: built only by the release workflow (scripts/hive-release.sh).
+# It leaves /report/exit (the suite's exit code) and /report/summary (pass=,
+# fail= and skip= counts) for the release to report; the workflow does not
+# release when the suite did not pass.
+FROM builder AS test
+# The suite runs scripts with bash, envsubst and python3, and as an ordinary
+# user: root ignores the file permissions some tests rely on.
+RUN apk add --no-cache bash gettext python3 && adduser -D -u 10001 tester && \
+    mkdir /report && chown tester /report
+USER tester
+ENV GOCACHE=/tmp/go-build GOFLAGS=-buildvcs=false
+RUN (CGO_ENABLED=0 go test -count=1 -json ./... > /report/tests.json; echo $? > /report/exit); \
+    for outcome in pass fail skip; do \
+      echo "${outcome}=$(grep -c "\"Action\":\"${outcome}\".*\"Test\":\"" /report/tests.json)"; \
+    done > /report/summary
+
 # Runtime stage
 # alpine:3.24
 FROM alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6

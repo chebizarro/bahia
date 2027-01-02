@@ -68,11 +68,26 @@ func runReleaseStep(t *testing.T, script, digest, inspect, mode, secret string) 
 	for name, contents := range map[string]string{
 		// Hive CI checks out a commit and passes its ID as LOOM_CI_REF;
 		// the workflow asks the server for the tip of master.
-		"git": "#!/bin/sh\nif [ \"$1\" = ls-remote ] && [ \"$MODE\" = not-tip ]; then printf 'cccccccccccccccccccccccccccccccccccccccc\\trefs/heads/master\\n'; elif [ \"$MODE\" = wrong-checkout ] && [ \"$2\" != HEAD ]; then echo wrong; else echo \"$SHA\"; fi\n",
+		"git": "#!/bin/sh\nif [ \"$1\" = ls-remote ] && [ \"$MODE\" = not-tip ]; then printf 'cccccccccccccccccccccccccccccccccccccccc\\trefs/heads/master\\n'; elif [ \"$MODE\" = wrong-checkout ] && [ \"$2\" != HEAD ]; then echo wrong; elif [ \"$2\" = 'HEAD^{tree}' ]; then echo dddddddddddddddddddddddddddddddddddddddd; else echo \"$SHA\"; fi\n",
 		"docker": `#!/bin/sh
 case "$1 $2" in
   "version ") [ "$MODE" != no-runtime ] ;;
-  "build "*) printf '%s\n' "$*" > docker-build-args ;;
+  "build "*)
+    # Only the build of the released image is kept for comparison.
+    case "$*" in
+      *"--target test"*) ;;
+      *release-evidence.Dockerfile*) [ "$MODE" != no-sbom ] ;;
+      *) printf '%s\n' "$*" > docker-build-args ;;
+    esac ;;
+  "create "*) echo container ;;
+  "cp "*)
+    case "$2" in
+      *:/report/.) mkdir -p "$3" && cp "$TESTS" "$3/summary" && echo "$TESTS_EXIT" > "$3/exit" ;;
+      *:/sbom.cdx.json) echo '{"bomFormat":"CycloneDX"}' > "$3" ;;
+      *) cp "$2/provenance.intoto.json" provenance-stored ;;
+    esac ;;
+  "start "*) [ "$MODE" != attach-refused ] ;;
+  "rm "*) ;;
   "push "*) [ "$MODE" != push-failed ] ;;
   "image inspect")
     case "$MODE" in
@@ -88,9 +103,34 @@ esac
 			t.Fatal(err)
 		}
 	}
+	// The release steps call scripts/hive-release.sh from the checkout.
+	for _, file := range []string{"scripts/hive-release.sh", "scripts/release-evidence.Dockerfile", "Dockerfile", releaseWorkflowPath} {
+		body, err := os.ReadFile(filepath.Join("../..", file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(file)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, file), body, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tests, testsExit := "pass=1\nfail=0\nskip=1\n", "0"
+	if mode == "tests-failed" {
+		tests, testsExit = "pass=1\nfail=1\nskip=1\n", "1"
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tests-summary"), []byte(tests), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command("bash", "-c", script)
 	cmd.Dir = dir
-	cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin", "SHA=" + sha, "DIGEST=" + digest, "INSPECT=" + inspect, "MODE=" + mode, "IMAGE_REPO=registry.example/bahia", "LOOM_CI_REF=" + sha}
+	cmd.Env = []string{
+		"PATH=" + dir + ":/usr/bin:/bin", "SHA=" + sha, "DIGEST=" + digest, "INSPECT=" + inspect, "MODE=" + mode,
+		"IMAGE_REPO=registry.example/bahia", "LOOM_CI_REF=" + sha, "TMPDIR=" + t.TempDir(),
+		"REPO_ADDRESS=30617:" + strings.Repeat("e", 64) + ":bahia", "WORKFLOW_PATH=" + releaseWorkflowPath,
+		"TESTS=" + filepath.Join(dir, "tests-summary"), "TESTS_EXIT=" + testsExit,
+	}
 	if secret != "" {
 		cmd.Env = append(cmd.Env, secret+"=must-not-leak")
 	}
@@ -98,12 +138,22 @@ esac
 	if built, readErr := os.ReadFile(filepath.Join(dir, "docker-build-args")); readErr == nil {
 		lastReleaseBuildArgs = string(built)
 	}
+	lastStoredProvenance = nil
+	if stored, readErr := os.ReadFile(filepath.Join(dir, "provenance-stored")); readErr == nil {
+		lastStoredProvenance = stored
+	}
 	return string(output), err
 }
 
-// lastReleaseBuildArgs is the argument list of the last `docker build` a
-// release step ran against the stand-in.
+// lastReleaseBuildArgs is the argument list of the last `docker build` of a
+// released image that a release step ran against the stand-in.
 var lastReleaseBuildArgs string
+
+// lastStoredProvenance is the provenance statement the last release step
+// stored beside its image, if it stored one.
+var lastStoredProvenance []byte
+
+const releaseWorkflowPath = ".gitea/workflows/release.yml"
 
 // Bahia binds one immutable artifact, a digest, to one service and refuses a
 // second registration of it. Both workflows build the same Dockerfile with the
@@ -149,6 +199,9 @@ func assertReleaseStepEmitsOnlyVerifiedArtifact(t *testing.T, script, digest, in
 		{name: "push rejected", mode: "push-failed"},
 		{name: "invalid digest", mode: "bad-digest"},
 		{name: "not the tip of master", mode: "not-tip"},
+		{name: "tests failed", mode: "tests-failed"},
+		{name: "no bill of materials", mode: "no-sbom"},
+		{name: "registry refused the evidence", mode: "attach-refused"},
 		{name: "wrong checkout", mode: "wrong-checkout"},
 		{name: "clone secret", secret: "HIVE_CI_GIT_PASSWORD"},
 		{name: "result signer secret", secret: "HIVE_CI_NSEC"},
@@ -294,5 +347,96 @@ func TestWebImageMakesItsStaticFilesReadable(t *testing.T) {
 	readable := strings.Index(dockerfile, "RUN chmod -R a+rX /usr/share/nginx/html")
 	if copied < 0 || readable < copied {
 		t.Fatalf("web/Dockerfile does not make the served files readable after copying them (copy at %d, chmod at %d)", copied, readable)
+	}
+}
+
+func releaseMarker(t *testing.T, output string) map[string]string {
+	t.Helper()
+	var artifact map[string]string
+	for _, line := range strings.Split(output, "\n") {
+		if marker, found := strings.CutPrefix(line, "BAHIA_ARTIFACT="); found {
+			if err := json.Unmarshal([]byte(marker), &artifact); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if artifact == nil {
+		t.Fatalf("no artifact marker: %s", output)
+	}
+	return artifact
+}
+
+// A release is checked from the signed result, so the step must report the
+// tests it ran and the SBOM and provenance it stored beside the image, and
+// the stored provenance must say the same as the marker.
+func TestReleaseStepReportsTheEvidenceItStored(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("b", 64)
+	script := workflowRunStep(t, "../../"+releaseWorkflowPath, "Build and publish immutable backend artifact")
+	output, err := runReleaseStep(t, script, digest, "registry.example/bahia@"+digest, "", "")
+	if err != nil {
+		t.Fatalf("%v: %s", err, output)
+	}
+	artifact := releaseMarker(t, output)
+	for field, want := range map[string]string{"tests_total": "2", "tests_passed": "1", "tests_failed": "0", "tests_skipped": "1"} {
+		if artifact[field] != want {
+			t.Errorf("%s = %q, want %q", field, artifact[field], want)
+		}
+	}
+	for _, field := range []string{"sbom_digest", "provenance_digest", "build_image"} {
+		if !strings.HasPrefix(artifact[field], "sha256:") || len(artifact[field]) != 71 {
+			t.Errorf("%s = %q, want a sha256 digest", field, artifact[field])
+		}
+	}
+	var statement struct {
+		PredicateType string `json:"predicateType"`
+		Subject       []struct {
+			Name   string
+			Digest map[string]string
+		}
+		Predicate struct {
+			RepoAddress string `json:"repo_address"`
+			Ref, Commit string
+			Tree        string
+			Workflow    string
+			SBOMDigest  string `json:"sbom_digest"`
+			BuildImage  string `json:"build_environment_image_digest"`
+			Tests       struct{ Total, Passed, Failed, Skipped int }
+		}
+	}
+	if err := json.Unmarshal(lastStoredProvenance, &statement); err != nil {
+		t.Fatalf("stored provenance: %v: %s", err, lastStoredProvenance)
+	}
+	predicate := statement.Predicate
+	if statement.PredicateType != "https://sharegap.net/hiveci/release-provenance/v2" ||
+		len(statement.Subject) != 1 || statement.Subject[0].Name != "registry.example/bahia" ||
+		"sha256:"+statement.Subject[0].Digest["sha256"] != digest ||
+		predicate.RepoAddress != "30617:"+strings.Repeat("e", 64)+":bahia" || predicate.Ref != "refs/heads/master" ||
+		predicate.Commit != strings.Repeat("a", 40) || predicate.Tree != strings.Repeat("d", 40) ||
+		predicate.Workflow != releaseWorkflowPath || predicate.SBOMDigest != artifact["sbom_digest"] ||
+		predicate.BuildImage != artifact["build_image"] || predicate.Tests.Total != 2 || predicate.Tests.Passed != 1 ||
+		predicate.Tests.Failed != 0 || predicate.Tests.Skipped != 1 {
+		t.Fatalf("stored provenance does not match the release: %s", lastStoredProvenance)
+	}
+}
+
+// The provenance names the workflow that built the image; a workflow that
+// names another file could never have its release attested.
+func TestReleaseWorkflowsNameThemselves(t *testing.T) {
+	for _, path := range []string{".gitea/workflows/release.yml", ".gitea/workflows/release-relay.yml"} {
+		body, err := os.ReadFile(filepath.Join("../..", path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var workflow struct {
+			Jobs map[string]struct{ Env map[string]string }
+		}
+		if err := yaml.Unmarshal(body, &workflow); err != nil {
+			t.Fatal(err)
+		}
+		for name, job := range workflow.Jobs {
+			if job.Env["WORKFLOW_PATH"] != path || !strings.HasSuffix(job.Env["REPO_ADDRESS"], ":bahia") {
+				t.Errorf("%s job %s: WORKFLOW_PATH=%q REPO_ADDRESS=%q", path, name, job.Env["WORKFLOW_PATH"], job.Env["REPO_ADDRESS"])
+			}
+		}
 	}
 }
