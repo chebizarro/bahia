@@ -66,16 +66,18 @@ func TestConcordAuthorityPrecedesVersionAndRumorID(t *testing.T) {
 	grant := concordTestTypedControlEdition(t, f, owner, 3, grantID, 1, "", fmt.Sprintf(
 		`{"member":"%s","role_ids":["%x"]}`, delegate.pubkey, roleID))
 	citation := concordAuthorityCitation{eid: hex.EncodeToString(grantID[:]), version: 1, hash: grant.hash}
-	ownerEdit := concordTestTypedControlEdition(t, f, owner, 0, community, 1, "", `{"name":"owner"}`)
-	var delegateEdit concordTestEdition
-	for i := 0; i < 1024; i++ {
+	// The delegate's twin must have the lower rumor id. Ids are as good as
+	// random, so a twin is lower than a given owner edition half the time on
+	// average, but almost never when the owner's id happens to be very low:
+	// a fixed number of tries against one owner edition then fails about one
+	// run in a thousand. Each round crafts a new pair instead.
+	var ownerEdit, delegateEdit concordTestEdition
+	for i := 0; ; i++ {
+		ownerEdit = concordTestTypedControlEdition(t, f, owner, 0, community, 1, "", fmt.Sprintf(`{"name":"owner-%d"}`, i))
 		delegateEdit = concordTestTypedControlEdition(t, f, delegate, 0, community, 1, "", fmt.Sprintf(`{"name":"delegate-%d"}`, i), citation.tag())
 		if concordEditionRumorID(t, delegateEdit) < concordEditionRumorID(t, ownerEdit) {
 			break
 		}
-	}
-	if concordEditionRumorID(t, delegateEdit) >= concordEditionRumorID(t, ownerEdit) {
-		t.Fatal("could not craft a lower-id delegate twin")
 	}
 	for _, order := range [][]concordTestEdition{
 		{delegateEdit, ownerEdit, grant, role}, {role, grant, ownerEdit, delegateEdit},
