@@ -69,7 +69,7 @@ func TestReleaseIngestionIsDBLessEndToEnd(t *testing.T) {
 	dir := t.TempDir()
 	f := newReleaseFixture(t)
 	first := startCanonicalDaemon(t, dir, nil, nil)
-	ingestor := NewReleaseIngestor(f.evidence, first.repo, []string{f.attestor.Public().Hex()}, []string{f.issuer.Public().Hex()})
+	ingestor := NewReleaseIngestor(f.evidence, first.repo, []string{f.attestor.Public().Hex()}, []string{f.issuer.Public().Hex()}, nil)
 	ingestor.now = func() time.Time { return f.now }
 
 	commit, err := ingestor.Ingest(ctx, f.event)
@@ -90,15 +90,15 @@ func TestReleaseIngestionIsDBLessEndToEnd(t *testing.T) {
 
 	// A restarted daemon reads the ledger from its local event store.
 	restarted := startCanonicalDaemon(t, dir, nil, nil)
-	ingestor = NewReleaseIngestor(f.evidence, restarted.repo, []string{f.attestor.Public().Hex()}, []string{f.issuer.Public().Hex()})
+	ingestor = NewReleaseIngestor(f.evidence, restarted.repo, []string{f.attestor.Public().Hex()}, []string{f.issuer.Public().Hex()}, nil)
 	ingestor.now = func() time.Time { return f.now }
 	replay, err = ingestor.Ingest(ctx, f.event)
 	require.NoError(t, err)
 	require.True(t, replay.Replay, "restart must recognise the replay from canonical state")
 
-	conflictResult := f.result
-	conflictResult.ImageTag = "release-conflict"
-	conflict := releaseEventFromResult(t, conflictResult, f.attestor, f.now.Add(time.Second))
+	// The same release attested a second time, a second later: the same
+	// identity with different signed content.
+	conflict := releaseEventFromResult(t, f.result, f.attestor, f.now.Add(time.Second))
 	_, err = ingestor.Ingest(ctx, conflict)
 	require.ErrorIs(t, err, repository.ErrHiveCIReleaseReplayConflict)
 
@@ -149,7 +149,7 @@ func TestAcceptedReleaseSQLIndexIsWrittenAfterCanonicalState(t *testing.T) {
 	f := newReleaseFixture(t)
 	index := &releaseIndexFake{fail: true}
 	d := startCanonicalDaemon(t, t.TempDir(), index, nil)
-	ingestor := NewReleaseIngestor(f.evidence, d.repo, []string{f.attestor.Public().Hex()}, []string{f.issuer.Public().Hex()})
+	ingestor := NewReleaseIngestor(f.evidence, d.repo, []string{f.attestor.Public().Hex()}, []string{f.issuer.Public().Hex()}, nil)
 	ingestor.now = func() time.Time { return f.now }
 
 	commit, err := ingestor.Ingest(ctx, f.event)

@@ -28,9 +28,8 @@ const (
 	spdxJSONMediaType         = "application/spdx+json"
 	inTotoJSONMediaType       = "application/vnd.in-toto+json"
 	inTotoStatementType       = "https://in-toto.io/Statement/v1"
-	releaseProvenanceType     = "https://sharegap.net/hiveci/release-provenance/v1"
+	releaseProvenanceType     = "https://sharegap.net/hiveci/release-provenance/v2"
 	signetAttestationType     = "https://sharegap.net/hiveci/signet-artifact-attestation/v1"
-	sourceProvenancePrefix    = "hiveci-source-provenance:v1:"
 )
 
 var (
@@ -54,20 +53,12 @@ type ResolvedReleaseArtifact struct {
 	Size      int64
 }
 
-type WorkerAdmissionEvidence struct {
-	WorkerIdentity     string
-	WorkerCapability   string
-	WorkerAdEventID    string
-	WorkerAdvertisedAt time.Time
-	DecisionCode       string
-	CapacityClass      string
-	PressureLevel      string
-}
-
+// ReleaseEvidence is where acceptance reads the signed statements a release
+// attestation names, and the documents it names by digest.
 type ReleaseEvidence interface {
 	GetWorkflowRunEvent(context.Context, string) (*nostr.Event, error)
+	GetWorkflowResultEvent(context.Context, string) (*nostr.Event, error)
 	ListPipelinePolicies(context.Context) ([]domain.HiveCIPipelinePolicy, error)
-	AdmitWorker(context.Context, string, string, string) (WorkerAdmissionEvidence, bool, error)
 	ResolveArtifact(context.Context, domain.HiveCIReleaseArtifact) (ResolvedReleaseArtifact, error)
 }
 
@@ -80,15 +71,20 @@ type ReleaseIngestor struct {
 	store            ReleaseStore
 	trustedAttestors map[string]struct{}
 	trustedIssuers   map[string]struct{}
+	trustedWorkers   map[string]struct{}
 	now              func() time.Time
 }
 
-func NewReleaseIngestor(evidence ReleaseEvidence, store ReleaseStore, trustedAttestors, trustedWorkflowIssuers []string) *ReleaseIngestor {
+// NewReleaseIngestor accepts attestations signed by trustedAttestors, for runs
+// dispatched by trustedWorkflowIssuers. A result is the worker's when it is
+// signed by the publisher its run names, or by one of trustedWorkers.
+func NewReleaseIngestor(evidence ReleaseEvidence, store ReleaseStore, trustedAttestors, trustedWorkflowIssuers, trustedWorkers []string) *ReleaseIngestor {
 	return &ReleaseIngestor{
 		evidence:         evidence,
 		store:            store,
 		trustedAttestors: pubkeySet(trustedAttestors),
 		trustedIssuers:   pubkeySet(trustedWorkflowIssuers),
+		trustedWorkers:   pubkeySet(trustedWorkers),
 		now:              func() time.Time { return time.Now().UTC() },
 	}
 }
@@ -158,19 +154,26 @@ func (i *ReleaseIngestor) Ingest(ctx context.Context, event *nostr.Event) (domai
 	if err != nil {
 		return domain.HiveCIReleaseCommitResult{}, err
 	}
-	policy, err := i.authorizePolicy(ctx, runEvidence, result, attestor)
+	workerResult, err := i.evidence.GetWorkflowResultEvent(ctx, result.Lineage.ResultEventID)
+	if err != nil {
+		return domain.HiveCIReleaseCommitResult{}, fmt.Errorf("%w: load signed 5402: %w", ErrReleaseEvidenceUnavailable, err)
+	}
+	if workerResult == nil {
+		return domain.HiveCIReleaseCommitResult{}, fmt.Errorf("%w: signed 5402 %s is missing", ErrReleaseLineagePending, result.Lineage.ResultEventID)
+	}
+	if err := nostradapter.ValidateInboundEvent(workerResult, now, nostradapter.InboundEventMaxFutureSkew); err != nil {
+		return domain.HiveCIReleaseCommitResult{}, fmt.Errorf("%w: stored 5402 signature boundary: %w", ErrInvalidRelease, err)
+	}
+	trustedAs, err := i.validateWorkflowResult(workerResult, runEvidence, result)
 	if err != nil {
 		return domain.HiveCIReleaseCommitResult{}, err
 	}
-
-	workerAdmission, admitted, err := i.evidence.AdmitWorker(
-		ctx, result.Execution.WorkerIdentity, result.Execution.WorkerCapability, runEvidence.workerAd,
-	)
-	if err != nil {
-		return domain.HiveCIReleaseCommitResult{}, fmt.Errorf("%w: worker admission lookup: %w", ErrReleaseEvidenceUnavailable, err)
+	if event.CreatedAt < workerResult.CreatedAt {
+		return domain.HiveCIReleaseCommitResult{}, fmt.Errorf("%w: release predates its workflow result", ErrInvalidRelease)
 	}
-	if !admitted {
-		return domain.HiveCIReleaseCommitResult{}, fmt.Errorf("%w: %s", ErrReleaseWorkerNotAdmitted, result.Execution.WorkerIdentity)
+	policy, err := i.authorizePolicy(ctx, runEvidence, result, attestor)
+	if err != nil {
+		return domain.HiveCIReleaseCommitResult{}, err
 	}
 	resolved := make(map[string]ResolvedReleaseArtifact, 3)
 	for _, candidate := range []struct {
@@ -214,14 +217,10 @@ func (i *ReleaseIngestor) Ingest(ctx context.Context, event *nostr.Event) (domai
 		Workflow: runEvidence.workflow, Branch: runEvidence.branch, PolicyID: policy.ID.String(), Policy: policy,
 		WorkflowRunSignedEvent: string(runJSON),
 		WorkerAdmissionEvidence: map[string]any{
-			"state": "admitted", "worker_identity": workerAdmission.WorkerIdentity,
-			"worker_capability":    workerAdmission.WorkerCapability,
-			"worker_ad_event_id":   workerAdmission.WorkerAdEventID,
-			"worker_advertised_at": workerAdmission.WorkerAdvertisedAt.UTC().Format(time.RFC3339Nano),
-			"decision_code":        workerAdmission.DecisionCode,
-			"capacity_class":       workerAdmission.CapacityClass,
-			"pressure_level":       workerAdmission.PressureLevel,
-			"workflow_issuer":      run.PubKey.Hex(),
+			"state": "admitted", "worker_identity": workerResult.PubKey.Hex(),
+			"trusted_as":      trustedAs,
+			"result_event_id": workerResult.ID.Hex(),
+			"workflow_issuer": run.PubKey.Hex(),
 		},
 		RollbackCompatibility: policyMetadataObject(policy.Metadata, "rollback_compatibility"),
 		HealthReadinessContracts: map[string]any{
@@ -302,8 +301,8 @@ func validateAttestationPayload(envelope domain.ReleaseAttestationEnvelope, resu
 	if payload.SourceRepo != "" && payload.SourceRepo != result.Lineage.RepoAddress {
 		return fmt.Errorf("%w: payload source_repo does not match provenance document", ErrInvalidRelease)
 	}
-	if payload.ResultID != "" && !hex64Pattern.MatchString(payload.ResultID) {
-		return fmt.Errorf("%w: payload result_id must reference a kind-5402 event id", ErrInvalidRelease)
+	if payload.ResultID != result.Lineage.ResultEventID {
+		return fmt.Errorf("%w: payload result_id does not match provenance document", ErrInvalidRelease)
 	}
 	if _, err := time.Parse(time.RFC3339, payload.AttestedAt); err != nil {
 		return fmt.Errorf("%w: payload attested_at must be RFC 3339", ErrInvalidRelease)
@@ -316,7 +315,7 @@ func releaseArtifactReference(artifact domain.HiveCIReleaseArtifact) string {
 }
 
 func validateReleaseEnvelope(event *nostr.Event, result domain.HiveCIReleaseResult) error {
-	if result.SchemaVersion != domain.HiveCIReleaseSchemaV1 ||
+	if result.SchemaVersion != domain.HiveCIReleaseSchema ||
 		result.ResultType != domain.HiveCIReleaseResultType || result.Status != "success" {
 		return fmt.Errorf("%w: unsupported schema, type, or status", ErrInvalidRelease)
 	}
@@ -325,19 +324,17 @@ func validateReleaseEnvelope(event *nostr.Event, result domain.HiveCIReleaseResu
 		return fmt.Errorf("%w: release identity does not match lineage", ErrInvalidRelease)
 	}
 	if !validLineage(result.Lineage) {
-		return fmt.Errorf("%w: complete canonical trigger and review lineage is required", ErrInvalidRelease)
+		return fmt.Errorf("%w: the chain of custody is incomplete", ErrInvalidRelease)
 	}
 	execution := result.Execution
-	duration, durationErr := strconv.ParseInt(execution.BahiaDuration, 10, 64)
 	tests := execution.Tests
-	if !execution.Complete || execution.Status != "success" || execution.ExitCode != 0 ||
-		execution.DurationMS < 0 || durationErr != nil || duration < 0 || duration != execution.DurationMS/1000 ||
+	if execution.Status != "success" || execution.ExitCode != 0 ||
 		!hex64Pattern.MatchString(execution.WorkerIdentity) ||
-		strings.TrimSpace(execution.WorkerCapability) == "" ||
 		!ociDigestPattern.MatchString(execution.BuildEnvironmentImageDigest) ||
 		!validDurableReference(execution.DurableLogReference) ||
-		tests.Status != "success" || tests.Total <= 0 || tests.Passed <= 0 ||
-		tests.Failed != 0 || tests.Skipped < 0 || tests.Passed+tests.Failed+tests.Skipped != tests.Total {
+		tests.Total < 0 || tests.Passed < 0 || tests.Skipped < 0 || tests.Failed != 0 ||
+		tests.Passed+tests.Skipped != tests.Total ||
+		(tests.Total > 0 && tests.Status != "success") || (tests.Total == 0 && tests.Status != "none") {
 		return fmt.Errorf("%w: execution evidence is incomplete or not green", ErrInvalidRelease)
 	}
 	if err := validateArtifact("manifest", result.Manifest, ociImageManifestMediaType); err != nil {
@@ -363,21 +360,15 @@ func validateReleaseEnvelope(event *nostr.Event, result domain.HiveCIReleaseResu
 		return fmt.Errorf("%w: Signet artifact attestation does not cover exact descriptors", ErrInvalidRelease)
 	}
 
+	lineage := result.Lineage
 	expectedTags := map[string]string{
 		"domain": domain.ReleaseAttestationDomain, "type": domain.ReleaseAttestationAuditType, "t": domain.ReleaseAttestationTopic,
-		"schema": domain.ReleaseAttestationSchema, "run": result.Lineage.WorkflowRunEventID,
-		"artifact": releaseArtifactReference(result.Manifest),
-		"release":  result.ReleaseIdentity, "trigger-envelope": result.Lineage.TriggerIdentity,
-		"trigger-source": result.Lineage.TriggerSource, "trigger-id": result.Lineage.TriggerID,
-		"pr": result.Lineage.PREventID, "review": result.Lineage.ReviewEventID,
-		"audit": result.Lineage.AuditEventID, "a": result.Lineage.RepoAddress,
-		"source-repo":       result.Lineage.SourceRepoIdentity,
-		"source-provenance": result.Lineage.SourceProvenanceRef,
-		"commit":            result.Lineage.Commit, "tree": result.Lineage.Tree,
-		"workflow-digest": result.Lineage.WorkflowDigest,
-		"worker":          execution.WorkerIdentity, "worker-capability": execution.WorkerCapability,
-		"build-image": execution.BuildEnvironmentImageDigest,
-		"log_url":     execution.DurableLogReference, "image_repo": result.Manifest.Repository,
+		"schema": domain.ReleaseAttestationSchema, "run": lineage.WorkflowRunEventID, "e": lineage.ResultEventID,
+		"artifact": releaseArtifactReference(result.Manifest), "release": result.ReleaseIdentity,
+		"a": lineage.RepoAddress, "ref": lineage.Ref, "commit": lineage.Commit, "tree": lineage.Tree,
+		"workflow": lineage.Workflow, "workflow-digest": lineage.WorkflowDigest,
+		"worker": execution.WorkerIdentity, "build-image": execution.BuildEnvironmentImageDigest,
+		"log_url": execution.DurableLogReference, "image_repo": result.Manifest.Repository,
 		"image_digest": result.Manifest.Digest, "sbom_digest": result.SBOM.Digest,
 		"provenance_digest": result.Provenance.Digest,
 	}
@@ -387,28 +378,43 @@ func validateReleaseEnvelope(event *nostr.Event, result domain.HiveCIReleaseResu
 			return fmt.Errorf("%w: tag %s does not match signed content", ErrInvalidRelease, key)
 		}
 	}
-	imageTag, present, tagErr := uniqueTag(event, "image_tag", false)
-	if tagErr != nil || (present && imageTag != result.ImageTag) || (!present && result.ImageTag != "") {
-		return fmt.Errorf("%w: image_tag does not match signed content", ErrInvalidRelease)
+	// A link that exists is tagged; one that does not exist is not tagged.
+	for key, want := range map[string]string{
+		"release-mark": lineage.ReleaseMarkEventID, "pr": lineage.PREventID,
+		"review": lineage.ReviewEventID, "image_tag": result.ImageTag,
+	} {
+		if err := optionalTagIs(event, key, want); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidRelease, err)
+		}
+	}
+	return nil
+}
+
+// optionalTagIs holds when the event carries tag key with exactly want, or
+// carries no such tag and want is empty.
+func optionalTagIs(event *nostr.Event, key, want string) error {
+	got, present, err := uniqueTag(event, key, false)
+	if err != nil {
+		return err
+	}
+	if (present && got != want) || (!present && want != "") {
+		return fmt.Errorf("tag %s does not match signed content", key)
 	}
 	return nil
 }
 
 type workflowRunEvidence struct {
-	repo, workflow, branch, reviewPolicy, policyDigest, workerAd string
+	repo, workflow, branch, publisher string
 }
 
+// validateWorkflowRun checks the dispatcher's signed run against the lineage:
+// the run is for this repository, ref, commit, tree and workflow file, and
+// names the pull request, review and release mark the lineage names.
 func validateWorkflowRun(run *nostr.Event, result domain.HiveCIReleaseResult) (workflowRunEvidence, error) {
+	lineage := result.Lineage
 	required := map[string]string{
-		"t": "hive-ci", "trigger-envelope": result.Lineage.TriggerIdentity,
-		"idempotency": result.Lineage.TriggerIdentity, "trigger-source": result.Lineage.TriggerSource,
-		"trigger-id": result.Lineage.TriggerID, "pr": result.Lineage.PREventID,
-		"pr-event": result.Lineage.PREventID, "review": result.Lineage.ReviewEventID,
-		"audit": result.Lineage.AuditEventID, "a": result.Lineage.RepoAddress,
-		"repo-address": result.Lineage.RepoAddress, "source-repo": result.Lineage.SourceRepoIdentity,
-		"source-provenance": result.Lineage.SourceProvenanceRef, "commit": result.Lineage.Commit,
-		"tree": result.Lineage.Tree, "workflow-digest": result.Lineage.WorkflowDigest,
-		"worker": result.Execution.WorkerIdentity, "worker-capability": result.Execution.WorkerCapability,
+		"t": "hive-ci", "a": lineage.RepoAddress, "commit": lineage.Commit, "tree": lineage.Tree,
+		"workflow": lineage.Workflow, "workflow-digest": lineage.WorkflowDigest,
 	}
 	for key, want := range required {
 		got, present, tagErr := uniqueTag(run, key, true)
@@ -416,33 +422,63 @@ func validateWorkflowRun(run *nostr.Event, result domain.HiveCIReleaseResult) (w
 			return workflowRunEvidence{}, fmt.Errorf("%w: 5401 tag %s conflicts with release lineage", ErrInvalidRelease, key)
 		}
 	}
-	repo, _, _ := uniqueTag(run, "a", true)
-	workflow, present, err := uniqueTag(run, "workflow", true)
-	if err != nil || !present {
-		return workflowRunEvidence{}, fmt.Errorf("%w: 5401 workflow is missing", ErrInvalidRelease)
+	for key, want := range map[string]string{
+		"release-mark": lineage.ReleaseMarkEventID, "pr": lineage.PREventID, "review": lineage.ReviewEventID,
+	} {
+		if err := optionalTagIs(run, key, want); err != nil {
+			return workflowRunEvidence{}, fmt.Errorf("%w: 5401 %w", ErrInvalidRelease, err)
+		}
 	}
 	branch, present, err := uniqueTag(run, "branch", true)
-	if err != nil || !present {
-		return workflowRunEvidence{}, fmt.Errorf("%w: 5401 branch is missing", ErrInvalidRelease)
-	}
-	workerAd, present, err := uniqueTag(run, "worker-ad", true)
-	if err != nil || !present || !hex64Pattern.MatchString(workerAd) {
-		return workflowRunEvidence{}, fmt.Errorf("%w: 5401 worker advertisement is invalid", ErrInvalidRelease)
+	// Dispatchers name the branch short ("master") or in full.
+	if err != nil || !present || lineage.Ref != "refs/heads/"+strings.TrimPrefix(branch, "refs/heads/") {
+		return workflowRunEvidence{}, fmt.Errorf("%w: 5401 branch conflicts with release ref", ErrInvalidRelease)
 	}
 	publisher, present, err := uniqueTag(run, "publisher", true)
 	if err != nil || !present || !hex64Pattern.MatchString(publisher) {
 		return workflowRunEvidence{}, fmt.Errorf("%w: 5401 delegated publisher is invalid", ErrInvalidRelease)
 	}
-	reviewPolicy, present, err := uniqueTag(run, "review-policy", true)
-	if err != nil || !present {
-		return workflowRunEvidence{}, fmt.Errorf("%w: 5401 review policy is missing", ErrInvalidRelease)
+	return workflowRunEvidence{repo: lineage.RepoAddress, workflow: lineage.Workflow, branch: branch, publisher: publisher}, nil
+}
+
+// validateWorkflowResult checks the worker's signed result against the
+// release: it answers this run, is signed by the publisher the run names or by
+// a trusted worker, succeeded, and reports these artifacts, tests, build
+// environment and log. It returns how the signer is trusted.
+func (i *ReleaseIngestor) validateWorkflowResult(workerResult *nostr.Event, run workflowRunEvidence, result domain.HiveCIReleaseResult) (string, error) {
+	if int(workerResult.Kind) != kinds.HiveCIWorkflowResult || workerResult.ID.Hex() != result.Lineage.ResultEventID {
+		return "", fmt.Errorf("%w: lineage event is not the referenced kind 5402", ErrInvalidRelease)
 	}
-	policyDigest, present, err := uniqueTag(run, "policy-digest", true)
-	if err != nil || !present || !hex64Pattern.MatchString(policyDigest) {
-		return workflowRunEvidence{}, fmt.Errorf("%w: 5401 policy digest is invalid", ErrInvalidRelease)
+	signer := workerResult.PubKey.Hex()
+	trustedAs := "run publisher"
+	if signer != run.publisher {
+		if _, trusted := i.trustedWorkers[signer]; !trusted {
+			return "", fmt.Errorf("%w: 5402 signer %s", ErrReleaseWorkerNotAdmitted, signer)
+		}
+		trustedAs = "trusted worker"
 	}
-	return workflowRunEvidence{repo: repo, workflow: workflow, branch: branch,
-		reviewPolicy: reviewPolicy, policyDigest: policyDigest, workerAd: workerAd}, nil
+	execution, tests := result.Execution, result.Execution.Tests
+	required := map[string]string{
+		"e": result.Lineage.WorkflowRunEventID, "status": "success", "exit_code": "0",
+		"image_repo": result.Manifest.Repository, "image_digest": result.Manifest.Digest,
+		"sbom_digest": result.SBOM.Digest, "provenance_digest": result.Provenance.Digest,
+		"build_image": execution.BuildEnvironmentImageDigest, "log_url": execution.DurableLogReference,
+		"tests_total": strconv.Itoa(tests.Total), "tests_passed": strconv.Itoa(tests.Passed),
+		"tests_failed": strconv.Itoa(tests.Failed), "tests_skipped": strconv.Itoa(tests.Skipped),
+	}
+	for key, want := range required {
+		got, present, tagErr := uniqueTag(workerResult, key, true)
+		if tagErr != nil || !present || got != want {
+			return "", fmt.Errorf("%w: 5402 tag %s conflicts with the release", ErrInvalidRelease, key)
+		}
+	}
+	if execution.WorkerIdentity != signer {
+		return "", fmt.Errorf("%w: worker identity is not the 5402 signer", ErrInvalidRelease)
+	}
+	if err := optionalTagIs(workerResult, "image_tag", result.ImageTag); err != nil {
+		return "", fmt.Errorf("%w: 5402 %w", ErrInvalidRelease, err)
+	}
+	return trustedAs, nil
 }
 
 func (i *ReleaseIngestor) authorizePolicy(ctx context.Context, run workflowRunEvidence, result domain.HiveCIReleaseResult, attestor string) (domain.HiveCIPipelinePolicy, error) {
@@ -455,7 +491,7 @@ func (i *ReleaseIngestor) authorizePolicy(ctx context.Context, run workflowRunEv
 			!branchMatches(policy.BranchPattern, run.branch) {
 			continue
 		}
-		if !policyMetadataMatches(policy.Metadata, run, result, attestor) {
+		if !policyMetadataMatches(policy.Metadata, result, attestor) {
 			continue
 		}
 		return policy, nil
@@ -483,20 +519,22 @@ func policyMetadataObject(metadata map[string]any, key string) map[string]any {
 	return value
 }
 
-func policyMetadataMatches(metadata map[string]any, run workflowRunEvidence, result domain.HiveCIReleaseResult, attestor string) bool {
-	expected := map[string]string{
-		"workflow_digest":          result.Lineage.WorkflowDigest,
-		"policy_digest":            run.policyDigest,
-		"review_policy":            run.reviewPolicy,
-		"source_repo_identity":     result.Lineage.SourceRepoIdentity,
-		"release_image_repository": result.Manifest.Repository,
+// policyMetadataMatches holds when the policy releases this image repository,
+// trusts this attestor, and the release meets what the policy requires: tests
+// unless tests_required is false, a review when review_required is true, and
+// the pinned workflow file when workflow_digest is set.
+func policyMetadataMatches(metadata map[string]any, result domain.HiveCIReleaseResult, attestor string) bool {
+	if repository, _ := metadata["release_image_repository"].(string); strings.TrimSpace(repository) == "" || repository != result.Manifest.Repository {
+		return false
 	}
-	for key, want := range expected {
-		raw, exists := metadata[key]
-		value, ok := raw.(string)
-		if !exists || !ok || strings.TrimSpace(value) == "" || value != want {
-			return false
-		}
+	if pinned, _ := metadata["workflow_digest"].(string); pinned != "" && pinned != result.Lineage.WorkflowDigest {
+		return false
+	}
+	if required, set := metadata["tests_required"].(bool); (!set || required) && result.Execution.Tests.Total == 0 {
+		return false
+	}
+	if required, _ := metadata["review_required"].(bool); required && result.Lineage.ReviewEventID == "" {
+		return false
 	}
 	raw, exists := metadata["release_attestors"]
 	if !exists {
@@ -591,6 +629,11 @@ func verifySBOM(mediaType string, content []byte) error {
 	return nil
 }
 
+// verifyProvenance checks the in-toto statement the CI run wrote beside the
+// image. Its predicate holds what the run knew while it built: the source, the
+// workflow file, the build environment, the tests and the SBOM. It cannot name
+// the result event, which is signed afterwards and names this statement's
+// digest; that signature is what ties the statement to the run.
 func verifyProvenance(result domain.HiveCIReleaseResult, content []byte) error {
 	var statement struct {
 		Type          string `json:"_type"`
@@ -600,20 +643,27 @@ func verifyProvenance(result domain.HiveCIReleaseResult, content []byte) error {
 			Digest map[string]string `json:"digest"`
 		} `json:"subject"`
 		Predicate struct {
-			ReleaseIdentity string                        `json:"release_identity"`
-			Lineage         domain.HiveCIReleaseLineage   `json:"lineage"`
-			Execution       domain.HiveCIReleaseExecution `json:"execution"`
-			SBOMDigest      string                        `json:"sbom_digest"`
+			RepoAddress                 string                          `json:"repo_address"`
+			Ref                         string                          `json:"ref"`
+			Commit                      string                          `json:"commit"`
+			Tree                        string                          `json:"tree"`
+			Workflow                    string                          `json:"workflow"`
+			WorkflowDigest              string                          `json:"workflow_digest"`
+			BuildEnvironmentImageDigest string                          `json:"build_environment_image_digest"`
+			Tests                       domain.HiveCIReleaseTestSummary `json:"tests"`
+			SBOMDigest                  string                          `json:"sbom_digest"`
 		} `json:"predicate"`
 	}
+	lineage, predicate := result.Lineage, &statement.Predicate
 	if json.Unmarshal(content, &statement) != nil || statement.Type != inTotoStatementType ||
 		statement.PredicateType != releaseProvenanceType || len(statement.Subject) != 1 ||
 		statement.Subject[0].Name != result.Manifest.Repository ||
 		statement.Subject[0].Digest["sha256"] != strings.TrimPrefix(result.Manifest.Digest, "sha256:") ||
-		statement.Predicate.ReleaseIdentity != result.ReleaseIdentity ||
-		statement.Predicate.SBOMDigest != result.SBOM.Digest ||
-		!reflect.DeepEqual(statement.Predicate.Lineage, result.Lineage) ||
-		!reflect.DeepEqual(statement.Predicate.Execution, result.Execution) {
+		predicate.RepoAddress != lineage.RepoAddress || predicate.Ref != lineage.Ref ||
+		predicate.Commit != lineage.Commit || predicate.Tree != lineage.Tree ||
+		predicate.Workflow != lineage.Workflow || predicate.WorkflowDigest != lineage.WorkflowDigest ||
+		predicate.BuildEnvironmentImageDigest != result.Execution.BuildEnvironmentImageDigest ||
+		predicate.Tests != result.Execution.Tests || predicate.SBOMDigest != result.SBOM.Digest {
 		return fmt.Errorf("%w: provenance statement does not bind the signed release", ErrInvalidRelease)
 	}
 	return nil
@@ -628,22 +678,22 @@ func validateArtifact(name string, artifact domain.HiveCIReleaseArtifact, mediaT
 }
 
 func validLineage(lineage domain.HiveCIReleaseLineage) bool {
-	for _, value := range []string{
-		lineage.WorkflowRunEventID, lineage.TriggerIdentity, lineage.PREventID,
-		lineage.ReviewEventID, lineage.AuditEventID, lineage.WorkflowDigest,
-	} {
+	for _, value := range []string{lineage.WorkflowRunEventID, lineage.ResultEventID, lineage.WorkflowDigest} {
 		if !hex64Pattern.MatchString(value) {
+			return false
+		}
+	}
+	for _, value := range []string{lineage.ReleaseMarkEventID, lineage.PREventID, lineage.ReviewEventID} {
+		if value != "" && !hex64Pattern.MatchString(value) {
 			return false
 		}
 	}
 	parts := strings.SplitN(lineage.RepoAddress, ":", 3)
 	validRepo := len(parts) == 3 && parts[0] == "30617" && hex64Pattern.MatchString(parts[1]) &&
 		parts[2] != "" && !strings.ContainsAny(parts[2], "\x00\r\n\t")
-	return strings.TrimSpace(lineage.TriggerSource) != "" &&
-		strings.TrimSpace(lineage.TriggerID) != "" && validRepo &&
-		strings.TrimSpace(lineage.SourceRepoIdentity) != "" &&
-		strings.HasPrefix(lineage.SourceProvenanceRef, sourceProvenancePrefix) &&
-		hex64Pattern.MatchString(strings.TrimPrefix(lineage.SourceProvenanceRef, sourceProvenancePrefix)) &&
+	name, isBranch := strings.CutPrefix(lineage.Ref, "refs/heads/")
+	return validRepo && isBranch && name != "" && !strings.ContainsAny(lineage.Ref, "\x00\r\n\t ") &&
+		strings.TrimSpace(lineage.Workflow) != "" &&
 		commitPattern.MatchString(lineage.Commit) && commitPattern.MatchString(lineage.Tree)
 }
 
@@ -651,7 +701,7 @@ func releaseIdentity(lineage domain.HiveCIReleaseLineage) (string, error) {
 	value := struct {
 		Schema  string                      `json:"schema"`
 		Lineage domain.HiveCIReleaseLineage `json:"lineage"`
-	}{Schema: domain.HiveCIReleaseSchemaV1, Lineage: lineage}
+	}{Schema: domain.HiveCIReleaseSchema, Lineage: lineage}
 	encoded, err := json.Marshal(value)
 	if err != nil {
 		return "", err
@@ -679,7 +729,10 @@ func validDurableReference(raw string) bool {
 		if at >= 0 && ociDigestPattern.MatchString(u.Path[at+1:]) {
 			return true
 		}
-		return hex64Pattern.MatchString(strings.TrimPrefix(path.Base(u.EscapedPath()), "/"))
+		// A content-addressed log: the file is named by its hash, with or
+		// without an extension.
+		name := path.Base(u.EscapedPath())
+		return hex64Pattern.MatchString(strings.TrimSuffix(name, path.Ext(name)))
 	default:
 		return false
 	}

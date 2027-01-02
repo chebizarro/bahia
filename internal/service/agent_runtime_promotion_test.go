@@ -121,7 +121,7 @@ func promotionTestAcceptedRelease() domain.HiveCIAcceptedRelease {
 	provenance := domain.HiveCIReleaseArtifact{Repository: manifestRepo, Digest: promotionTestDigest("c"), MediaType: "application/vnd.in-toto+json", Size: 256}
 	return domain.HiveCIAcceptedRelease{
 		Result: domain.HiveCIReleaseResult{
-			SchemaVersion:   domain.HiveCIReleaseSchemaV1,
+			SchemaVersion:   domain.HiveCIReleaseSchema,
 			ResultType:      domain.HiveCIReleaseResultType,
 			Status:          "success",
 			ReleaseIdentity: "hiveci-release:v1:fixture",
@@ -132,7 +132,7 @@ func promotionTestAcceptedRelease() domain.HiveCIAcceptedRelease {
 				Tree:               strings.Repeat("f", 40),
 			},
 			Execution: domain.HiveCIReleaseExecution{
-				Complete: true, Status: "success", ExitCode: 0,
+				Status: "success", ExitCode: 0,
 				WorkerIdentity: promotionTestPubkey('1'),
 				Tests:          domain.HiveCIReleaseTestSummary{Status: "success", Total: 3, Passed: 3},
 			},

@@ -214,6 +214,7 @@ func (e *promotionFlowTxExecutor) WithinTx(ctx context.Context, fn func(reposito
 
 type promotionFlowReleaseEvidence struct {
 	run      *nostr.Event
+	result   *nostr.Event
 	policies []domain.HiveCIPipelinePolicy
 	objects  map[string]hiveci.ResolvedReleaseArtifact
 }
@@ -224,12 +225,8 @@ func (e *promotionFlowReleaseEvidence) GetWorkflowRunEvent(context.Context, stri
 func (e *promotionFlowReleaseEvidence) ListPipelinePolicies(context.Context) ([]domain.HiveCIPipelinePolicy, error) {
 	return e.policies, nil
 }
-func (e *promotionFlowReleaseEvidence) AdmitWorker(_ context.Context, pubkey, capability, adID string) (hiveci.WorkerAdmissionEvidence, bool, error) {
-	return hiveci.WorkerAdmissionEvidence{
-		WorkerIdentity: pubkey, WorkerCapability: capability, WorkerAdEventID: adID,
-		WorkerAdvertisedAt: time.Now().UTC(), DecisionCode: "eligible",
-		CapacityClass: string(domain.WorkerCapacityOpen), PressureLevel: string(domain.WorkerPressureNominal),
-	}, true, nil
+func (e *promotionFlowReleaseEvidence) GetWorkflowResultEvent(context.Context, string) (*nostr.Event, error) {
+	return e.result, nil
 }
 func (e *promotionFlowReleaseEvidence) ResolveArtifact(_ context.Context, artifact domain.HiveCIReleaseArtifact) (hiveci.ResolvedReleaseArtifact, error) {
 	return e.objects[artifact.Digest], nil
@@ -268,41 +265,23 @@ func ingestPromotionFlowRelease(
 	now := time.Now().UTC().Truncate(time.Second)
 	issuer, attestor, worker := nostr.Generate(), nostr.Generate(), nostr.Generate()
 	lineage := domain.HiveCIReleaseLineage{
-		TriggerIdentity: strings.Repeat("1", 64), TriggerSource: "gitea", TriggerID: "delivery-e2e",
-		PREventID: strings.Repeat("2", 64), ReviewEventID: strings.Repeat("3", 64),
-		AuditEventID: strings.Repeat("4", 64), RepoAddress: repoCoordinate,
-		SourceRepoIdentity:  "gitea.example/team/bahia",
-		SourceProvenanceRef: "hiveci-source-provenance:v1:" + strings.Repeat("5", 64),
-		Commit:              strings.Repeat("d", 40), Tree: strings.Repeat("7", 40),
-		WorkflowDigest: strings.Repeat("8", 64),
-	}
-	workerCapabilityJSON, err := json.Marshal(nostr.Tags{
-		{"S", "linux"}, {"A", "amd64"}, {"S", "docker-buildx"},
-	})
-	if err != nil {
-		t.Fatal(err)
+		RepoAddress: repoCoordinate, Ref: "refs/heads/master", PREventID: strings.Repeat("2", 64),
+		Commit: strings.Repeat("d", 40), Tree: strings.Repeat("7", 40),
+		Workflow: workflowPath, WorkflowDigest: strings.Repeat("8", 64),
 	}
 	execution := domain.HiveCIReleaseExecution{
-		Complete: true, Status: "success", ExitCode: 0, DurationMS: 12000, BahiaDuration: "12",
-		WorkerIdentity: worker.Public().Hex(), WorkerCapability: string(workerCapabilityJSON),
+		Status: "success", ExitCode: 0, WorkerIdentity: worker.Public().Hex(),
 		BuildEnvironmentImageDigest: "sha256:" + strings.Repeat("9", 64),
 		Tests:                       domain.HiveCIReleaseTestSummary{Status: "success", Total: 3, Passed: 3},
 		DurableLogReference:         "cas://sha256/" + strings.Repeat("b", 64),
 	}
 	run := &nostr.Event{
-		Kind: kinds.HiveCIWorkflowRun, CreatedAt: nostr.Timestamp(now.Add(-time.Minute).Unix()),
+		Kind: kinds.HiveCIWorkflowRun, CreatedAt: nostr.Timestamp(now.Add(-2 * time.Minute).Unix()),
 		Tags: nostr.Tags{
-			{"a", repoCoordinate}, {"repo-address", repoCoordinate}, {"commit", lineage.Commit},
-			{"branch", "refs/heads/master"}, {"workflow", workflowPath}, {"trigger", "push"},
-			{"triggered-by", strings.Repeat("c", 64)}, {"publisher", nostr.Generate().Public().Hex()}, {"t", "hive-ci"},
-			{"pr", lineage.PREventID}, {"pr-event", lineage.PREventID}, {"review", lineage.ReviewEventID},
-			{"audit", lineage.AuditEventID}, {"tree", lineage.Tree}, {"workflow-digest", lineage.WorkflowDigest},
-			{"source-provenance", lineage.SourceProvenanceRef}, {"source-repo", lineage.SourceRepoIdentity},
-			{"idempotency", lineage.TriggerIdentity}, {"trigger-envelope", lineage.TriggerIdentity},
-			{"trigger-source", lineage.TriggerSource}, {"trigger-id", lineage.TriggerID},
-			{"worker", execution.WorkerIdentity}, {"worker-ad", strings.Repeat("e", 64)},
-			{"worker-capability", execution.WorkerCapability}, {"review-policy", "review-policy-v1"},
-			{"policy-digest", strings.Repeat("f", 64)},
+			{"a", repoCoordinate}, {"commit", lineage.Commit}, {"branch", "refs/heads/master"},
+			{"workflow", workflowPath}, {"trigger", "push"}, {"triggered-by", strings.Repeat("c", 64)},
+			{"publisher", worker.Public().Hex()}, {"t", "hive-ci"}, {"pr", lineage.PREventID},
+			{"tree", lineage.Tree}, {"workflow-digest", lineage.WorkflowDigest},
 		},
 	}
 	if err := run.Sign(issuer); err != nil {
@@ -314,27 +293,47 @@ func ingestPromotionFlowRelease(
 	sbomBytes := []byte(`{"bomFormat":"CycloneDX","specVersion":"1.5"}`)
 	manifest := promotionFlowDescriptor(repositoryName, "application/vnd.oci.image.manifest.v1+json", manifestBytes)
 	sbom := promotionFlowDescriptor(repositoryName, "application/vnd.cyclonedx+json", sbomBytes)
-	identityInput, err := json.Marshal(struct {
-		Schema  string                      `json:"schema"`
-		Lineage domain.HiveCIReleaseLineage `json:"lineage"`
-	}{Schema: domain.HiveCIReleaseSchemaV1, Lineage: lineage})
-	if err != nil {
-		t.Fatal(err)
-	}
-	identityHash := sha256.Sum256(identityInput)
-	releaseIdentity := domain.HiveCIReleaseIdentityPrefix + hex.EncodeToString(identityHash[:])
 	provenanceBytes, err := json.Marshal(map[string]any{
 		"_type":         "https://in-toto.io/Statement/v1",
-		"predicateType": "https://sharegap.net/hiveci/release-provenance/v1",
+		"predicateType": "https://sharegap.net/hiveci/release-provenance/v2",
 		"subject":       []any{map[string]any{"name": repositoryName, "digest": map[string]string{"sha256": strings.TrimPrefix(manifest.Digest, "sha256:")}}},
-		"predicate":     map[string]any{"release_identity": releaseIdentity, "lineage": lineage, "execution": execution, "sbom_digest": sbom.Digest},
+		"predicate": map[string]any{
+			"repo_address": lineage.RepoAddress, "ref": lineage.Ref, "commit": lineage.Commit, "tree": lineage.Tree,
+			"workflow": lineage.Workflow, "workflow_digest": lineage.WorkflowDigest,
+			"build_environment_image_digest": execution.BuildEnvironmentImageDigest,
+			"tests":                          execution.Tests, "sbom_digest": sbom.Digest,
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	provenance := promotionFlowDescriptor(repositoryName, "application/vnd.in-toto+json", provenanceBytes)
+	workerResult := &nostr.Event{
+		Kind: kinds.HiveCIWorkflowResult, CreatedAt: nostr.Timestamp(now.Add(-time.Minute).Unix()),
+		Tags: nostr.Tags{
+			{"e", lineage.WorkflowRunEventID}, {"log_url", execution.DurableLogReference},
+			{"status", "success"}, {"exit_code", "0"}, {"publisher", worker.Public().Hex()},
+			{"image_repo", repositoryName}, {"image_tag", "signed-metadata-only"}, {"image_digest", manifest.Digest},
+			{"sbom_digest", sbom.Digest}, {"provenance_digest", provenance.Digest},
+			{"build_image", execution.BuildEnvironmentImageDigest},
+			{"tests_total", "3"}, {"tests_passed", "3"}, {"tests_failed", "0"}, {"tests_skipped", "0"},
+		},
+	}
+	if err := workerResult.Sign(worker); err != nil {
+		t.Fatal(err)
+	}
+	lineage.ResultEventID = workerResult.ID.Hex()
+	identityInput, err := json.Marshal(struct {
+		Schema  string                      `json:"schema"`
+		Lineage domain.HiveCIReleaseLineage `json:"lineage"`
+	}{Schema: domain.HiveCIReleaseSchema, Lineage: lineage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityHash := sha256.Sum256(identityInput)
+	releaseIdentity := domain.HiveCIReleaseIdentityPrefix + hex.EncodeToString(identityHash[:])
 	result := domain.HiveCIReleaseResult{
-		SchemaVersion: domain.HiveCIReleaseSchemaV1, ResultType: domain.HiveCIReleaseResultType,
+		SchemaVersion: domain.HiveCIReleaseSchema, ResultType: domain.HiveCIReleaseResultType,
 		Status: "success", ReleaseIdentity: releaseIdentity, ImageTag: "signed-metadata-only",
 		Lineage: lineage, Execution: execution, Manifest: manifest, SBOM: sbom, Provenance: provenance,
 		ArtifactAttestation: domain.HiveCISignetArtifactAttestation{
@@ -347,7 +346,7 @@ func ingestPromotionFlowRelease(
 	content, err := json.Marshal(domain.ReleaseAttestationEnvelope{
 		V: 1, Type: domain.ReleaseAttestationEnvelopeType,
 		Payload: domain.ReleaseAttestationPayload{
-			ReleaseID: releaseIdentity, WorkflowRunID: lineage.WorkflowRunEventID,
+			ReleaseID: releaseIdentity, WorkflowRunID: lineage.WorkflowRunEventID, ResultID: lineage.ResultEventID,
 			SourceCommit: lineage.Commit, SourceRepo: lineage.RepoAddress,
 			Artifact: manifest.Repository + "@" + manifest.Digest, Digest: manifest.Digest,
 			SBOMRef: sbom.Digest, ProvenanceRef: provenance.Digest,
@@ -362,15 +361,13 @@ func ingestPromotionFlowRelease(
 		Kind: kinds.CASAudit, CreatedAt: nostr.Timestamp(now.Unix()), Content: string(content),
 		Tags: nostr.Tags{
 			{"domain", domain.ReleaseAttestationDomain}, {"type", domain.ReleaseAttestationAuditType},
-			{"schema", domain.ReleaseAttestationSchema}, {"t", domain.ReleaseAttestationTopic}, {"run", lineage.WorkflowRunEventID},
-			{"artifact", manifest.Repository + "@" + manifest.Digest},
-			{"release", releaseIdentity}, {"trigger-envelope", lineage.TriggerIdentity},
-			{"trigger-source", lineage.TriggerSource}, {"trigger-id", lineage.TriggerID},
-			{"pr", lineage.PREventID}, {"review", lineage.ReviewEventID}, {"audit", lineage.AuditEventID},
-			{"a", lineage.RepoAddress}, {"source-repo", lineage.SourceRepoIdentity},
-			{"source-provenance", lineage.SourceProvenanceRef}, {"commit", lineage.Commit}, {"tree", lineage.Tree},
-			{"workflow-digest", lineage.WorkflowDigest}, {"worker", execution.WorkerIdentity},
-			{"worker-capability", execution.WorkerCapability}, {"build-image", execution.BuildEnvironmentImageDigest},
+			{"schema", domain.ReleaseAttestationSchema}, {"t", domain.ReleaseAttestationTopic},
+			{"run", lineage.WorkflowRunEventID}, {"e", lineage.ResultEventID},
+			{"artifact", manifest.Repository + "@" + manifest.Digest}, {"release", releaseIdentity},
+			{"a", lineage.RepoAddress}, {"ref", lineage.Ref}, {"pr", lineage.PREventID},
+			{"commit", lineage.Commit}, {"tree", lineage.Tree},
+			{"workflow", lineage.Workflow}, {"workflow-digest", lineage.WorkflowDigest},
+			{"worker", execution.WorkerIdentity}, {"build-image", execution.BuildEnvironmentImageDigest},
 			{"log_url", execution.DurableLogReference},
 			{"image_repo", manifest.Repository}, {"image_digest", manifest.Digest}, {"sbom_digest", sbom.Digest},
 			{"provenance_digest", provenance.Digest}, {"image_tag", result.ImageTag},
@@ -383,8 +380,7 @@ func ingestPromotionFlowRelease(
 		ID: policyID, RepoCoordinate: repoCoordinate, WorkflowPath: workflowPath,
 		BranchPattern: "refs/heads/master", ServiceID: serviceID, EnvironmentID: environmentID, Enabled: true,
 		Metadata: map[string]any{
-			"workflow_digest": lineage.WorkflowDigest, "policy_digest": strings.Repeat("f", 64),
-			"review_policy": "review-policy-v1", "source_repo_identity": lineage.SourceRepoIdentity,
+			"workflow_digest":          lineage.WorkflowDigest,
 			"release_image_repository": repositoryName, "release_attestors": []any{attestor.Public().Hex()},
 			"rollback_compatibility": map[string]any{"compatible_from_digests": []any{previousDigest}},
 			"health_contract":        map[string]any{"type": "http", "path": "/health", "timeout_seconds": 10},
@@ -392,7 +388,7 @@ func ingestPromotionFlowRelease(
 		},
 	}
 	evidence := &promotionFlowReleaseEvidence{
-		run: run, policies: []domain.HiveCIPipelinePolicy{policy},
+		run: run, result: workerResult, policies: []domain.HiveCIPipelinePolicy{policy},
 		objects: map[string]hiveci.ResolvedReleaseArtifact{
 			manifest.Digest:   {Content: manifestBytes, MediaType: manifest.MediaType, Size: manifest.Size},
 			sbom.Digest:       {Content: sbomBytes, MediaType: sbom.MediaType, Size: sbom.Size},
@@ -401,7 +397,7 @@ func ingestPromotionFlowRelease(
 	}
 	store := &promotionFlowReleaseStore{}
 	commit, err := hiveci.NewReleaseIngestor(
-		evidence, store, []string{attestor.Public().Hex()}, []string{issuer.Public().Hex()},
+		evidence, store, []string{attestor.Public().Hex()}, []string{issuer.Public().Hex()}, nil,
 	).Ingest(context.Background(), releaseEvent)
 	if err != nil {
 		t.Fatalf("ingest signed Hive-CI RELEASE: %v", err)

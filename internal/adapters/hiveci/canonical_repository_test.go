@@ -372,7 +372,7 @@ func TestIngestionDoesNotDependOnTheSQLIndex(t *testing.T) {
 	require.Greater(t, index.writes, 0, "the index was attempted")
 
 	// The release evidence reads the same policies and the same signed run.
-	evidence := NewLocalReleaseEvidence(d.store, d.repo, nil, nil, service.WorkerPressureThresholds{})
+	evidence := NewLocalReleaseEvidence(d.store, d.repo, nil)
 	listed, err := evidence.ListPipelinePolicies(ctx)
 	require.NoError(t, err)
 	require.Len(t, listed, 1)

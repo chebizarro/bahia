@@ -20,13 +20,13 @@ import (
 
 type releaseEvidenceFake struct {
 	run             *nostr.Event
+	result          *nostr.Event
 	policies        []domain.HiveCIPipelinePolicy
-	admitted        bool
 	objects         map[string]ResolvedReleaseArtifact
 	unavailable     string
 	getRunErr       error
+	getResultErr    error
 	listPoliciesErr error
-	admitErr        error
 	resolveErr      error
 }
 
@@ -36,12 +36,8 @@ func (f *releaseEvidenceFake) GetWorkflowRunEvent(context.Context, string) (*nos
 func (f *releaseEvidenceFake) ListPipelinePolicies(context.Context) ([]domain.HiveCIPipelinePolicy, error) {
 	return f.policies, f.listPoliciesErr
 }
-func (f *releaseEvidenceFake) AdmitWorker(_ context.Context, pubkey, capability, workerAdEventID string) (WorkerAdmissionEvidence, bool, error) {
-	return WorkerAdmissionEvidence{
-		WorkerIdentity: pubkey, WorkerCapability: capability, WorkerAdEventID: workerAdEventID,
-		WorkerAdvertisedAt: time.Unix(1_799_999_900, 0).UTC(), DecisionCode: "eligible",
-		CapacityClass: string(domain.WorkerCapacityOpen), PressureLevel: string(domain.WorkerPressureNominal),
-	}, f.admitted, f.admitErr
+func (f *releaseEvidenceFake) GetWorkflowResultEvent(context.Context, string) (*nostr.Event, error) {
+	return f.result, f.getResultErr
 }
 func (f *releaseEvidenceFake) ResolveArtifact(_ context.Context, artifact domain.HiveCIReleaseArtifact) (ResolvedReleaseArtifact, error) {
 	if f.resolveErr != nil {
@@ -61,7 +57,7 @@ func TestReleaseIngestorPreservesSentinelAndUnderlyingCause(t *testing.T) {
 	}{
 		{name: "workflow run lookup", setup: func(f *releaseEvidenceFake) { f.getRunErr = cause }},
 		{name: "policy lookup", setup: func(f *releaseEvidenceFake) { f.listPoliciesErr = cause }},
-		{name: "worker admission", setup: func(f *releaseEvidenceFake) { f.admitErr = cause }},
+		{name: "workflow result lookup", setup: func(f *releaseEvidenceFake) { f.getResultErr = cause }},
 		{name: "artifact lookup", setup: func(f *releaseEvidenceFake) { f.resolveErr = cause }},
 	}
 	for _, tt := range tests {
@@ -104,13 +100,15 @@ type releaseFixture struct {
 	now      time.Time
 	issuer   nostr.SecretKey
 	attestor nostr.SecretKey
-	worker   nostr.SecretKey
-	evidence *releaseEvidenceFake
-	store    *releaseStoreFake
-	run      *nostr.Event
-	event    *nostr.Event
-	result   domain.HiveCIReleaseResult
-	ingestor *ReleaseIngestor
+	// worker is the publisher key the run names; it signs the result.
+	worker       nostr.SecretKey
+	evidence     *releaseEvidenceFake
+	store        *releaseStoreFake
+	run          *nostr.Event
+	workerResult *nostr.Event
+	event        *nostr.Event
+	result       domain.HiveCIReleaseResult
+	ingestor     *ReleaseIngestor
 }
 
 func newReleaseFixture(t *testing.T) *releaseFixture {
@@ -121,52 +119,28 @@ func newReleaseFixture(t *testing.T) *releaseFixture {
 		store: &releaseStoreFake{},
 	}
 	lineage := domain.HiveCIReleaseLineage{
-		TriggerIdentity: strings.Repeat("1", 64), TriggerSource: "gitea",
-		TriggerID: "delivery-42", PREventID: strings.Repeat("2", 64),
-		ReviewEventID: strings.Repeat("3", 64), AuditEventID: strings.Repeat("4", 64),
-		RepoAddress:         "30617:" + strings.Repeat("a", 64) + ":bahia",
-		SourceRepoIdentity:  "gitea.example/team/bahia",
-		SourceProvenanceRef: sourceProvenancePrefix + strings.Repeat("5", 64),
-		Commit:              strings.Repeat("6", 40), Tree: strings.Repeat("7", 40),
-		WorkflowDigest: strings.Repeat("8", 64),
+		RepoAddress: "30617:" + strings.Repeat("a", 64) + ":bahia", Ref: "refs/heads/main",
+		PREventID: strings.Repeat("2", 64),
+		Commit:    strings.Repeat("6", 40), Tree: strings.Repeat("7", 40),
+		Workflow: ".gitea/workflows/release.yml", WorkflowDigest: strings.Repeat("8", 64),
 	}
 	execution := domain.HiveCIReleaseExecution{
-		Complete: true, Status: "success", ExitCode: 0, DurationMS: 12000,
-		BahiaDuration: "12", WorkerIdentity: f.worker.Public().Hex(),
-		WorkerCapability:            "linux-amd64-release",
+		Status: "success", ExitCode: 0, WorkerIdentity: f.worker.Public().Hex(),
 		BuildEnvironmentImageDigest: "sha256:" + strings.Repeat("9", 64),
 		Tests:                       domain.HiveCIReleaseTestSummary{Status: "success", Total: 3, Passed: 3},
-		DurableLogReference:         "cas://sha256/" + strings.Repeat("b", 64),
+		DurableLogReference:         "https://blossom.example/" + strings.Repeat("b", 64) + ".txt",
 	}
+	// The run as the dispatcher publishes it, with the tree and the digest of
+	// the workflow file it dispatched.
 	f.run = &nostr.Event{
-		Kind: kinds.HiveCIWorkflowRun, CreatedAt: nostr.Timestamp(f.now.Add(-time.Minute).Unix()),
+		Kind: kinds.HiveCIWorkflowRun, CreatedAt: nostr.Timestamp(f.now.Add(-2 * time.Minute).Unix()),
 		Tags: nostr.Tags{
-			{"a", lineage.RepoAddress}, {"repo-address", lineage.RepoAddress},
-			{"commit", lineage.Commit}, {"branch", "main"}, {"workflow", ".gitea/workflows/release.yml"},
-			{"trigger", "push"}, {"triggered-by", strings.Repeat("c", 64)},
-			{"publisher", nostr.Generate().Public().Hex()}, {"t", "hive-ci"},
-			{"pr", lineage.PREventID}, {"pr-event", lineage.PREventID},
-			{"review", lineage.ReviewEventID}, {"audit", lineage.AuditEventID},
+			{"a", lineage.RepoAddress}, {"commit", lineage.Commit}, {"branch", "main"},
+			{"workflow", lineage.Workflow}, {"trigger", "push"}, {"triggered-by", strings.Repeat("c", 64)},
+			{"publisher", f.worker.Public().Hex()}, {"t", "hive-ci"}, {"pr", lineage.PREventID},
 			{"tree", lineage.Tree}, {"workflow-digest", lineage.WorkflowDigest},
-			{"source-provenance", lineage.SourceProvenanceRef}, {"source-repo", lineage.SourceRepoIdentity},
-			{"idempotency", lineage.TriggerIdentity}, {"trigger-envelope", lineage.TriggerIdentity},
-			{"trigger-source", lineage.TriggerSource}, {"trigger-id", lineage.TriggerID},
-			{"worker", execution.WorkerIdentity}, {"worker-ad", strings.Repeat("d", 64)},
-			{"worker-capability", execution.WorkerCapability},
-			{"review-policy", "review-policy-v1"}, {"policy-digest", strings.Repeat("e", 64)},
 		},
 	}
-	runContent, err := json.Marshal(map[string]any{
-		"method": "ci/workflow-run",
-		"params": map[string]string{
-			"commit": lineage.Commit, "branch": "main", "workflow": ".gitea/workflows/release.yml",
-			"triggered_by": strings.Repeat("c", 64),
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.run.Content = string(runContent)
 	mustSignReleaseEvent(t, f.run, f.issuer)
 	lineage.WorkflowRunEventID = f.run.ID.Hex()
 
@@ -175,22 +149,41 @@ func newReleaseFixture(t *testing.T) *releaseFixture {
 	sbomContent := []byte(`{"bomFormat":"CycloneDX","specVersion":"1.5"}`)
 	manifest := releaseArtifactDescriptor(repositoryName, ociImageManifestMediaType, manifestContent)
 	sbom := releaseArtifactDescriptor(repositoryName, cycloneDXJSONMediaType, sbomContent)
-	identity, err := releaseIdentity(lineage)
-	if err != nil {
-		t.Fatal(err)
-	}
 	provenanceContent, err := json.Marshal(map[string]any{
 		"_type":         inTotoStatementType,
 		"predicateType": releaseProvenanceType,
 		"subject":       []any{map[string]any{"name": repositoryName, "digest": map[string]string{"sha256": strings.TrimPrefix(manifest.Digest, "sha256:")}}},
-		"predicate":     map[string]any{"release_identity": identity, "lineage": lineage, "execution": execution, "sbom_digest": sbom.Digest},
+		"predicate": map[string]any{
+			"repo_address": lineage.RepoAddress, "ref": lineage.Ref, "commit": lineage.Commit, "tree": lineage.Tree,
+			"workflow": lineage.Workflow, "workflow_digest": lineage.WorkflowDigest,
+			"build_environment_image_digest": execution.BuildEnvironmentImageDigest,
+			"tests":                          execution.Tests, "sbom_digest": sbom.Digest,
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	provenance := releaseArtifactDescriptor(repositoryName, inTotoJSONMediaType, provenanceContent)
+	// The result as the worker publishes it, naming what the run produced.
+	f.workerResult = &nostr.Event{
+		Kind: kinds.HiveCIWorkflowResult, CreatedAt: nostr.Timestamp(f.now.Add(-time.Minute).Unix()),
+		Tags: nostr.Tags{
+			{"e", lineage.WorkflowRunEventID}, {"log_url", execution.DurableLogReference},
+			{"status", "success"}, {"exit_code", "0"}, {"duration", "77"}, {"publisher", f.worker.Public().Hex()},
+			{"image_repo", repositoryName}, {"image_tag", "release-20260821"}, {"image_digest", manifest.Digest},
+			{"sbom_digest", sbom.Digest}, {"provenance_digest", provenance.Digest},
+			{"build_image", execution.BuildEnvironmentImageDigest},
+			{"tests_total", "3"}, {"tests_passed", "3"}, {"tests_failed", "0"}, {"tests_skipped", "0"},
+		},
+	}
+	mustSignReleaseEvent(t, f.workerResult, f.worker)
+	lineage.ResultEventID = f.workerResult.ID.Hex()
+	identity, err := releaseIdentity(lineage)
+	if err != nil {
+		t.Fatal(err)
+	}
 	f.result = domain.HiveCIReleaseResult{
-		SchemaVersion: domain.HiveCIReleaseSchemaV1, ResultType: domain.HiveCIReleaseResultType,
+		SchemaVersion: domain.HiveCIReleaseSchema, ResultType: domain.HiveCIReleaseResultType,
 		Status: "success", ReleaseIdentity: identity, Lineage: lineage, Execution: execution,
 		ImageTag: "release-20260821", Manifest: manifest, SBOM: sbom, Provenance: provenance,
 		ArtifactAttestation: domain.HiveCISignetArtifactAttestation{
@@ -204,14 +197,11 @@ func newReleaseFixture(t *testing.T) *releaseFixture {
 		WorkflowPath: ".gitea/workflows/release.yml", BranchPattern: "main",
 		Enabled: true, Metadata: map[string]any{
 			"workflow_digest":          lineage.WorkflowDigest,
-			"policy_digest":            strings.Repeat("e", 64),
-			"review_policy":            "review-policy-v1",
-			"source_repo_identity":     lineage.SourceRepoIdentity,
 			"release_image_repository": repositoryName,
 			"release_attestors":        []any{f.attestor.Public().Hex()},
 		},
 	}
-	f.evidence = &releaseEvidenceFake{run: f.run, policies: []domain.HiveCIPipelinePolicy{policy}, admitted: true,
+	f.evidence = &releaseEvidenceFake{run: f.run, result: f.workerResult, policies: []domain.HiveCIPipelinePolicy{policy},
 		objects: map[string]ResolvedReleaseArtifact{
 			manifest.Digest:   {Content: manifestContent, MediaType: manifest.MediaType, Size: manifest.Size},
 			sbom.Digest:       {Content: sbomContent, MediaType: sbom.MediaType, Size: sbom.Size},
@@ -219,7 +209,7 @@ func newReleaseFixture(t *testing.T) *releaseFixture {
 		},
 	}
 	f.ingestor = NewReleaseIngestor(f.evidence, f.store,
-		[]string{f.attestor.Public().Hex()}, []string{f.issuer.Public().Hex()})
+		[]string{f.attestor.Public().Hex()}, []string{f.issuer.Public().Hex()}, nil)
 	f.ingestor.now = func() time.Time { return f.now }
 	return f
 }
@@ -239,6 +229,7 @@ func releaseAttestationEnvelope(result domain.HiveCIReleaseResult, at time.Time)
 		V: 1, Type: domain.ReleaseAttestationEnvelopeType,
 		Payload: domain.ReleaseAttestationPayload{
 			ReleaseID: result.ReleaseIdentity, WorkflowRunID: result.Lineage.WorkflowRunEventID,
+			ResultID:     result.Lineage.ResultEventID,
 			SourceCommit: result.Lineage.Commit, SourceRepo: result.Lineage.RepoAddress,
 			Artifact: result.Manifest.Repository + "@" + result.Manifest.Digest, Digest: result.Manifest.Digest,
 			SBOMRef: result.SBOM.Digest, ProvenanceRef: result.Provenance.Digest,
@@ -260,21 +251,24 @@ func releaseEventFromResult(t *testing.T, result domain.HiveCIReleaseResult, sig
 		Content: string(content),
 		Tags: nostr.Tags{
 			{"domain", domain.ReleaseAttestationDomain}, {"type", domain.ReleaseAttestationAuditType},
-			{"schema", domain.ReleaseAttestationSchema}, {"t", domain.ReleaseAttestationTopic}, {"run", result.Lineage.WorkflowRunEventID},
+			{"schema", domain.ReleaseAttestationSchema}, {"t", domain.ReleaseAttestationTopic},
+			{"run", result.Lineage.WorkflowRunEventID}, {"e", result.Lineage.ResultEventID},
 			{"artifact", result.Manifest.Repository + "@" + result.Manifest.Digest},
-			{"release", result.ReleaseIdentity}, {"trigger-envelope", result.Lineage.TriggerIdentity},
-			{"trigger-source", result.Lineage.TriggerSource}, {"trigger-id", result.Lineage.TriggerID},
-			{"pr", result.Lineage.PREventID}, {"review", result.Lineage.ReviewEventID},
-			{"audit", result.Lineage.AuditEventID}, {"a", result.Lineage.RepoAddress},
-			{"source-repo", result.Lineage.SourceRepoIdentity}, {"source-provenance", result.Lineage.SourceProvenanceRef},
+			{"release", result.ReleaseIdentity}, {"a", result.Lineage.RepoAddress}, {"ref", result.Lineage.Ref},
 			{"commit", result.Lineage.Commit}, {"tree", result.Lineage.Tree},
-			{"workflow-digest", result.Lineage.WorkflowDigest}, {"worker", result.Execution.WorkerIdentity},
-			{"worker-capability", result.Execution.WorkerCapability},
-			{"build-image", result.Execution.BuildEnvironmentImageDigest},
+			{"workflow", result.Lineage.Workflow}, {"workflow-digest", result.Lineage.WorkflowDigest},
+			{"worker", result.Execution.WorkerIdentity}, {"build-image", result.Execution.BuildEnvironmentImageDigest},
 			{"log_url", result.Execution.DurableLogReference}, {"image_repo", result.Manifest.Repository},
 			{"image_digest", result.Manifest.Digest}, {"sbom_digest", result.SBOM.Digest},
 			{"provenance_digest", result.Provenance.Digest}, {"image_tag", result.ImageTag},
 		},
+	}
+	for key, value := range map[string]string{
+		"release-mark": result.Lineage.ReleaseMarkEventID, "pr": result.Lineage.PREventID, "review": result.Lineage.ReviewEventID,
+	} {
+		if value != "" {
+			event.Tags = append(event.Tags, nostr.Tag{key, value})
+		}
 	}
 	mustSignReleaseEvent(t, event, signer)
 	return event
@@ -324,14 +318,36 @@ func TestReleaseIngestorRejectsReplayConflict(t *testing.T) {
 	if _, err := f.ingestor.Ingest(context.Background(), f.event); err != nil {
 		t.Fatal(err)
 	}
-	conflictResult := f.result
-	conflictResult.ImageTag = "release-conflict"
-	conflict := releaseEventFromResult(t, conflictResult, f.attestor, f.now.Add(time.Second))
+	// The same release attested a second time, a second later: the same
+	// identity with different signed content.
+	conflict := releaseEventFromResult(t, f.result, f.attestor, f.now.Add(time.Second))
 	if _, err := f.ingestor.Ingest(context.Background(), conflict); !errors.Is(err, repository.ErrHiveCIReleaseReplayConflict) {
 		t.Fatalf("conflict error = %v", err)
 	}
 	if f.store.commits != 1 || len(f.store.byIdentity) != 1 {
 		t.Fatalf("conflict mutated accepted state: %+v", f.store)
+	}
+}
+
+// A result is the worker's when the key that signed it is the publisher its
+// run names, or a worker the daemon trusts by key. Any other signer is not
+// admitted, whatever the result says.
+func TestReleaseResultSignerMustBeNamedByTheRunOrTrusted(t *testing.T) {
+	f := newReleaseFixture(t)
+	named := workflowRunEvidence{publisher: f.worker.Public().Hex()}
+	other := workflowRunEvidence{publisher: nostr.Generate().Public().Hex()}
+
+	trustedAs, err := f.ingestor.validateWorkflowResult(f.workerResult, named, f.result)
+	if err != nil || trustedAs != "run publisher" {
+		t.Fatalf("named publisher: %q, %v", trustedAs, err)
+	}
+	if _, err := f.ingestor.validateWorkflowResult(f.workerResult, other, f.result); !errors.Is(err, ErrReleaseWorkerNotAdmitted) {
+		t.Fatalf("unnamed signer error = %v, want %v", err, ErrReleaseWorkerNotAdmitted)
+	}
+	f.ingestor.trustedWorkers = map[string]struct{}{f.worker.Public().Hex(): {}}
+	trustedAs, err = f.ingestor.validateWorkflowResult(f.workerResult, other, f.result)
+	if err != nil || trustedAs != "trusted worker" {
+		t.Fatalf("trusted worker: %q, %v", trustedAs, err)
 	}
 }
 
@@ -356,8 +372,11 @@ func TestReleaseIngestorRejectsTrustLineagePolicyAndArtifactFailures(t *testing.
 		{name: "untrusted run issuer", want: ErrReleasePolicyDenied, mutate: func(_ *testing.T, f *releaseFixture) {
 			f.ingestor.trustedIssuers = map[string]struct{}{}
 		}},
-		{name: "unknown worker", want: ErrReleaseWorkerNotAdmitted, mutate: func(_ *testing.T, f *releaseFixture) {
-			f.evidence.admitted = false
+		{name: "missing signed result", want: ErrReleaseLineagePending, mutate: func(_ *testing.T, f *releaseFixture) {
+			f.evidence.result = nil
+		}},
+		{name: "invalid result signature", want: ErrInvalidRelease, mutate: func(_ *testing.T, f *releaseFixture) {
+			f.workerResult.Content = "tampered"
 		}},
 		{name: "wrong repository policy", want: ErrReleasePolicyDenied, mutate: func(_ *testing.T, f *releaseFixture) {
 			f.evidence.policies[0].RepoCoordinate = "30617:" + strings.Repeat("f", 64) + ":other"
@@ -368,20 +387,11 @@ func TestReleaseIngestorRejectsTrustLineagePolicyAndArtifactFailures(t *testing.
 		{name: "wrong branch policy", want: ErrReleasePolicyDenied, mutate: func(_ *testing.T, f *releaseFixture) {
 			f.evidence.policies[0].BranchPattern = "release/*"
 		}},
-		{name: "policy digest mismatch", want: ErrReleasePolicyDenied, mutate: func(_ *testing.T, f *releaseFixture) {
-			f.evidence.policies[0].Metadata["policy_digest"] = strings.Repeat("0", 64)
+		{name: "pinned workflow digest mismatch", want: ErrReleasePolicyDenied, mutate: func(_ *testing.T, f *releaseFixture) {
+			f.evidence.policies[0].Metadata["workflow_digest"] = strings.Repeat("0", 64)
 		}},
-		{name: "missing workflow digest constraint", want: ErrReleasePolicyDenied, mutate: func(_ *testing.T, f *releaseFixture) {
-			delete(f.evidence.policies[0].Metadata, "workflow_digest")
-		}},
-		{name: "missing policy digest constraint", want: ErrReleasePolicyDenied, mutate: func(_ *testing.T, f *releaseFixture) {
-			delete(f.evidence.policies[0].Metadata, "policy_digest")
-		}},
-		{name: "missing review policy constraint", want: ErrReleasePolicyDenied, mutate: func(_ *testing.T, f *releaseFixture) {
-			delete(f.evidence.policies[0].Metadata, "review_policy")
-		}},
-		{name: "missing source repository identity constraint", want: ErrReleasePolicyDenied, mutate: func(_ *testing.T, f *releaseFixture) {
-			delete(f.evidence.policies[0].Metadata, "source_repo_identity")
+		{name: "review required and none named", want: ErrReleasePolicyDenied, mutate: func(_ *testing.T, f *releaseFixture) {
+			f.evidence.policies[0].Metadata["review_required"] = true
 		}},
 		{name: "missing release image repository constraint", want: ErrReleasePolicyDenied, mutate: func(_ *testing.T, f *releaseFixture) {
 			delete(f.evidence.policies[0].Metadata, "release_image_repository")
@@ -392,11 +402,20 @@ func TestReleaseIngestorRejectsTrustLineagePolicyAndArtifactFailures(t *testing.
 		{name: "empty release attestors constraint", want: ErrReleasePolicyDenied, mutate: func(_ *testing.T, f *releaseFixture) {
 			f.evidence.policies[0].Metadata["release_attestors"] = []any{}
 		}},
-		{name: "trigger lineage mismatch", want: ErrInvalidRelease, mutate: func(t *testing.T, f *releaseFixture) {
-			replaceReleaseTag(t, f.run, "trigger-envelope", strings.Repeat("0", 64), f.issuer)
+		{name: "pull request lineage mismatch", want: ErrInvalidRelease, mutate: func(t *testing.T, f *releaseFixture) {
+			replaceReleaseTag(t, f.run, "pr", strings.Repeat("0", 64), f.issuer)
 		}},
-		{name: "review lineage mismatch", want: ErrInvalidRelease, mutate: func(t *testing.T, f *releaseFixture) {
-			replaceReleaseTag(t, f.run, "review", strings.Repeat("0", 64), f.issuer)
+		{name: "run for another branch", want: ErrInvalidRelease, mutate: func(t *testing.T, f *releaseFixture) {
+			replaceReleaseTag(t, f.run, "branch", "experiment", f.issuer)
+		}},
+		{name: "result reports another image", want: ErrInvalidRelease, mutate: func(t *testing.T, f *releaseFixture) {
+			replaceReleaseTag(t, f.workerResult, "image_digest", "sha256:"+strings.Repeat("f", 64), f.worker)
+		}},
+		{name: "result reports a failed test", want: ErrInvalidRelease, mutate: func(t *testing.T, f *releaseFixture) {
+			replaceReleaseTag(t, f.workerResult, "tests_failed", "1", f.worker)
+		}},
+		{name: "result reports another SBOM", want: ErrInvalidRelease, mutate: func(t *testing.T, f *releaseFixture) {
+			replaceReleaseTag(t, f.workerResult, "sbom_digest", "sha256:"+strings.Repeat("f", 64), f.worker)
 		}},
 		{name: "repository lineage mismatch", want: ErrInvalidRelease, mutate: func(t *testing.T, f *releaseFixture) {
 			replaceReleaseTag(t, f.run, "a", "30617:"+strings.Repeat("f", 64)+":other", f.issuer)

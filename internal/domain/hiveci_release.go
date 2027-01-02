@@ -8,10 +8,10 @@ import (
 )
 
 const (
-	// HiveCIReleaseSchemaV1 is the inner provenance document carried under
+	// HiveCIReleaseSchema is the inner provenance document carried under
 	// meta.hiveci_release of a release attestation. Its result_type value is
 	// that document's own vocabulary; it is NOT a Hive-CI kind-5402 subtype.
-	HiveCIReleaseSchemaV1       = "hiveci.release-provenance.v1"
+	HiveCIReleaseSchema         = "hiveci.release-provenance.v2"
 	HiveCIReleaseResultType     = "RELEASE"
 	HiveCIReleaseIdentityPrefix = "hiveci-release:v1:"
 
@@ -57,20 +57,27 @@ type ReleaseAttestationEnvelope struct {
 	Meta    ReleaseAttestationMeta    `json:"meta"`
 }
 
+// HiveCIReleaseLineage is the chain of custody of a release: each field names
+// a statement some party signed, and acceptance checks it against that
+// statement. The release mark, pull request and review are named when they
+// exist: a release tag has no pull request, and a review is optional.
 type HiveCIReleaseLineage struct {
-	WorkflowRunEventID  string `json:"workflow_run_event_id"`
-	TriggerIdentity     string `json:"trigger_identity"`
-	TriggerSource       string `json:"trigger_source"`
-	TriggerID           string `json:"trigger_id"`
-	PREventID           string `json:"pr_event_id"`
-	ReviewEventID       string `json:"review_event_id"`
-	AuditEventID        string `json:"audit_event_id"`
-	RepoAddress         string `json:"repo_address"`
-	SourceRepoIdentity  string `json:"source_repo_identity"`
-	SourceProvenanceRef string `json:"source_provenance_ref"`
-	Commit              string `json:"commit"`
-	Tree                string `json:"tree"`
-	WorkflowDigest      string `json:"workflow_digest"`
+	// WorkflowRunEventID is the CI dispatcher's kind-5401 run.
+	WorkflowRunEventID string `json:"workflow_run_event_id"`
+	// ResultEventID is the CI worker's kind-5402 result of that run.
+	ResultEventID string `json:"result_event_id"`
+	RepoAddress   string `json:"repo_address"`
+	// Ref is the release branch or tag the run was dispatched for.
+	Ref string `json:"ref"`
+	// ReleaseMarkEventID is the signed repository state that put Ref on Commit.
+	ReleaseMarkEventID string `json:"release_mark_event_id,omitempty"`
+	PREventID          string `json:"pr_event_id,omitempty"`
+	ReviewEventID      string `json:"review_event_id,omitempty"`
+	Commit             string `json:"commit"`
+	Tree               string `json:"tree"`
+	Workflow           string `json:"workflow"`
+	// WorkflowDigest is the SHA-256 of the workflow file at Commit.
+	WorkflowDigest string `json:"workflow_digest"`
 }
 
 type HiveCIReleaseTestSummary struct {
@@ -81,14 +88,12 @@ type HiveCIReleaseTestSummary struct {
 	Skipped int    `json:"skipped"`
 }
 
+// HiveCIReleaseExecution is what the CI worker signed about the run.
+// WorkerIdentity is the key that signed the result.
 type HiveCIReleaseExecution struct {
-	Complete                    bool                     `json:"complete"`
 	Status                      string                   `json:"status"`
 	ExitCode                    int                      `json:"exit_code"`
-	DurationMS                  int64                    `json:"duration_ms"`
-	BahiaDuration               string                   `json:"duration,omitempty"`
 	WorkerIdentity              string                   `json:"worker_identity"`
-	WorkerCapability            string                   `json:"worker_capability"`
 	BuildEnvironmentImageDigest string                   `json:"build_environment_image_digest"`
 	Tests                       HiveCIReleaseTestSummary `json:"tests"`
 	DurableLogReference         string                   `json:"durable_log_reference"`

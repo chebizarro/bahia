@@ -2383,11 +2383,11 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 			// release ingestion needs no database.
 			releaseAudit := hiveciAdapter.NewRegistrationAudit(serviceKeyer, auditEventRepo)
 			releaseEvidence := hiveciAdapter.NewLocalReleaseEvidence(
-				localEventStore, hiveRepo, nostrAdapter.NewWorkerSchedulingView(projectionHistory),
-				hiveciAdapter.NewOCIReleaseObjectResolver(ociSvc, pipelineRegistryInspector), pressureThresholds,
+				localEventStore, hiveRepo, hiveciAdapter.NewOCIReleaseObjectResolver(ociSvc, pipelineRegistryInspector),
 			)
 			releaseIngestor := hiveciAdapter.NewReleaseIngestor(
 				releaseEvidence, hiveRepo, cfg.HiveCI.TrustedReleaseAttestors, cfg.HiveCI.TrustedCIPubkeys,
+				cfg.HiveCI.TrustedLoomWorkerPubkeys,
 			)
 			promotionSvc, err := service.NewProductionAgentRuntimePromotionService(
 				agentRuntimeReleaseRepo, serviceRepo, envRepo, hiveRepo, registry,

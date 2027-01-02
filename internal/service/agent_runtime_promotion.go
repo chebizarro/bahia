@@ -435,11 +435,12 @@ func promotionGateReasons(accepted domain.HiveCIAcceptedRelease) []string {
 		reasons = append(reasons, "release policy workflow does not match the accepted workflow")
 	}
 	exec := accepted.Result.Execution
-	if !exec.Complete || exec.Status != "success" || exec.ExitCode != 0 {
+	if exec.Status != "success" || exec.ExitCode != 0 {
 		reasons = append(reasons, "release execution gate is not green")
 	}
 	tests := exec.Tests
-	if tests.Status != "success" || tests.Failed != 0 || tests.Passed <= 0 {
+	// A release accepted under a policy that requires no tests has none.
+	if tests.Failed != 0 || (tests.Total > 0 && tests.Status != "success") {
 		reasons = append(reasons, "release test gate is not green")
 	}
 	attestation := accepted.Result.ArtifactAttestation
