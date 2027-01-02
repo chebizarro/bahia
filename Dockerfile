@@ -104,9 +104,12 @@ ENV GOCACHE=/tmp/go-build GOFLAGS=-buildvcs=false
 # sync can take hundreds of milliseconds: a test that takes one second
 # elsewhere took eighty there, and tests that must finish within a deadline
 # failed, a different handful each release. The go command's own build files
-# are large and stay on disk.
+# are several gigabytes and stay on disk (GOTMPDIR). A test takes its
+# temporary directory from GOTMPDIR too when it is set, so each test binary
+# is started without it.
 RUN --mount=type=tmpfs,target=/tmp/tests \
-    (mkdir -p /tmp/go-work && TMPDIR=/tmp/tests GOTMPDIR=/tmp/go-work CGO_ENABLED=0 go test -count=1 -json ./... > /report/tests.json; echo $? > /report/exit); \
+    (mkdir -p /tmp/go-work && GOTMPDIR=/tmp/go-work CGO_ENABLED=0 go test -count=1 -json \
+        -exec 'env -u GOTMPDIR TMPDIR=/tmp/tests' ./... > /report/tests.json; echo $? > /report/exit); \
     python3 scripts/go-test-report.py /report/tests.json /report && rm -rf "$GOCACHE" /tmp/go-work
 
 # Runtime stage
