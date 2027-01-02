@@ -86,9 +86,10 @@ RUN VERSION_VALUE="${VERSION:-${VERSION_BASE}-${GIT_COMMIT}}" && \
     -o /bin/bahia-recover ./cmd/bahia-recover
 
 # Test stage: built only by the release workflow (scripts/hive-release.sh).
-# It leaves /report/exit (the suite's exit code) and /report/summary (pass=,
-# fail= and skip= counts) for the release to report; the workflow does not
-# release when the suite did not pass.
+# It leaves /report/exit (the suite's exit code), /report/summary (pass=,
+# fail= and skip= counts) and /report/failures (what failed, with its output)
+# for the release to report; the workflow does not release when the suite did
+# not pass.
 FROM builder AS test
 # The suite runs scripts with bash, envsubst and python3, and as an ordinary
 # user: root ignores the file permissions some tests rely on.
@@ -99,10 +100,7 @@ RUN apk add --no-cache bash gettext python3 && adduser -D -u 10001 tester && \
 USER tester
 ENV GOCACHE=/tmp/go-build GOFLAGS=-buildvcs=false
 RUN (CGO_ENABLED=0 go test -count=1 -json ./... > /report/tests.json; echo $? > /report/exit); \
-    for outcome in pass fail skip; do \
-      echo "${outcome}=$(grep -c "\"Action\":\"${outcome}\".*\"Test\":\"" /report/tests.json)"; \
-    done > /report/summary; \
-    rm -rf "$GOCACHE"
+    python3 scripts/go-test-report.py /report/tests.json /report && rm -rf "$GOCACHE"
 
 # Runtime stage
 # alpine:3.24

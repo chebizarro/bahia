@@ -75,8 +75,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 1. Tests. The test stage leaves /report/exit, the suite's exit code, and
-# /report/summary with its pass=, fail= and skip= counts.
+# 1. Tests. The test stage leaves /report/exit, the suite's exit code,
+# /report/summary with its pass=, fail= and skip= counts, and
+# /report/failures, which says what failed.
 docker build --file "$dockerfile" --target "$test_target" --build-arg GIT_COMMIT="$sha" "$@" \
   --tag "${image}-tests" "$build_context"
 scratch_images+=("${image}-tests")
@@ -91,6 +92,7 @@ tests_skipped=$(summary skip)
 tests_total=$((tests_passed + tests_failed + tests_skipped))
 echo "tests: total=${tests_total} passed=${tests_passed} failed=${tests_failed} skipped=${tests_skipped} exit=${tests_exit}"
 if [[ "$tests_exit" != 0 || "$tests_failed" != 0 || "$tests_total" == 0 ]]; then
+  cat "$work/report/failures" >&2
   fail "the test suite did not pass; nothing is released"
 fi
 

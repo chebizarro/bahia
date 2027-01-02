@@ -82,7 +82,7 @@ case "$1 $2" in
   "create "*) echo container ;;
   "cp "*)
     case "$2" in
-      *:/report/.) mkdir -p "$3" && cp "$TESTS" "$3/summary" && echo "$TESTS_EXIT" > "$3/exit" ;;
+      *:/report/.) mkdir -p "$3" && cp "$TESTS" "$3/summary" && echo "$TESTS_EXIT" > "$3/exit" && echo "FAILED p TestC" > "$3/failures" ;;
       *:/sbom.cdx.json) echo '{"bomFormat":"CycloneDX"}' > "$3" ;;
       *) cp "$2/provenance.intoto.json" provenance-stored ;;
     esac ;;
@@ -461,6 +461,39 @@ func TestReleaseWorkflowsNameThemselves(t *testing.T) {
 			if job.Env["WORKFLOW_PATH"] != path || !strings.HasSuffix(job.Env["REPO_ADDRESS"], ":bahia") {
 				t.Errorf("%s job %s: WORKFLOW_PATH=%q REPO_ADDRESS=%q", path, name, job.Env["WORKFLOW_PATH"], job.Env["REPO_ADDRESS"])
 			}
+		}
+	}
+}
+
+// A failed release must say what failed: the report script counts tests, not
+// packages, and keeps each failure's output.
+func TestGoTestReportCountsTestsAndKeepsFailures(t *testing.T) {
+	dir := t.TempDir()
+	events := `{"Action":"output","Package":"p","Test":"TestBad","Output":"    bad_test.go:7: got 1, want 2\n"}
+{"Action":"fail","Package":"p","Test":"TestBad"}
+{"Action":"pass","Package":"p","Test":"TestGood"}
+{"Action":"skip","Package":"p","Test":"TestSkipped"}
+{"Action":"fail","Package":"p"}
+{"Action":"pass","Package":"q"}
+q/broken.go:3:1: syntax error
+`
+	if err := os.WriteFile(filepath.Join(dir, "tests.json"), []byte(events), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := exec.Command("python3", "../../scripts/go-test-report.py", filepath.Join(dir, "tests.json"), dir).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, output)
+	}
+	summary, err := os.ReadFile(filepath.Join(dir, "summary"))
+	if err != nil || string(summary) != "pass=1\nfail=1\nskip=1\n" {
+		t.Fatalf("summary = %q, %v", summary, err)
+	}
+	failures, err := os.ReadFile(filepath.Join(dir, "failures"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"FAILED p TestBad\n    bad_test.go:7: got 1, want 2\n", "FAILED p (package)\n", "q/broken.go:3:1: syntax error\n"} {
+		if !strings.Contains(string(failures), want) {
+			t.Errorf("failures lack %q:\n%s", want, failures)
 		}
 	}
 }
