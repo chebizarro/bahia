@@ -365,6 +365,60 @@ hiveci:
 	}
 }
 
+// Each of the attestor's Signet credentials is given as text or as the id of
+// a secret in the secret store, never both; outside dev mode the bunker
+// address is required in one of the two forms.
+func TestLoadReleaseAttestorCredentialsAsTextOrSecretReference(t *testing.T) {
+	key := strings.Repeat("a", 64)
+	ref := "0195f3c2-7a10-7c3e-9b1d-2f6f0c9d4e11"
+	for name, tc := range map[string]struct {
+		attestor   string
+		production bool
+		wantErr    string
+	}{
+		"both by reference": {production: true, attestor: "    signet_bunker_uri_ref: " + strings.ToUpper(ref) + "\n    signet_client_secret_key_ref: " + ref + "\n"},
+		"bunker as text":    {production: true, attestor: "    signet_bunker_uri: bunker://" + key + "\n"},
+		"no bunker address": {production: true, wantErr: "signet_bunker_uri or signet_bunker_uri_ref is required"},
+		"bunker given twice": {attestor: "    signet_bunker_uri: bunker://" + key + "\n    signet_bunker_uri_ref: " + ref + "\n",
+			wantErr: "set only one of hiveci.release_attestor.signet_bunker_uri and hiveci.release_attestor.signet_bunker_uri_ref"},
+		"client key given twice": {attestor: "    signet_bunker_uri_ref: " + ref + "\n    signet_client_secret_key: " + key + "\n    signet_client_secret_key_ref: " + ref + "\n",
+			wantErr: "set only one of hiveci.release_attestor.signet_client_secret_key and hiveci.release_attestor.signet_client_secret_key_ref"},
+		"reference is not a secret id": {attestor: "    signet_bunker_uri_ref: bunker://" + key + "\n",
+			wantErr: "hiveci.release_attestor.signet_bunker_uri_ref must be a non-zero secret UUID"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			content := "dev_mode: true\nhiveci:\n  enabled: true\n  trusted_ci_pubkeys:\n    - " + key +
+				"\n  trusted_release_attestors:\n    - " + key + "\n  release_attestor:\n    enabled: true\n" + tc.attestor
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path)
+			if err == nil && tc.production {
+				// The same validation as a production start. Anything it
+				// says about the rest of this minimal configuration is not
+				// about the attestor.
+				cfg.DevMode = false
+				if err = cfg.validate(); err != nil && !strings.Contains(err.Error(), "hiveci.release_attestor") {
+					err = nil
+				}
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error = %v, want mention of %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(tc.attestor, "signet_bunker_uri_ref") && cfg.HiveCI.ReleaseAttestor.SignetBunkerURIRef != ref {
+				t.Fatalf("reference = %q, want the canonical id %q", cfg.HiveCI.ReleaseAttestor.SignetBunkerURIRef, ref)
+			}
+		})
+	}
+}
+
 func TestLoadReleaseAttestorNeedsATrustedKey(t *testing.T) {
 	key := strings.Repeat("a", 64)
 	for name, tc := range map[string]struct {

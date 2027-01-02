@@ -1598,11 +1598,18 @@ type HiveCIInitiatorConfig struct {
 // build result that carries a tested image, its SBOM and its provenance. It
 // signs through Signet as its own identity, never as the service key, and
 // that identity's public key must be listed in hiveci.trusted_release_attestors.
+//
+// Each Signet credential is given either as text or, with the _ref form, as
+// the id of a secret in Bahia's secret store; the daemon then reads it from
+// the store each time it connects, so the text is in no configuration file
+// or environment.
 type HiveCIReleaseAttestorConfig struct {
-	Enabled               bool          `koanf:"enabled" yaml:"enabled" secret:"false"`
-	SignetBunkerURI       string        `koanf:"signet_bunker_uri" yaml:"signet_bunker_uri" secret:"true"`
-	SignetClientSecretKey string        `koanf:"signet_client_secret_key" yaml:"signet_client_secret_key" secret:"true"`
-	SignetConnectTimeout  time.Duration `koanf:"signet_connect_timeout" yaml:"signet_connect_timeout" secret:"false"`
+	Enabled                  bool          `koanf:"enabled" yaml:"enabled" secret:"false"`
+	SignetBunkerURI          string        `koanf:"signet_bunker_uri" yaml:"signet_bunker_uri" secret:"true"`
+	SignetBunkerURIRef       string        `koanf:"signet_bunker_uri_ref" yaml:"signet_bunker_uri_ref" secret:"true"`
+	SignetClientSecretKey    string        `koanf:"signet_client_secret_key" yaml:"signet_client_secret_key" secret:"true"`
+	SignetClientSecretKeyRef string        `koanf:"signet_client_secret_key_ref" yaml:"signet_client_secret_key_ref" secret:"true"`
+	SignetConnectTimeout     time.Duration `koanf:"signet_connect_timeout" yaml:"signet_connect_timeout" secret:"false"`
 }
 
 // HiveCIConfig holds Hive-CI integration settings.
@@ -2418,8 +2425,28 @@ func (c *Config) validate() error {
 			if len(trustedAttestors) == 0 {
 				return fmt.Errorf("config validation failed: hiveci.release_attestor.enabled requires the attestor's public key in hiveci.trusted_release_attestors")
 			}
-			if attestor.SignetBunkerURI == "" && !c.DevMode {
-				return fmt.Errorf("config validation failed: hiveci.release_attestor.signet_bunker_uri is required when hiveci.release_attestor.enabled=true outside dev_mode")
+			for _, credential := range []struct {
+				name      string
+				text, ref *string
+			}{
+				{"signet_bunker_uri", &attestor.SignetBunkerURI, &attestor.SignetBunkerURIRef},
+				{"signet_client_secret_key", &attestor.SignetClientSecretKey, &attestor.SignetClientSecretKeyRef},
+			} {
+				*credential.ref = strings.TrimSpace(*credential.ref)
+				if *credential.ref == "" {
+					continue
+				}
+				if *credential.text != "" {
+					return fmt.Errorf("config validation failed: set only one of hiveci.release_attestor.%s and hiveci.release_attestor.%s_ref", credential.name, credential.name)
+				}
+				secretID, err := uuid.Parse(*credential.ref)
+				if err != nil || secretID == uuid.Nil {
+					return fmt.Errorf("config validation failed: hiveci.release_attestor.%s_ref must be a non-zero secret UUID", credential.name)
+				}
+				*credential.ref = secretID.String()
+			}
+			if attestor.SignetBunkerURI == "" && attestor.SignetBunkerURIRef == "" && !c.DevMode {
+				return fmt.Errorf("config validation failed: hiveci.release_attestor.signet_bunker_uri or signet_bunker_uri_ref is required when hiveci.release_attestor.enabled=true outside dev_mode")
 			}
 			if attestor.SignetConnectTimeout <= 0 {
 				return fmt.Errorf("config validation failed: hiveci.release_attestor.signet_connect_timeout must be > 0 when enabled")

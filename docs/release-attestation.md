@@ -35,9 +35,18 @@ hiveci:
     - <attestor public key, hex>
   release_attestor:
     enabled: true
-    signet_bunker_uri: <bunker URI of the attestor identity>   # secret
-    signet_client_secret_key: <client key for that bunker>     # secret
+    signet_bunker_uri_ref: <secret id>          # the attestor identity's bunker URI
+    signet_client_secret_key_ref: <secret id>   # the client key for that bunker
 ```
+
+The two credentials are secrets in Bahia's secret store, named here by their
+secret id. The daemon reads them from the store each time it connects to
+Signet, so their text is in no configuration file or environment, a daemon
+whose store is not yet reachable still starts (it attests nothing until the
+connection exists, and the `signet-release-attestor` health check says so),
+and a credential that is re-pointed is used from the next connection on.
+`signet_bunker_uri` and `signet_client_secret_key` take the text directly
+instead, for a development stack; give one form per credential, not both.
 
 ## What is checked
 
