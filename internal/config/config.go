@@ -1593,14 +1593,29 @@ type HiveCIInitiatorConfig struct {
 	RelayHint string `koanf:"relay_hint" secret:"false"`
 }
 
+// HiveCIReleaseAttestorConfig configures the release attestor: the part of
+// this service that signs a release attestation (kind 4903) for a successful
+// build result that carries a tested image, its SBOM and its provenance. It
+// signs through Signet as its own identity, never as the service key, and
+// that identity's public key must be listed in hiveci.trusted_release_attestors.
+type HiveCIReleaseAttestorConfig struct {
+	Enabled               bool          `koanf:"enabled" yaml:"enabled" secret:"false"`
+	SignetBunkerURI       string        `koanf:"signet_bunker_uri" yaml:"signet_bunker_uri" secret:"true"`
+	SignetClientSecretKey string        `koanf:"signet_client_secret_key" yaml:"signet_client_secret_key" secret:"true"`
+	SignetConnectTimeout  time.Duration `koanf:"signet_connect_timeout" yaml:"signet_connect_timeout" secret:"false"`
+}
+
 // HiveCIConfig holds Hive-CI integration settings.
 type HiveCIConfig struct {
-	Enabled                         bool     `koanf:"enabled" secret:"false"`
-	TrustedCIPubkeys                []string `koanf:"trusted_ci_pubkeys" secret:"false"`
-	TrustedLoomWorkerPubkeys        []string `koanf:"trusted_loom_worker_pubkeys" secret:"false"`
-	TrustedReleaseAttestors         []string `koanf:"trusted_release_attestors" secret:"false"`
-	AutoRegisterBuilds              bool     `koanf:"auto_register_builds" secret:"false"`
-	AllowManualArtifactRegistration bool     `koanf:"allow_manual_artifact_registration" secret:"false"`
+	Enabled                  bool     `koanf:"enabled" secret:"false"`
+	TrustedCIPubkeys         []string `koanf:"trusted_ci_pubkeys" secret:"false"`
+	TrustedLoomWorkerPubkeys []string `koanf:"trusted_loom_worker_pubkeys" secret:"false"`
+	TrustedReleaseAttestors  []string `koanf:"trusted_release_attestors" secret:"false"`
+	// ReleaseAttestor makes this service attest the releases that trusted
+	// builds produce, signing as an identity of its own.
+	ReleaseAttestor                 HiveCIReleaseAttestorConfig `koanf:"release_attestor" yaml:"release_attestor"`
+	AutoRegisterBuilds              bool                        `koanf:"auto_register_builds" secret:"false"`
+	AllowManualArtifactRegistration bool                        `koanf:"allow_manual_artifact_registration" secret:"false"`
 	// AllowLiveArtifactImport permits authorized operators to import an
 	// already-running, observation-verified image as governed build/artifact
 	// lineage. It exists so bridging live reality never requires direct
@@ -2393,6 +2408,23 @@ func (c *Config) validate() error {
 			return fmt.Errorf("config validation failed: hiveci.trusted_release_attestors: %w", err)
 		}
 		c.HiveCI.TrustedReleaseAttestors = trustedAttestors
+		attestor := &c.HiveCI.ReleaseAttestor
+		attestor.SignetBunkerURI = strings.TrimSpace(attestor.SignetBunkerURI)
+		attestor.SignetClientSecretKey = strings.TrimSpace(attestor.SignetClientSecretKey)
+		if attestor.SignetConnectTimeout == 0 {
+			attestor.SignetConnectTimeout = 15 * time.Second
+		}
+		if attestor.Enabled {
+			if len(trustedAttestors) == 0 {
+				return fmt.Errorf("config validation failed: hiveci.release_attestor.enabled requires the attestor's public key in hiveci.trusted_release_attestors")
+			}
+			if attestor.SignetBunkerURI == "" && !c.DevMode {
+				return fmt.Errorf("config validation failed: hiveci.release_attestor.signet_bunker_uri is required when hiveci.release_attestor.enabled=true outside dev_mode")
+			}
+			if attestor.SignetConnectTimeout <= 0 {
+				return fmt.Errorf("config validation failed: hiveci.release_attestor.signet_connect_timeout must be > 0 when enabled")
+			}
+		}
 		if len(c.HiveCI.TrustedCIPubkeys) == 0 {
 			return fmt.Errorf("config validation failed: hiveci.trusted_ci_pubkeys is required when hiveci.enabled=true")
 		}

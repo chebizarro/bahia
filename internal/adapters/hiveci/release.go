@@ -24,12 +24,15 @@ import (
 
 const (
 	ociImageManifestMediaType = "application/vnd.oci.image.manifest.v1+json"
-	cycloneDXJSONMediaType    = "application/vnd.cyclonedx+json"
-	spdxJSONMediaType         = "application/spdx+json"
-	inTotoJSONMediaType       = "application/vnd.in-toto+json"
-	inTotoStatementType       = "https://in-toto.io/Statement/v1"
-	releaseProvenanceType     = "https://sharegap.net/hiveci/release-provenance/v2"
-	signetAttestationType     = "https://sharegap.net/hiveci/signet-artifact-attestation/v1"
+	// dockerManifestMediaType is what `docker push` stores without a
+	// containerd image store: the same single-image manifest under Docker's name.
+	dockerManifestMediaType = "application/vnd.docker.distribution.manifest.v2+json"
+	cycloneDXJSONMediaType  = "application/vnd.cyclonedx+json"
+	spdxJSONMediaType       = "application/spdx+json"
+	inTotoJSONMediaType     = "application/vnd.in-toto+json"
+	inTotoStatementType     = "https://in-toto.io/Statement/v1"
+	releaseProvenanceType   = "https://sharegap.net/hiveci/release-provenance/v2"
+	signetAttestationType   = "https://sharegap.net/hiveci/signet-artifact-attestation/v1"
 )
 
 var (
@@ -96,7 +99,27 @@ func NewReleaseIngestor(evidence ReleaseEvidence, store ReleaseStore, trustedAtt
 // every other event returns ErrNotRelease and never reaches durable release
 // state.
 func (i *ReleaseIngestor) Ingest(ctx context.Context, event *nostr.Event) (domain.HiveCIReleaseCommitResult, error) {
-	if i == nil || i.evidence == nil || i.store == nil {
+	if i == nil || i.store == nil {
+		return domain.HiveCIReleaseCommitResult{}, fmt.Errorf("%w: release ingestor dependencies are not configured", ErrReleaseEvidenceUnavailable)
+	}
+	accepted, err := i.Verify(ctx, event)
+	if err != nil {
+		return domain.HiveCIReleaseCommitResult{}, err
+	}
+	return i.store.CommitAcceptedRelease(ctx, accepted)
+}
+
+// Verify checks a release attestation against the whole chain and returns
+// what would be recorded, without recording it. The attestor runs it on its
+// own attestation before publishing, so it never signs a release this service
+// would refuse.
+func (i *ReleaseIngestor) Verify(ctx context.Context, event *nostr.Event) (domain.HiveCIAcceptedRelease, error) {
+	commit, err := i.verify(ctx, event)
+	return commit.Release, err
+}
+
+func (i *ReleaseIngestor) verify(ctx context.Context, event *nostr.Event) (domain.HiveCIReleaseCommitResult, error) {
+	if i == nil || i.evidence == nil {
 		return domain.HiveCIReleaseCommitResult{}, fmt.Errorf("%w: release ingestor dependencies are not configured", ErrReleaseEvidenceUnavailable)
 	}
 	now := i.now()
@@ -230,7 +253,7 @@ func (i *ReleaseIngestor) Ingest(ctx context.Context, event *nostr.Event) (domai
 		ContentDigest: "sha256:" + hex.EncodeToString(contentHash[:]),
 		SignedEvent:   string(eventJSON), AcceptedAt: now,
 	}
-	return i.store.CommitAcceptedRelease(ctx, accepted)
+	return domain.HiveCIReleaseCommitResult{Release: accepted}, nil
 }
 
 func validateWorkflowRunReference(run *nostr.Event, workflowRunEventID string) error {
@@ -337,7 +360,10 @@ func validateReleaseEnvelope(event *nostr.Event, result domain.HiveCIReleaseResu
 		(tests.Total > 0 && tests.Status != "success") || (tests.Total == 0 && tests.Status != "none") {
 		return fmt.Errorf("%w: execution evidence is incomplete or not green", ErrInvalidRelease)
 	}
-	if err := validateArtifact("manifest", result.Manifest, ociImageManifestMediaType); err != nil {
+	if !isImageManifestMediaType(result.Manifest.MediaType) {
+		return fmt.Errorf("%w: the image is not a single image manifest", ErrInvalidRelease)
+	}
+	if err := validateArtifact("manifest", result.Manifest, result.Manifest.MediaType); err != nil {
 		return err
 	}
 	if result.SBOM.MediaType != cycloneDXJSONMediaType && result.SBOM.MediaType != spdxJSONMediaType {
@@ -583,6 +609,10 @@ func verifyResolvedArtifact(name string, descriptor domain.HiveCIReleaseArtifact
 	return nil
 }
 
+func isImageManifestMediaType(mediaType string) bool {
+	return mediaType == ociImageManifestMediaType || mediaType == dockerManifestMediaType
+}
+
 func verifyOCIManifest(content []byte) error {
 	var manifest struct {
 		SchemaVersion int    `json:"schemaVersion"`
@@ -595,9 +625,9 @@ func verifyOCIManifest(content []byte) error {
 		} `json:"layers"`
 	}
 	if json.Unmarshal(content, &manifest) != nil || manifest.SchemaVersion != 2 ||
-		(manifest.MediaType != "" && manifest.MediaType != ociImageManifestMediaType) ||
+		(manifest.MediaType != "" && !isImageManifestMediaType(manifest.MediaType)) ||
 		!ociDigestPattern.MatchString(manifest.Config.Digest) || len(manifest.Layers) == 0 {
-		return fmt.Errorf("%w: manifest is not a valid OCI image manifest", ErrInvalidRelease)
+		return fmt.Errorf("%w: manifest is not a valid single image manifest", ErrInvalidRelease)
 	}
 	for _, layer := range manifest.Layers {
 		if !ociDigestPattern.MatchString(layer.Digest) {

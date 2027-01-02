@@ -70,6 +70,10 @@ type Subscriber struct {
 	onRelease      AcceptedReleaseConsumer
 	attestors      map[string]struct{}
 	releaseAuditor ReleaseIngestAuditor
+	// attestor, when set, attests the releases that trusted builds produce;
+	// attestations publishes them to the relays.
+	attestor     *ReleaseAttestor
+	attestations ReleasePublisher
 	// evidence is the local event store: the verified relay copy of every
 	// signed run, result and release attestation the subscriber admits
 	// Release admission and retry read it; no SQL mirror is
@@ -113,6 +117,42 @@ func (s *Subscriber) SetReleaseAttestors(pubkeys []string) {
 }
 
 func (s *Subscriber) SetReleaseAuditor(auditor ReleaseIngestAuditor) { s.releaseAuditor = auditor }
+
+// ReleasePublisher publishes a signed release attestation to the relays.
+type ReleasePublisher interface {
+	Publish(context.Context, nostr.Event) (int, error)
+}
+
+// SetReleaseAttestor makes the subscriber attest every accepted build result
+// that carries complete release evidence.
+func (s *Subscriber) SetReleaseAttestor(attestor *ReleaseAttestor, publisher ReleasePublisher) {
+	s.attestor, s.attestations = attestor, publisher
+}
+
+// attestRelease attests the build result if it is a release, publishes the
+// attestation and takes it in like any other. A result that is not a release
+// is left alone; a release that cannot be attested is reported with the reason.
+func (s *Subscriber) attestRelease(ctx context.Context, resultEventID string) {
+	if s.attestor == nil {
+		return
+	}
+	event, err := s.attestor.Attest(ctx, resultEventID)
+	if errors.Is(err, ErrNoReleaseEvidence) {
+		return
+	}
+	if err != nil {
+		s.warnDecision("release not attested", releaseRejectionReason(err),
+			zap.String("result_event_id", resultEventID), zap.Error(err))
+		return
+	}
+	if s.attestations != nil {
+		if _, err := s.attestations.Publish(ctx, *event); err != nil {
+			s.logger.Warn("release attestation was not published to the relays; it is recorded locally",
+				zap.String("event_id", event.ID.Hex()), zap.Error(err))
+		}
+	}
+	s.handleReleaseAttestation(ctx, event)
+}
 
 // SetEvidenceStore makes the subscriber retain every admitted signed event in
 // the local event store before acting on it.
@@ -486,6 +526,7 @@ func (s *Subscriber) processOrphanedResults(ctx context.Context, runEventID stri
 		if s.onResult != nil {
 			s.onResult(ctx, result.ResultEventID)
 		}
+		s.attestRelease(ctx, result.ResultEventID)
 	}
 }
 
@@ -709,6 +750,9 @@ func (s *Subscriber) handleWorkflowResult(ctx context.Context, ev *nostr.Event) 
 	// Only invoke callback if we have the run (otherwise wait for run to arrive)
 	if run != nil && s.onResult != nil {
 		s.onResult(ctx, result.ResultEventID)
+	}
+	if run != nil {
+		s.attestRelease(ctx, result.ResultEventID)
 	}
 	s.logger.Info("hiveci workflow result ingested", zap.String("run_event_id", runEventID), zap.String("result_event_id", eventID), zap.String("status", status), zap.String("processing_state", string(processingState)))
 }

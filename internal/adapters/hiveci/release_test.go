@@ -222,53 +222,11 @@ func releaseArtifactDescriptor(repository, mediaType string, content []byte) dom
 	}
 }
 
-// releaseAttestationEnvelope wraps a provenance document in the canonical
-// bahia.audit.release.v1 envelope (cascadia-nips release_attestation).
-func releaseAttestationEnvelope(result domain.HiveCIReleaseResult, at time.Time) domain.ReleaseAttestationEnvelope {
-	return domain.ReleaseAttestationEnvelope{
-		V: 1, Type: domain.ReleaseAttestationEnvelopeType,
-		Payload: domain.ReleaseAttestationPayload{
-			ReleaseID: result.ReleaseIdentity, WorkflowRunID: result.Lineage.WorkflowRunEventID,
-			ResultID:     result.Lineage.ResultEventID,
-			SourceCommit: result.Lineage.Commit, SourceRepo: result.Lineage.RepoAddress,
-			Artifact: result.Manifest.Repository + "@" + result.Manifest.Digest, Digest: result.Manifest.Digest,
-			SBOMRef: result.SBOM.Digest, ProvenanceRef: result.Provenance.Digest,
-			SignetEvidence: map[string]any{"type": result.ArtifactAttestation.Type, "signer_pubkey": result.ArtifactAttestation.SignerPubkey},
-			AttestedAt:     at.UTC().Format(time.RFC3339),
-		},
-		Meta: domain.ReleaseAttestationMeta{HiveCIRelease: result},
-	}
-}
-
 func releaseEventFromResult(t *testing.T, result domain.HiveCIReleaseResult, signer nostr.SecretKey, at time.Time) *nostr.Event {
 	t.Helper()
-	content, err := json.Marshal(releaseAttestationEnvelope(result, at))
+	event, err := newReleaseAttestationEvent(result, at)
 	if err != nil {
 		t.Fatal(err)
-	}
-	event := &nostr.Event{
-		Kind: kinds.CASAudit, CreatedAt: nostr.Timestamp(at.Unix()),
-		Content: string(content),
-		Tags: nostr.Tags{
-			{"domain", domain.ReleaseAttestationDomain}, {"type", domain.ReleaseAttestationAuditType},
-			{"schema", domain.ReleaseAttestationSchema}, {"t", domain.ReleaseAttestationTopic},
-			{"run", result.Lineage.WorkflowRunEventID}, {"e", result.Lineage.ResultEventID},
-			{"artifact", result.Manifest.Repository + "@" + result.Manifest.Digest},
-			{"release", result.ReleaseIdentity}, {"a", result.Lineage.RepoAddress}, {"ref", result.Lineage.Ref},
-			{"commit", result.Lineage.Commit}, {"tree", result.Lineage.Tree},
-			{"workflow", result.Lineage.Workflow}, {"workflow-digest", result.Lineage.WorkflowDigest},
-			{"worker", result.Execution.WorkerIdentity}, {"build-image", result.Execution.BuildEnvironmentImageDigest},
-			{"log_url", result.Execution.DurableLogReference}, {"image_repo", result.Manifest.Repository},
-			{"image_digest", result.Manifest.Digest}, {"sbom_digest", result.SBOM.Digest},
-			{"provenance_digest", result.Provenance.Digest}, {"image_tag", result.ImageTag},
-		},
-	}
-	for key, value := range map[string]string{
-		"release-mark": result.Lineage.ReleaseMarkEventID, "pr": result.Lineage.PREventID, "review": result.Lineage.ReviewEventID,
-	} {
-		if value != "" {
-			event.Tags = append(event.Tags, nostr.Tag{key, value})
-		}
 	}
 	mustSignReleaseEvent(t, event, signer)
 	return event
@@ -641,7 +599,10 @@ func TestReleaseIngestorAcceptsOnlyKind4903ReleaseAttestations(t *testing.T) {
 	})
 	t.Run("payload disagreeing with provenance document fails closed", func(t *testing.T) {
 		f := newReleaseFixture(t)
-		envelope := releaseAttestationEnvelope(f.result, f.now)
+		var envelope domain.ReleaseAttestationEnvelope
+		if err := json.Unmarshal([]byte(f.event.Content), &envelope); err != nil {
+			t.Fatal(err)
+		}
 		envelope.Payload.Digest = "sha256:" + strings.Repeat("f", 64)
 		content, err := json.Marshal(envelope)
 		if err != nil {

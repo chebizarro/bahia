@@ -2395,6 +2395,15 @@ func New(cfg *config.Config, opts ...Option) (*App, error) {
 			if err != nil {
 				return nil, fmt.Errorf("configure accepted Hive-CI runtime promotion: %w", err)
 			}
+			if cfg.HiveCI.ReleaseAttestor.Enabled {
+				attestorSigner, attestorSignet, err := newReleaseAttestorSigner(cfg, relayURLs, logger)
+				if err != nil {
+					return nil, err
+				}
+				bgManager.RegisterWithOptions(attestorSignet, RunnerRequired(false))
+				registerSignetHealthCheck(healthProvider, attestorSignet)
+				hiveSub.SetReleaseAttestor(hiveciAdapter.NewReleaseAttestor(releaseEvidence, releaseIngestor, attestorSigner), relayPool)
+			}
 			bridge.SetReleaseRegistrationAuditor(releaseAudit)
 			hiveSub.SetReleaseAuditor(releaseAudit)
 			hiveSub.SetReleaseAttestors(cfg.HiveCI.TrustedReleaseAttestors)
@@ -5614,6 +5623,28 @@ func newLoomCanonicalProjectionSigner(cfg *config.Config, relays []string, logge
 		Name: "loom", AttemptTimeout: projection.SignetConnectTimeout, Logger: logger,
 	})
 	logger.Info("Loom canonical projection Signet client configured for asynchronous connection")
+	return signetClient, manager, nil
+}
+
+// newReleaseAttestorSigner connects the release attestor to its own Signet
+// identity. The service key never signs a release attestation.
+func newReleaseAttestorSigner(cfg *config.Config, relays []string, logger *zap.Logger) (hiveciAdapter.ReleaseAttestationSigner, *signetAdapter.ConnectionManager, error) {
+	attestor := cfg.HiveCI.ReleaseAttestor
+	signetClient, err := signetAdapter.NewClient(signetAdapter.Config{
+		BunkerURI:         attestor.SignetBunkerURI,
+		Relays:            relays,
+		ClientSecretKey:   attestor.SignetClientSecretKey,
+		RequireReal:       !cfg.DevMode,
+		AllowMock:         cfg.DevMode,
+		ClosedRetryBudget: cfg.Nostr.ClosedRetryBudget,
+	}, logger)
+	if err != nil {
+		return nil, nil, fmt.Errorf("initialize release attestor Signet client: %w", err)
+	}
+	manager := signetAdapter.NewConnectionManager(signetClient, signetAdapter.ConnectionManagerConfig{
+		Name: "release-attestor", AttemptTimeout: attestor.SignetConnectTimeout, Logger: logger,
+	})
+	logger.Info("release attestor Signet client configured for asynchronous connection")
 	return signetClient, manager, nil
 }
 

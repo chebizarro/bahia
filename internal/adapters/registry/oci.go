@@ -177,7 +177,8 @@ func (c *OCIClient) ResolveObjectByDigest(
 	}
 	repoPath := parts[1]
 	resource := "blobs"
-	if strings.TrimSpace(strings.Split(mediaType, ";")[0]) == "application/vnd.oci.image.manifest.v1+json" {
+	switch strings.TrimSpace(strings.Split(mediaType, ";")[0]) {
+	case "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json":
 		resource = "manifests"
 	}
 	segments := strings.Split(repoPath, "/")

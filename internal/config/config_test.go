@@ -365,6 +365,39 @@ hiveci:
 	}
 }
 
+func TestLoadReleaseAttestorNeedsATrustedKey(t *testing.T) {
+	key := strings.Repeat("a", 64)
+	for name, tc := range map[string]struct {
+		attestors string
+		wantErr   string
+	}{
+		"attestor key listed": {attestors: "\n    - " + key},
+		"no attestor listed":  {attestors: " []", wantErr: "hiveci.trusted_release_attestors"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			content := "dev_mode: true\nhiveci:\n  enabled: true\n  trusted_ci_pubkeys:\n    - " + key +
+				"\n  trusted_release_attestors:" + tc.attestors + "\n  release_attestor:\n    enabled: true\n"
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Load() error = %v, want mention of %s", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !cfg.HiveCI.ReleaseAttestor.Enabled || cfg.HiveCI.ReleaseAttestor.SignetConnectTimeout <= 0 {
+				t.Fatalf("release attestor = %+v", cfg.HiveCI.ReleaseAttestor)
+			}
+		})
+	}
+}
+
 func TestLoadHiveCIEnabledRejectsMalformedPubkey(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	content := []byte(`dev_mode: true

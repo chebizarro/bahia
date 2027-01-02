@@ -657,6 +657,22 @@ func (o OCIServiceAccountConfig) MarshalYAML() (any, error) {
 	return marshalRedactedYAML(o)
 }
 
+func (h HiveCIReleaseAttestorConfig) String() string {
+	return stringRedactedConfig(h)
+}
+
+func (h HiveCIReleaseAttestorConfig) Format(state fmt.State, verb rune) {
+	formatRedactedConfig(state, verb, h)
+}
+
+func (h HiveCIReleaseAttestorConfig) MarshalJSON() ([]byte, error) {
+	return marshalRedactedJSON(h)
+}
+
+func (h HiveCIReleaseAttestorConfig) MarshalYAML() (any, error) {
+	return marshalRedactedYAML(h)
+}
+
 func (h HiveCIConfig) String() string {
 	return stringRedactedConfig(h)
 }
