@@ -118,17 +118,22 @@ func testDeadlineContext(t *testing.T) context.Context {
 
 // maxLimitRelay is an in-process khatru relay that serves at most maxLimit
 // events per REQ and says so in its NIP-11 document, like a production relay
-// with a query cap. It records every REQ filter.
+// with a query cap. It records every REQ filter, and reports each live
+// follow-up REQ once the relay is listening for it.
 type maxLimitRelay struct {
 	url   string
 	relay *khatru.Relay
 	mu    sync.Mutex
 	reqs  []gonostr.Filter
+	// following receives the filter of each REQ that has a since and no
+	// until, which is the REQ that follows a paged answer live, when the
+	// relay starts listening for it.
+	following chan gonostr.Filter
 }
 
 func newMaxLimitRelay(t *testing.T, maxLimit int) *maxLimitRelay {
 	t.Helper()
-	r := &maxLimitRelay{relay: khatru.NewRelay()}
+	r := &maxLimitRelay{relay: khatru.NewRelay(), following: make(chan gonostr.Filter, 16)}
 	store := &slicestore.SliceStore{}
 	require.NoError(t, store.Init())
 	t.Cleanup(store.Close)
@@ -140,10 +145,33 @@ func newMaxLimitRelay(t *testing.T, maxLimit int) *maxLimitRelay {
 		r.mu.Unlock()
 		return false, ""
 	}
+	r.relay.OnListenerAdded = func(_ *khatru.WebSocket, _ int, _ string, filter gonostr.Filter) {
+		if filter.Since != 0 && filter.Until == 0 {
+			select {
+			case r.following <- filter:
+			default: // nobody is waiting for this many; never hold the relay up
+			}
+		}
+	}
 	server := httptest.NewServer(r.relay)
 	t.Cleanup(server.Close)
 	r.url = gonostr.NormalizeURL("ws" + strings.TrimPrefix(server.URL, "http"))
 	return r
+}
+
+// awaitFollow returns once the relay is listening for the live REQ that
+// follows a paged answer. khatru answers a REQ from the store before it
+// starts listening, so an event published sooner can fall between the two
+// and reach neither; a test that publishes one waits for this first.
+func (r *maxLimitRelay) awaitFollow(t *testing.T, ctx context.Context) gonostr.Filter {
+	t.Helper()
+	select {
+	case filter := <-r.following:
+		return filter
+	case <-ctx.Done():
+		t.Fatal("the relay was never followed live after the paged answer")
+		return gonostr.Filter{}
+	}
 }
 
 func (r *maxLimitRelay) requests() []gonostr.Filter {
@@ -208,6 +236,8 @@ func TestRelayPoolPagesPastNIP11MaxLimit(t *testing.T) {
 			want[i] = &history[i]
 		}
 		require.Equal(t, idSet(want), idSet(got), "the newest 12 events")
+		follow := relay.awaitFollow(t, ctx)
+		require.Equal(t, max(history[0].CreatedAt-pagedFollowOverlap, 1), follow.Since, "followed from the newest stored event, less the overlap")
 		for _, filter := range relay.requests() {
 			require.LessOrEqual(t, filter.Limit, 5, "no REQ asks for more than max_limit")
 		}
@@ -230,6 +260,7 @@ func TestRelayPoolPagesPastNIP11MaxLimit(t *testing.T) {
 		require.True(t, paged, "the page after the first full one ends at its oldest event")
 
 		// After paging, the relay is followed live.
+		relay.awaitFollow(t, ctx)
 		secret := gonostr.Generate()
 		live := gonostr.Event{Kind: 1, CreatedAt: gonostr.Now(), Content: "live after paging"}
 		require.NoError(t, live.Sign(secret))
