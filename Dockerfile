@@ -92,8 +92,10 @@ RUN VERSION_VALUE="${VERSION:-${VERSION_BASE}-${GIT_COMMIT}}" && \
 FROM builder AS test
 # The suite runs scripts with bash, envsubst and python3, and as an ordinary
 # user: root ignores the file permissions some tests rely on.
+# A CI checkout may not be readable by other users, so that user is given
+# the stage's own copy of the source.
 RUN apk add --no-cache bash gettext python3 && adduser -D -u 10001 tester && \
-    mkdir /report && chown tester /report
+    mkdir /report && chown -R tester /report /src
 USER tester
 ENV GOCACHE=/tmp/go-build GOFLAGS=-buildvcs=false
 RUN (CGO_ENABLED=0 go test -count=1 -json ./... > /report/tests.json; echo $? > /report/exit); \
