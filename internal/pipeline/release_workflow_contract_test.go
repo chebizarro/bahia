@@ -88,6 +88,7 @@ case "$1 $2" in
     esac ;;
   "start "*) [ "$MODE" != attach-refused ] ;;
   "rm "*) ;;
+  "image rm") shift 3; printf '%s\n' "$@" >> docker-images-removed ;;
   "push "*) [ "$MODE" != push-failed ] ;;
   "image inspect")
     case "$MODE" in
@@ -138,6 +139,8 @@ esac
 	if built, readErr := os.ReadFile(filepath.Join(dir, "docker-build-args")); readErr == nil {
 		lastReleaseBuildArgs = string(built)
 	}
+	removed, _ := os.ReadFile(filepath.Join(dir, "docker-images-removed"))
+	lastRemovedImages = strings.Fields(string(removed))
 	lastStoredProvenance = nil
 	if stored, readErr := os.ReadFile(filepath.Join(dir, "provenance-stored")); readErr == nil {
 		lastStoredProvenance = stored
@@ -152,6 +155,10 @@ var lastReleaseBuildArgs string
 // lastStoredProvenance is the provenance statement the last release step
 // stored beside its image, if it stored one.
 var lastStoredProvenance []byte
+
+// lastRemovedImages lists the images the last release step removed from the
+// build machine.
+var lastRemovedImages []string
 
 const releaseWorkflowPath = ".gitea/workflows/release.yml"
 
@@ -416,6 +423,23 @@ func TestReleaseStepReportsTheEvidenceItStored(t *testing.T) {
 		predicate.BuildImage != artifact["build_image"] || predicate.Tests.Total != 2 || predicate.Tests.Passed != 1 ||
 		predicate.Tests.Failed != 0 || predicate.Tests.Skipped != 1 {
 		t.Fatalf("stored provenance does not match the release: %s", lastStoredProvenance)
+	}
+}
+
+// The test image is several gigabytes. A release must not leave it, or the
+// SBOM image, on the build machine, whether it succeeds or stops.
+func TestReleaseStepLeavesNoScratchImagesBehind(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("b", 64)
+	script := workflowRunStep(t, "../../"+releaseWorkflowPath, "Build and publish immutable backend artifact")
+	for mode, want := range map[string][]string{
+		"":               {"registry.example/bahia:master-aaaaaaa-tests", "registry.example/bahia:master-aaaaaaa-sbom"},
+		"tests-failed":   {"registry.example/bahia:master-aaaaaaa-tests"},
+		"attach-refused": {"registry.example/bahia:master-aaaaaaa-tests", "registry.example/bahia:master-aaaaaaa-sbom"},
+	} {
+		output, _ := runReleaseStep(t, script, digest, "registry.example/bahia@"+digest, mode, "")
+		if strings.Join(lastRemovedImages, " ") != strings.Join(want, " ") {
+			t.Errorf("mode %q removed %v, want %v: %s", mode, lastRemovedImages, want, output)
+		}
 	}
 }
 

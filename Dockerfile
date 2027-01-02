@@ -101,7 +101,8 @@ ENV GOCACHE=/tmp/go-build GOFLAGS=-buildvcs=false
 RUN (CGO_ENABLED=0 go test -count=1 -json ./... > /report/tests.json; echo $? > /report/exit); \
     for outcome in pass fail skip; do \
       echo "${outcome}=$(grep -c "\"Action\":\"${outcome}\".*\"Test\":\"" /report/tests.json)"; \
-    done > /report/summary
+    done > /report/summary; \
+    rm -rf "$GOCACHE"
 
 # Runtime stage
 # alpine:3.24

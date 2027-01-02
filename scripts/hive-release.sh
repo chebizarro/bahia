@@ -55,23 +55,31 @@ workflow_digest=$(sha256_of "$WORKFLOW_PATH")
 build_image=$(grep -m1 -E '^FROM ' "$dockerfile" | grep -oE 'sha256:[0-9a-f]{64}' || true)
 [[ -n "$build_image" ]] || fail "the first FROM in $dockerfile is not pinned by digest"
 
+tag="${IMAGE_TAG_PREFIX:-${branch}}-${sha:0:7}"
+image="${IMAGE_REPO}:${tag}"
+
+# The test and SBOM stages are built as images only to copy their reports
+# out. They are removed afterwards: the test image alone is several gigabytes
+# and one would otherwise stay on the build machine for every release.
 work=$(mktemp -d)
 containers=()
+scratch_images=()
 cleanup() {
   for container in "${containers[@]:-}"; do
     [[ -z "$container" ]] || docker rm -f "$container" >/dev/null
+  done
+  for scratch_image in "${scratch_images[@]:-}"; do
+    [[ -z "$scratch_image" ]] || docker image rm -f "$scratch_image" >/dev/null
   done
   rm -rf "$work"
 }
 trap cleanup EXIT
 
-tag="${IMAGE_TAG_PREFIX:-${branch}}-${sha:0:7}"
-image="${IMAGE_REPO}:${tag}"
-
 # 1. Tests. The test stage leaves /report/exit, the suite's exit code, and
 # /report/summary with its pass=, fail= and skip= counts.
 docker build --file "$dockerfile" --target "$test_target" --build-arg GIT_COMMIT="$sha" "$@" \
   --tag "${image}-tests" "$build_context"
+scratch_images+=("${image}-tests")
 tests_container=$(docker create "${image}-tests" /bin/true)
 containers+=("$tests_container")
 docker cp "${tests_container}:/report/." "$work/report"
@@ -108,6 +116,7 @@ fi
 # 3. The software bill of materials of exactly that image.
 docker build --file "${here}/release-evidence.Dockerfile" --build-arg IMAGE="$image" \
   --tag "${image}-sbom" "$here"
+scratch_images+=("${image}-sbom")
 sbom_container=$(docker create "${image}-sbom" /bin/true)
 containers+=("$sbom_container")
 docker cp "${sbom_container}:/sbom.cdx.json" "$work/sbom.cdx.json"
