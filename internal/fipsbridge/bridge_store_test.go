@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,6 +33,12 @@ type bridgeTestRelay struct {
 	// fetched counts events requested by id outside NIP-77 sessions: the
 	// downloads of a reconciliation.
 	fetched atomic.Int64
+	// following holds the relay's listeners for REQs that follow it live
+	// after a catch-up (they have a since and deliver stored events too);
+	// followChanged is closed and replaced whenever the set changes.
+	mu            sync.Mutex
+	following     map[int]struct{}
+	followChanged chan struct{}
 }
 
 func newBridgeTestRelay(t *testing.T) *bridgeTestRelay {
@@ -39,7 +46,15 @@ func newBridgeTestRelay(t *testing.T) *bridgeTestRelay {
 	store := &boltdb.BoltBackend{Path: filepath.Join(t.TempDir(), "relay.bolt")}
 	require.NoError(t, store.Init())
 	t.Cleanup(store.Close)
-	r := &bridgeTestRelay{relay: khatru.NewRelay()}
+	r := &bridgeTestRelay{relay: khatru.NewRelay(), following: make(map[int]struct{}), followChanged: make(chan struct{})}
+	r.relay.OnListenerAdded = func(_ *khatru.WebSocket, ssid int, _ string, filter nostr.Filter) {
+		if filter.Since != 0 && !filter.LimitZero {
+			r.followed(func() { r.following[ssid] = struct{}{} })
+		}
+	}
+	r.relay.OnListenerRemoved = func(_ *khatru.WebSocket, ssid int, _ string, _ nostr.Filter) {
+		r.followed(func() { delete(r.following, ssid) })
+	}
 	r.relay.Negentropy = true
 	r.relay.UseEventstore(store, 500)
 	seedSupportedNIPs(r.relay)
@@ -54,6 +69,38 @@ func newBridgeTestRelay(t *testing.T) *bridgeTestRelay {
 	t.Cleanup(server.Close)
 	r.url = nostr.NormalizeURL("ws" + strings.TrimPrefix(server.URL, "http"))
 	return r
+}
+
+func (r *bridgeTestRelay) followed(change func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	change()
+	close(r.followChanged)
+	r.followChanged = make(chan struct{})
+}
+
+// awaitFollowed returns once the relay is listening for every live REQ of a
+// bridge. The bridge reports a relay caught up just before it opens those
+// REQs, and khatru answers a REQ from its store before it starts listening,
+// so an event published right after a catch-up write can fall between the
+// two and reach neither (the relay sidecar closes that gap; bare khatru does
+// not). A test that publishes right after a catch-up write waits for this.
+func (r *bridgeTestRelay) awaitFollowed(t *testing.T) {
+	t.Helper()
+	want := len((&Bridge{}).subscriptionFilters())
+	for {
+		r.mu.Lock()
+		following, changed := len(r.following), r.followChanged
+		r.mu.Unlock()
+		if following >= want {
+			return
+		}
+		select {
+		case <-changed:
+		case <-t.Context().Done():
+			t.Fatalf("the bridge never followed the relay live: %d of %d REQs listening", following, want)
+		}
+	}
 }
 
 // add stores events as if published while the bridge was not subscribed.
@@ -131,6 +178,7 @@ func TestBridgeWritesOnceAfterCatchUpThenAppliesLiveStateAndTombstones(t *testin
 	require.Equal(t, map[string]string{"api": npubOf(t, workerB), "db": npubOf(t, workerC)}, run.writer.next(t),
 		"one write after catch-up, newest per coordinate with tombstones applied")
 
+	a.awaitFollowed(t)
 	a.publishLive(t, endpointTombstone(t, pubkey, api.D, api.FQDN, base+20))
 	require.Equal(t, map[string]string{"db": npubOf(t, workerC)}, run.writer.next(t))
 
