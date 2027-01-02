@@ -182,6 +182,8 @@ func (s *Server) callStoreReadTool(ctx context.Context, name string, args map[st
 		result, err = s.storeToolProvisionStatus(ctx, args)
 	case "bahia_tool_denylist_list":
 		result, err = s.storeToolDenylist(ctx)
+	case "bahia_hiveci_policy_list":
+		result, err = s.storeHiveCIPolicies(ctx, args)
 	case "bahia_tool_profile_get":
 		result, err = s.storeToolProfile(ctx, args)
 	case "bahia_list_notifications", "bahia_get_notification":

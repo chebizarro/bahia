@@ -1484,6 +1484,11 @@ func (s *Server) GetTools() []Tool {
 			InputSchema: map[string]interface{}{"type": "object", "properties": map[string]interface{}{}},
 		},
 		{
+			Name:        "bahia_hiveci_policy_list",
+			Description: "List Hive-CI pipeline policies as complete documents (id, repository, workflow path, branch pattern, service, environment, enabled, metadata, updated_at), or the one named by policy_id. A policy update replaces the whole document, so read it here first and send back what must be kept. Fleet operators only.",
+			InputSchema: map[string]interface{}{"type": "object", "properties": map[string]interface{}{"policy_id": map[string]interface{}{"type": "string", "description": "Return only this policy"}}},
+		},
+		{
 			Name:        "bahia_tool_profile_get",
 			Description: "Get the current tool profile for a service/environment",
 			InputSchema: map[string]interface{}{"type": "object", "properties": map[string]interface{}{"service_id": map[string]interface{}{"type": "string"}, "environment_id": map[string]interface{}{"type": "string"}}, "required": []string{"service_id", "environment_id"}},

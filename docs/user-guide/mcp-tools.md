@@ -49,6 +49,7 @@ Pass `idempotency_key` in the arguments or `_meta.progressToken` in the `tools/c
 
 ### Builds, artifacts, SBOMs, and signatures
 
+- Hive-CI pipeline policies (read-only): `bahia_hiveci_policy_list` returns every policy as the complete stored document, or the one named by `policy_id`. A policy update (`bahia hiveci-policy apply`) replaces the whole document, so read the current one here and send back what must be kept. Fleet operators only.
 - Builds (read-only; Hive-CI evidence creates them): `bahia_list_builds`, `bahia_get_build`. These authenticate before reading canonical build state and require `services:read` in the owning service organization (explicit system admins retain their bypass); they do not enqueue builds.
 - Artifacts: `bahia_list_artifacts`, `bahia_get_artifact`, `bahia_register_artifact` (`artifact/register` intent; `build_id`, `service_id`, `image_repo`, `image_tag`, `image_digest` required)
 - SBOM: `bahia_get_sbom`, `bahia_get_sbom_packages`, `bahia_search_sbom_packages`, `bahia_ingest_sbom` (`sbom/import` with inline SPDX or CycloneDX JSON up to 360 KiB; acknowledges the request, follow the SBOM reference and availability events for completion)
