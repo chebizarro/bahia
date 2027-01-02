@@ -99,7 +99,12 @@ RUN apk add --no-cache bash gettext python3 && adduser -D -u 10001 tester && \
     mkdir /report && chown -R tester /report /src
 USER tester
 ENV GOCACHE=/tmp/go-build GOFLAGS=-buildvcs=false
-RUN (CGO_ENABLED=0 go test -count=1 -json ./... > /report/tests.json; echo $? > /report/exit); \
+# Every release workflow of a commit (backend, relay sidecar) runs this suite,
+# at the same time, on one build machine. Left alone, each run uses every CPU
+# and tests that must finish within a deadline fail for want of CPU time, a
+# different handful each time. Each run takes half the machine.
+RUN export GOMAXPROCS=$(( ($(nproc) + 1) / 2 )); \
+    (CGO_ENABLED=0 go test -count=1 -json ./... > /report/tests.json; echo $? > /report/exit); \
     python3 scripts/go-test-report.py /report/tests.json /report && rm -rf "$GOCACHE"
 
 # Runtime stage
